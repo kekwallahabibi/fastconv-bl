@@ -13,7 +13,7 @@ A 100% **Blood** (Anomaly) CPU/GPU media converter — clean-room architecture b
   - [`blood`](.agents/skills/blood/SKILL.md) — Official Anomaly Blood language skill & references (`language.md`, `errors.md`, `traps.md`).
   - [`blood-architecture`](.agents/skills/blood-architecture/SKILL.md) — Domain-first, effect-typed Blood architecture checklist.
   - [`prove-it-works`](.agents/skills/prove-it-works/SKILL.md) — Mandatory verification, property/model checking, and benchmark proof protocol.
-- [`.agents/fastconv-bl-rules.json`](.agents/fastconv-bl-rules.json) — Per-subsystem Open Code Review (OCR) ruleset.
+- [`.agents/fastconv-bl-rules.json`](.agents/fastconv-bl-rules.json) — Per-subsystem Open Code Review (OCR) ruleset (mirrored to `~/.agents/skills/open-code-review/fastconv-bl-rules.json` in `~/NASDaten/Bo/Code/agent-config.git` and auto-synced across `SCHWARZBAER2`, `botop1-HP`, and `botop2-MD` every 5 minutes via `agent-config-sync.timer`; verified by `check-fastconv-rules-sync`).
 - [`.githooks/pre-commit`](.githooks/pre-commit) — Blocks accidental direct commits to `main` (installed in `.git/hooks/pre-commit`).
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Linux x86_64 & ARM64 Blood CI (`blood check`, `blood lint`, `blood test --all-reaching`), automatically active once `workspace.blood` or `package.blood` is added.
 

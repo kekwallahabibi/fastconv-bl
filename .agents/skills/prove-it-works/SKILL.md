@@ -15,7 +15,10 @@ blood check
 blood lint
 blood test --all-reaching
 blood build fastconv.cli.main -o /tmp/fastconv-bl-check   # (and any other affected entrypoints)
+~/.local/share/agent-config/bin/check-fastconv-rules-sync --repo . --base origin/main
 ```
+
+**Attack the premise:** if 2+ fixes sharing the same assumption fail the same test, gate, or oracle, stop patching — state the premise, run one direct falsifying check against spec bytes or an external oracle (`ffmpeg`/`ffprobe`/`djpeg`/`flac -t`/`libwebp`), and fix the root cause (encoding the lesson in structure/tests first per `R-PROC-01`).
 
 For parser, codec, arithmetic, or concurrency changes, also run targeted high-assurance checks:
 - **Property & fuzz testing:** `blood test --seeds 0:64 <target>` (or `--fuzz 5s`) and `verify.property` / `verify.compare` differential checks against reference models.
