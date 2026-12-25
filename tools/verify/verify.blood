@@ -1,0 +1,670 @@
+namespace fastconv.verify
+
+/// A single mechanical guardrail violation found in the repository.
+pub struct Finding {
+    pub rule: str
+    pub path: str
+    pub line: u64
+    pub detail: str
+}
+
+/// Summary report returned by verify_repo.
+pub struct Report {
+    pub files_scanned: u64
+    pub manifests_scanned: u64
+    pub findings: Vec<Finding>
+    pub notes: Vec<str>
+}
+
+priv const MAX_WALK_DEPTH: u32 = 32
+
+priv fn is_test_blood_file(rel: str) -> bool {
+    rel.ends_with("_tests.blood") ||
+    rel.ends_with("_spec.blood") ||
+    rel.ends_with("/tests.blood")
+}
+
+priv fn is_pure_package_dir(dir: str) -> bool {
+    dir == "pkg/domain" ||
+    dir.starts_with("pkg/domain/") ||
+    dir == "pkg/filters" ||
+    dir.starts_with("pkg/filters/") ||
+    dir.starts_with("pkg/deps/")
+}
+
+priv fn is_ffi_allowed_dir(dir: str) -> bool {
+    dir == "pkg/pipeline/gpu" ||
+    dir.starts_with("pkg/pipeline/gpu/") ||
+    dir == "pkg/ffi" ||
+    dir.starts_with("pkg/ffi/")
+}
+
+priv fn is_allow_ffi_manifest_dir(dir: str) -> bool {
+    is_ffi_allowed_dir(dir) || dir.starts_with("apps/")
+}
+
+priv fn is_ffmpeg_allowed_path(rel: str) -> bool {
+    rel.starts_with("tools/bench/") || rel.starts_with("tools/fixtures/")
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') ||
+    b == '_'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn normalize_root(root: str) -> str {
+    let n = root.len()
+    while (n > 1 && root.byte(n - 1) == '/') {
+        n -= 1
+    }
+    if n == 0 { "." } else { root[0..n].clone() }
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base == "." { child.clone() } else { "${base}/${child}" }
+}
+
+priv fn strip_package_suffix(rel: str) -> str {
+    if rel == "package.blood" {
+        return "."
+    }
+    let suffix = "/package.blood"
+    if rel.ends_with(suffix) {
+        return rel[0..(rel.len() - suffix.len())].clone()
+    }
+    rel.clone()
+}
+
+/// Strip `//` line comments while preserving string literals.
+priv fn strip_line_comments(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    while (i < n) {
+        let b = text.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < n {
+                i += 1
+                out.push_byte(text.byte(i))
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1
+        } else if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while (i < n && text.byte(i) != '\n') {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let s = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8(s) catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Walk filesystem tree tracking repo-relative paths separately from OS paths.
+priv fn walk_files(
+    fs_base: str,
+    rel_base: str,
+    depth: u32,
+    mut out: Vec<str>,
+    mut findings: Vec<Finding>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_WALK_DEPTH {
+        findings.push(Finding {
+            rule: "max-walk-depth",
+            path: rel_base.clone(),
+            line: 1,
+            detail: "directory traversal exceeded max depth",
+        })
+        return
+    }
+    if !std.sys.Fs.exists(fs_base)? {
+        return
+    }
+    let entries = std.sys.Fs.list(fs_base)?
+    for entry in entries {
+        let name = entry.name
+        if name == ".git" || name == ".blood" || name == ".blood-db" || name == "target" {
+            continue
+        }
+        let fs_child = join_path(fs_base, name)
+        let rel_child = if rel_base.is_empty() { name.clone() } else { "${rel_base}/${name}" }
+        match entry.kind {
+            .Dir => walk_files(fs_child, rel_child, depth + 1, mut out, mut findings)?,
+            .File => out.push(rel_child),
+            .Symlink => findings.push(Finding {
+                rule: "no-symlink-in-tree",
+                path: rel_child,
+                line: 1,
+                detail: "symlinks are forbidden inside pkg/, apps/, and tools/",
+            }),
+            .Other => (),
+        }
+    }
+}
+
+/// Check if keyword at byte index `idx` is followed (after optional whitespace) by `next_ch`.
+/// If `reject_empty_braces` is true and `next_ch == '{'`, `{}` returns false.
+priv fn keyword_followed_by(text: str, kw: str, next_ch: u8, reject_empty_braces: bool) -> u64 {
+    let n = text.len()
+    let kn = kw.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let in_str = false
+    while (i + kn <= n) {
+        let b = text.byte(i)
+        if b == '\n' {
+            line += 1
+        }
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        let prev_ok = i == 0 || !is_ident_byte(text.byte(i - 1))
+        if prev_ok && text[i..(i + kn)] == kw {
+            let j = i + kn
+            let after_ok = j >= n || !is_ident_byte(text.byte(j))
+            if after_ok {
+                let k = j
+                while (k < n && is_ws_byte(text.byte(k))) {
+                    k += 1
+                }
+                if k < n && text.byte(k) == next_ch {
+                    if reject_empty_braces && next_ch == '{' {
+                        let m = k + 1
+                        while (m < n && is_ws_byte(text.byte(m))) {
+                            m += 1
+                        }
+                        if m < n && text.byte(m) == '}' {
+                            i += kn
+                            continue
+                        }
+                    }
+                    return line
+                }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Scan quoted string literals for `needle` (catches `/usr/bin/ffmpeg`, `ffmpeg.exe`, etc.).
+priv fn find_in_string_literal(text: str, needle: str) -> u64 {
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while (i < n) {
+        let b = text.byte(i)
+        if b == '\n' {
+            line += 1
+        }
+        if b == '"' {
+            let lit_line = line
+            let start = i + 1
+            i += 1
+            while (i < n) {
+                let cb = text.byte(i)
+                if cb == '\n' {
+                    line += 1
+                }
+                if cb == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if cb == '"' {
+                    break
+                }
+                i += 1
+            }
+            if i <= n && text[start..i].contains(needle) {
+                return lit_line
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Scan code (outside comments & string literals) for a token containing `needle`.
+priv fn find_code_token(text: str, needle: str) -> u64 {
+    let n = text.len()
+    let nn = needle.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let in_str = false
+    while (i + nn <= n) {
+        let b = text.byte(i)
+        if b == '\n' {
+            line += 1
+        }
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if text[i..(i + nn)] == needle {
+            return line
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn check_blood_source(rel: str, text: str, mut findings: Vec<Finding>) {
+    let stripped = strip_line_comments(text)
+    let is_test = is_test_blood_file(rel)
+    let is_pure_pkg = is_pure_package_dir(rel)
+    let ffi_ok = is_ffi_allowed_dir(rel)
+    let ffmpeg_ok = is_ffmpeg_allowed_path(rel)
+
+    // Build forbidden needles without matching ourselves as bare code literals.
+    let kw_un = "un"
+    let kw_safe = "${kw_un}safe"
+    let std_pfx = "std."
+    let std_unsafe = "${std_pfx}Unsafe"
+    let dbg_pfx = "db"
+    let kw_dbg = "${dbg_pfx}g"
+    let ff_pfx = "ff"
+    let ff_mpeg = "${ff_pfx}mpeg"
+    let ff_probe = "${ff_pfx}probe"
+
+    if !ffmpeg_ok && rel != "tools/verify/verify_tests.blood" {
+        let l1 = find_in_string_literal(stripped, ff_mpeg)
+        if l1 > 0 {
+            findings.push(Finding {
+                rule: "no-${ff_mpeg}-in-prod",
+                path: rel.clone(),
+                line: l1,
+                detail: "${ff_mpeg} string literal forbidden outside tools/bench and tools/fixtures",
+            })
+        }
+        let l2 = find_in_string_literal(stripped, ff_probe)
+        if l2 > 0 {
+            findings.push(Finding {
+                rule: "no-${ff_mpeg}-in-prod",
+                path: rel.clone(),
+                line: l2,
+                detail: "${ff_probe} string literal forbidden outside tools/bench and tools/fixtures",
+            })
+        }
+    }
+
+    let u_line = keyword_followed_by(stripped, kw_safe, '{', false)
+    if u_line > 0 {
+        findings.push(Finding {
+            rule: "no-unsafe-block",
+            path: rel.clone(),
+            line: u_line,
+            detail: "unsafe blocks are forbidden in .blood",
+        })
+    }
+
+    if !ffi_ok {
+        let su_line = find_code_token(stripped, std_unsafe)
+        if su_line > 0 {
+            findings.push(Finding {
+                rule: "no-std-unsafe-outside-ffi",
+                path: rel.clone(),
+                line: su_line,
+                detail: "Unsafe module is restricted to pkg/pipeline/gpu/ and pkg/ffi/",
+            })
+        }
+    }
+
+    if !is_test {
+        let d_line = keyword_followed_by(stripped, kw_dbg, '(', false)
+        if d_line > 0 {
+            findings.push(Finding {
+                rule: "no-dbg-in-prod",
+                path: rel.clone(),
+                line: d_line,
+                detail: "dbg() must not remain in non-test code",
+            })
+        }
+    }
+
+    if is_pure_pkg && !is_test {
+        let n_line = keyword_followed_by(stripped, "needs", '{', true)
+        if n_line > 0 {
+            findings.push(Finding {
+                rule: "pure-pkg-no-needs",
+                path: rel.clone(),
+                line: n_line,
+                detail: "pure package (domain/filters/fc-*) must have zero needs",
+            })
+        }
+    }
+}
+
+/// Returns true if a comment-stripped manifest contains a top-level `caps: []` at brace depth 1.
+priv fn has_top_level_empty_caps(stripped: str) -> bool {
+    let n = stripped.len()
+    let i: u64 = 0
+    let depth: i64 = 0
+    let in_str = false
+    while (i < n) {
+        let b = stripped.byte(i)
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && i + 4 <= n && stripped[i..(i + 4)] == "caps" {
+            let prev_ok = i == 0 || !is_ident_byte(stripped.byte(i - 1))
+            let j = i + 4
+            if prev_ok && j < n && !is_ident_byte(stripped.byte(j)) {
+                while (j < n && is_ws_byte(stripped.byte(j))) { j += 1 }
+                if j < n && stripped.byte(j) == ':' {
+                    j += 1
+                    while (j < n && is_ws_byte(stripped.byte(j))) { j += 1 }
+                    if j < n && stripped.byte(j) == '[' {
+                        j += 1
+                        while (j < n && is_ws_byte(stripped.byte(j))) { j += 1 }
+                        if j < n && stripped.byte(j) == ']' {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Detect wildcard '*' inside any multi-line `symbols: [ ... ]` block.
+priv fn find_wildcard_in_symbols(stripped: str) -> u64 {
+    let n = stripped.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while (i + 7 <= n) {
+        let b = stripped.byte(i)
+        if b == '\n' { line += 1 }
+        let prev_ok = i == 0 || !is_ident_byte(stripped.byte(i - 1))
+        if prev_ok && stripped[i..(i + 7)] == "symbols" {
+            let j = i + 7
+            while (j < n && is_ws_byte(stripped.byte(j))) { j += 1 }
+            if j < n && stripped.byte(j) == ':' {
+                j += 1
+                while (j < n && is_ws_byte(stripped.byte(j))) { j += 1 }
+                if j < n && stripped.byte(j) == '[' {
+                    let scan_line = line
+                    j += 1
+                    let in_str = false
+                    while (j < n) {
+                        let cb = stripped.byte(j)
+                        if cb == '\n' { scan_line += 1 }
+                        if in_str {
+                            if cb == '\\' && j + 1 < n {
+                                j += 2
+                                continue
+                            }
+                            if cb == '*' {
+                                return scan_line
+                            }
+                            if cb == '"' {
+                                in_str = false
+                            }
+                        } else if cb == '"' {
+                            in_str = true
+                        } else if cb == ']' {
+                            break
+                        }
+                        j += 1
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn check_manifest(rel: str, text: str, mut findings: Vec<Finding>) {
+    let stripped = strip_line_comments(text)
+    let dir = strip_package_suffix(rel)
+    if is_pure_package_dir(dir) && !has_top_level_empty_caps(stripped) {
+        findings.push(Finding {
+            rule: "pure-pkg-caps-empty",
+            path: rel.clone(),
+            line: 1,
+            detail: "pure package manifest must declare top-level caps: []",
+        })
+    }
+    let wc_line = find_wildcard_in_symbols(stripped)
+    if wc_line > 0 {
+        findings.push(Finding {
+            rule: "exact-ffi-allowlist",
+            path: rel.clone(),
+            line: wc_line,
+            detail: "wildcard '*' is forbidden in Ffi.symbols allowlists",
+        })
+    }
+    if rel != "workspace.blood" && !is_allow_ffi_manifest_dir(dir) {
+        let ffi_line = keyword_followed_by(stripped, "ffi", ':', false)
+        if ffi_line > 0 {
+            findings.push(Finding {
+                rule: "ffi-forbidden-in-pkg",
+                path: rel.clone(),
+                line: ffi_line,
+                detail: "ffi manifest block is restricted to pkg/pipeline/gpu/ and pkg/ffi/",
+            })
+        }
+        if stripped.contains("allow_ffi: true") || stripped.contains("allow_ffi:true") {
+            findings.push(Finding {
+                rule: "ffi-forbidden-in-pkg",
+                path: rel.clone(),
+                line: 1,
+                detail: "allow_ffi: true is restricted to pkg/pipeline/gpu/, pkg/ffi/, and apps/",
+            })
+        }
+    }
+}
+
+/// Extract a strictly closed double-quoted string right after `after_colon`.
+priv fn extract_quoted_value(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != '"' {
+        return .None
+    }
+    let i: u64 = 1
+    while (i < t.len()) {
+        let b = t.byte(i)
+        if b == '\\' && i + 1 < t.len() {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some(t[1..i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Validate license fields in package.lock (fails closed on missing/unquoted/malformed licenses).
+pub fn check_lockfile_licenses(path: str, text: str, mut findings: Vec<Finding>) {
+    let lines = text.lines()
+    let line_no: u64 = 0
+    let seen_licenses: u64 = 0
+    let seen_entries: u64 = 0
+    for line in lines {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("name:") || trimmed.starts_with("\"name\":") || trimmed.starts_with("[[package]]") {
+            seen_entries += 1
+        }
+        let is_license_key =
+            trimmed.starts_with("license:") ||
+            trimmed.starts_with("license =") ||
+            trimmed.starts_with("license=") ||
+            trimmed.starts_with("\"license\":") ||
+            trimmed.starts_with("licenses:")
+        if is_license_key {
+            seen_licenses += 1
+            let sep_idx = if trimmed.contains(":") {
+                trimmed.find(":") catch { NotFound => 0 }
+            } else {
+                trimmed.find("=") catch { NotFound => 0 }
+            }
+            let rhs = if sep_idx + 1 < trimmed.len() { trimmed[(sep_idx + 1)..trimmed.len()] } else { "" }
+            match extract_quoted_value(rhs) {
+                .Some(expr) => {
+                    validate_spdx(expr) catch {
+                        err => findings.push(Finding {
+                            rule: "spdx-license",
+                            path: path.clone(),
+                            line: line_no,
+                            detail: "${spdx_error_label(err)}: '$expr'",
+                        }),
+                    }
+                },
+                .None => findings.push(Finding {
+                    rule: "spdx-license",
+                    path: path.clone(),
+                    line: line_no,
+                    detail: "license field must be a properly closed quoted SPDX string",
+                }),
+            }
+        }
+    }
+    if seen_entries > seen_licenses {
+        findings.push(Finding {
+            rule: "spdx-license-missing",
+            path: path.clone(),
+            line: 1,
+            detail: "package.lock has $seen_entries entries but only $seen_licenses license field(s)",
+        })
+    }
+}
+
+/// Run all static repository guardrail checks under `root`.
+pub fn verify_repo(root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let norm = normalize_root(root)
+    let files: Vec<str> = []
+    let findings: Vec<Finding> = []
+    let notes: Vec<str> = []
+
+    let ws_fs = join_path(norm, "workspace.blood")
+    let manifest_count: u64 = 0
+    if std.sys.Fs.exists(ws_fs)? {
+        manifest_count += 1
+        let ws_text = std.sys.Fs.read_text(ws_fs)?
+        check_manifest("workspace.blood", ws_text, mut findings)
+    } else {
+        findings.push(Finding {
+            rule: "workspace-manifest-missing",
+            path: "workspace.blood",
+            line: 1,
+            detail: "workspace.blood not found under root '$norm'",
+        })
+    }
+
+    let roots = ["pkg", "apps", "tools"]
+    for r in roots {
+        let fs_dir = join_path(norm, r)
+        walk_files(fs_dir, r, 0, mut files, mut findings)?
+    }
+
+    let blood_count: u64 = 0
+    for rel in files {
+        let fs_path = join_path(norm, rel)
+        if rel.ends_with("/package.blood") || rel == "package.blood" {
+            manifest_count += 1
+            let text = std.sys.Fs.read_text(fs_path)?
+            check_manifest(rel, text, mut findings)
+        } else if rel.ends_with(".blood") {
+            blood_count += 1
+            let text = std.sys.Fs.read_text(fs_path)?
+            check_blood_source(rel, text, mut findings)
+        }
+    }
+
+    if blood_count == 0 {
+        findings.push(Finding {
+            rule: "empty-scan",
+            path: ".",
+            line: 1,
+            detail: "no .blood source files found under pkg/, apps/, or tools/",
+        })
+    }
+
+    let lock_fs = join_path(norm, "package.lock")
+    if std.sys.Fs.exists(lock_fs)? {
+        let lock_text = std.sys.Fs.read_text(lock_fs)?
+        check_lockfile_licenses("package.lock", lock_text, mut findings)
+    } else {
+        notes.push("skip: no package.lock present yet")
+    }
+
+    Report {
+        files_scanned: blood_count,
+        manifests_scanned: manifest_count,
+        findings: findings,
+        notes: notes,
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "fastconv.verify"
+    version: "0.1.0"
+    entry: "fastconv.verify.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+}

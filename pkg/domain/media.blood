@@ -1,0 +1,311 @@
+namespace fastconv.domain
+
+/// Still image formats supported by fastconv-bl.
+@derive(Copy, Eq, Hash)
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Bmp,
+    Qoi,
+    Tiff,
+    Jxl,
+    Avif,
+    Gif,
+    Ico,
+    Pnm,
+    Heic,
+}
+
+/// Whether the image format is a valid decode input (11 formats; HEIC decode arrives with fc.hevc).
+pub fn image_can_decode(fmt: ImageFormat) -> bool {
+    match fmt {
+        .Heic => false,
+        .Png | .Jpeg | .Webp | .Bmp | .Qoi | .Tiff | .Jxl | .Avif | .Gif | .Ico | .Pnm => true,
+    }
+}
+
+/// Whether the image format supports lossless encoding mode.
+pub fn image_supports_lossless(fmt: ImageFormat) -> bool {
+    match fmt {
+        .Png | .Webp | .Bmp | .Qoi | .Tiff | .Jxl | .Ico | .Pnm => true,
+        .Jpeg | .Avif | .Gif | .Heic => false,
+    }
+}
+
+/// Whether the image format accepts an explicit lossy quality value (0..=100).
+pub fn image_supports_quality(fmt: ImageFormat) -> bool {
+    match fmt {
+        .Jpeg | .Webp | .Jxl | .Avif | .Heic => true,
+        .Png | .Bmp | .Qoi | .Tiff | .Gif | .Ico | .Pnm => false,
+    }
+}
+
+/// Canonical lowercase file extension for an image format.
+pub fn image_extension(fmt: ImageFormat) -> str {
+    match fmt {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Webp => "webp",
+        .Bmp => "bmp",
+        .Qoi => "qoi",
+        .Tiff => "tiff",
+        .Jxl => "jxl",
+        .Avif => "avif",
+        .Gif => "gif",
+        .Ico => "ico",
+        .Pnm => "pnm",
+        .Heic => "heic",
+    }
+}
+
+/// Parse a file extension or format token (case-sensitive lowercase) into an ImageFormat.
+pub fn image_from_extension(ext: str) -> ImageFormat fails { Error } {
+    match ext {
+        "png" => .Png,
+        "jpg" | "jpeg" => .Jpeg,
+        "webp" => .Webp,
+        "bmp" => .Bmp,
+        "qoi" => .Qoi,
+        "tif" | "tiff" => .Tiff,
+        "jxl" => .Jxl,
+        "avif" => .Avif,
+        "gif" => .Gif,
+        "ico" => .Ico,
+        "pnm" | "pbm" | "pgm" | "ppm" | "pam" => .Pnm,
+        "heic" | "heif" => .Heic,
+        _ => fail .UnknownFormat,
+    }
+}
+
+/// Audio container/file formats supported by fastconv-bl (9 in x 9 out).
+/// Note: both M4a and Alac use the ".m4a" extension; probe disambiguates by codec/flag.
+@derive(Copy, Eq, Hash)
+pub enum AudioFormat {
+    Wav,
+    Flac,
+    Opus,
+    Ogg,
+    Mp3,
+    Aac,
+    M4a,
+    Alac,
+    Aiff,
+}
+
+/// Canonical lowercase file extension for an audio format.
+pub fn audio_extension(fmt: AudioFormat) -> str {
+    match fmt {
+        .Wav => "wav",
+        .Flac => "flac",
+        .Opus => "opus",
+        .Ogg => "ogg",
+        .Mp3 => "mp3",
+        .Aac => "aac",
+        .M4a => "m4a",
+        .Alac => "m4a",
+        .Aiff => "aiff",
+    }
+}
+
+/// Audio codecs valid for audio output, video muxing, or stream copy.
+@derive(Copy, Eq, Hash)
+pub enum AudioCodec {
+    Pcm,
+    Flac,
+    Opus,
+    Vorbis,
+    Mp3,
+    Aac,
+    Alac,
+    Copy,
+}
+
+/// Default codec for a given audio format target.
+pub fn audio_default_codec(fmt: AudioFormat) -> AudioCodec {
+    match fmt {
+        .Wav | .Aiff => .Pcm,
+        .Flac => .Flac,
+        .Opus => .Opus,
+        .Ogg => .Vorbis,
+        .Mp3 => .Mp3,
+        .Aac | .M4a => .Aac,
+        .Alac => .Alac,
+    }
+}
+
+/// Whether an audio file format can store the given encoder codec (excludes .Copy).
+pub fn audio_supports_codec(fmt: AudioFormat, codec: AudioCodec) -> bool {
+    match fmt {
+        .Ogg => match codec {
+            .Vorbis | .Opus | .Flac => true,
+            .Pcm | .Mp3 | .Aac | .Alac | .Copy => false,
+        },
+        .M4a => match codec {
+            .Aac | .Alac => true,
+            .Pcm | .Flac | .Opus | .Vorbis | .Mp3 | .Copy => false,
+        },
+        .Wav | .Aiff => codec == .Pcm,
+        .Flac => codec == .Flac,
+        .Opus => codec == .Opus,
+        .Mp3 => codec == .Mp3,
+        .Aac => codec == .Aac,
+        .Alac => codec == .Alac,
+    }
+}
+
+/// Video container formats (6 containers; animations are distinct).
+@derive(Copy, Eq, Hash)
+pub enum VideoContainer {
+    Mp4,
+    Mov,
+    Mkv,
+    Webm,
+    Avi,
+    Ts,
+}
+
+/// Canonical lowercase file extension for a video container.
+pub fn video_extension(c: VideoContainer) -> str {
+    match c {
+        .Mp4 => "mp4",
+        .Mov => "mov",
+        .Mkv => "mkv",
+        .Webm => "webm",
+        .Avi => "avi",
+        .Ts => "ts",
+    }
+}
+
+/// Video codecs supported across CPU/GPU encoders and remux copy.
+@derive(Copy, Eq, Hash)
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+    Mjpeg,
+    Copy,
+}
+
+/// Whether a video container legally carries a given encoded video codec (matches fastconv).
+/// Note: .Copy is validated only against probed streams in remux, never in encode plans.
+pub fn container_supports_video(c: VideoContainer, codec: VideoCodec) -> bool {
+    match c {
+        .Mp4 => match codec {
+            .H264 | .Hevc | .Av1 | .Vp9 => true,
+            .Mjpeg | .Copy => false,
+        },
+        .Mov | .Mkv | .Avi => match codec {
+            .H264 | .Hevc | .Av1 | .Vp9 | .Mjpeg => true,
+            .Copy => false,
+        },
+        .Webm => match codec {
+            .Vp9 | .Av1 => true,
+            .H264 | .Hevc | .Mjpeg | .Copy => false,
+        },
+        .Ts => match codec {
+            .H264 | .Hevc | .Av1 => true,
+            .Vp9 | .Mjpeg | .Copy => false,
+        },
+    }
+}
+
+/// Whether a video container legally carries a given encoded audio codec (matches fastconv).
+pub fn container_supports_audio(c: VideoContainer, codec: AudioCodec) -> bool {
+    match c {
+        .Mp4 => match codec {
+            .Aac | .Opus | .Mp3 | .Flac => true,
+            .Pcm | .Vorbis | .Alac | .Copy => false,
+        },
+        .Mov => match codec {
+            .Aac | .Opus | .Mp3 | .Flac | .Pcm => true,
+            .Vorbis | .Alac | .Copy => false,
+        },
+        .Mkv => match codec {
+            .Aac | .Opus | .Mp3 | .Vorbis | .Flac | .Pcm => true,
+            .Alac | .Copy => false,
+        },
+        .Webm => match codec {
+            .Opus | .Vorbis => true,
+            .Aac | .Mp3 | .Flac | .Pcm | .Alac | .Copy => false,
+        },
+        .Avi => match codec {
+            .Aac | .Opus | .Mp3 | .Pcm => true,
+            .Flac | .Vorbis | .Alac | .Copy => false,
+        },
+        .Ts => match codec {
+            .Aac | .Opus | .Mp3 => true,
+            .Flac | .Vorbis | .Pcm | .Alac | .Copy => false,
+        },
+    }
+}
+
+/// Default video codec for a video container when encoding.
+pub fn container_default_video(c: VideoContainer) -> VideoCodec {
+    match c {
+        .Webm => .Vp9,
+        .Mp4 | .Mov | .Mkv | .Avi | .Ts => .H264,
+    }
+}
+
+/// Default audio codec for video transcoding (matches fastconv: MKV defaults to AAC).
+pub fn container_default_audio(c: VideoContainer) -> AudioCodec {
+    match c {
+        .Webm => .Opus,
+        .Mp4 | .Mov | .Mkv | .Avi | .Ts => .Aac,
+    }
+}
+
+/// Default audio codec for --add-audio (matches fastconv: MKV/WebM use Opus).
+pub fn container_default_added_audio(c: VideoContainer) -> AudioCodec {
+    match c {
+        .Mkv | .Webm => .Opus,
+        .Mp4 | .Mov | .Avi | .Ts => .Aac,
+    }
+}
+
+/// Ordered animated image formats (6 bidirectional formats).
+@derive(Copy, Eq, Hash)
+pub enum AnimationFormat {
+    Gif,
+    Webp,
+    Apng,
+    Jxl,
+    Avif,
+    Heic,
+}
+
+/// Canonical lowercase file extension for an animated image format.
+pub fn animation_extension(fmt: AnimationFormat) -> str {
+    match fmt {
+        .Gif => "gif",
+        .Webp => "webp",
+        .Apng => "apng",
+        .Jxl => "jxl",
+        .Avif => "avif",
+        .Heic => "heic",
+    }
+}
+
+/// Parse an animated image format extension (case-sensitive lowercase).
+pub fn animation_from_extension(ext: str) -> AnimationFormat fails { Error } {
+    match ext {
+        "gif" => .Gif,
+        "webp" => .Webp,
+        "apng" | "png" => .Apng,
+        "jxl" => .Jxl,
+        "avif" => .Avif,
+        "heic" | "heif" | "heics" | "heifs" => .Heic,
+        _ => fail .UnknownFormat,
+    }
+}
+
+/// Unified closed sum across all 33 media target formats.
+@derive(Copy, Eq, Hash)
+pub enum MediaFormat {
+    Image(ImageFormat),
+    Audio(AudioFormat),
+    Video(VideoContainer),
+    Animation(AnimationFormat),
+}

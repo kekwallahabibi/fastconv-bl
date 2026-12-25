@@ -1,0 +1,111 @@
+namespace fastconv.verify
+
+test "spdx accepts agpl-compatible expressions and audited exceptions" {
+    validate_spdx("MIT")?
+    validate_spdx("MIT OR Apache-2.0")?
+    validate_spdx("AGPL-3.0-only OR Commercial")?
+    validate_spdx("Apache-2.0 WITH LLVM-exception")?
+    validate_spdx("GPL-2.0-or-later")?
+    validate_spdx("LGPL-2.1-only")?
+    validate_spdx("(MIT OR GPL-2.0-only) AND BSD-3-Clause")?
+    validate_spdx("MIT OR Apache-2.0 AND GPL-2.0-only")?
+}
+
+test "spdx rejects incompatible, bogus exceptions, and malformed inputs" {
+    let gpl2 = try { validate_spdx("GPL-2.0-only")? }
+    assert gpl2 is .Err(.IncompatibleLicense)
+
+    let classpath = try { validate_spdx("GPL-2.0-only WITH Classpath-exception-2.0")? }
+    assert classpath is .Err(.IncompatibleLicense)
+
+    let bogus_exc = try { validate_spdx("MIT WITH Proprietary-Restriction")? }
+    assert bogus_exc is .Err(.IncompatibleLicense)
+
+    let sneaky = try { validate_spdx("(MIT OR Apache-2.0) AND GPL-2.0-only")? }
+    assert sneaky is .Err(.IncompatibleLicense)
+
+    let commercial_only = try { validate_spdx("Commercial")? }
+    assert commercial_only is .Err(.IncompatibleLicense)
+
+    let juxt = try { validate_spdx("MIT Apache-2.0")? }
+    assert juxt is .Err(.UnexpectedToken)
+
+    let empty = try { validate_spdx("   ")? }
+    assert empty is .Err(.EmptyExpression)
+
+    let unclosed = try { validate_spdx("(MIT OR Apache-2.0")? }
+    assert unclosed is .Err(.UnclosedParen)
+
+    let too_deep = try {
+        validate_spdx("((((((((((((((((((((((((((((((((((MIT))))))))))))))))))))))))))))))))))")?
+    }
+    assert too_deep is .Err(.NestingTooDeep)
+}
+
+test "verify_repo clean MemFs baseline passes with zero findings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/domain")?
+        std.sys.Fs.make_dir_all("/repo/pkg/pipeline/gpu")?
+        std.sys.write_text("/repo/workspace.blood", "Workspace { members: [\"pkg/domain\"] }\n")?
+        std.sys.write_text("/repo/pkg/domain/package.blood", "Package { name: \"fastconv.domain\" caps: [] }\n")?
+        // Comment mentioning forbidden words & identifier my_dbg must NOT false-positive.
+        std.sys.write_text("/repo/pkg/domain/ok.blood", "// ffmpeg is fine in comments\npub fn my_dbg(x: u64) -> u64 { x }\n")?
+        std.sys.write_text("/repo/pkg/pipeline/gpu/package.blood", "Package { name: \"g\" ffi: Ffi { symbols: [\"cuInit\"] } }\n")?
+
+        let report = verify_repo("/repo/")?
+        assert report.findings.len() == 0
+        assert report.files_scanned == 1
+        assert report.manifests_scanned == 3
+    }
+}
+
+test "verify_repo catches bypasses with non-dot root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/domain")?
+        std.sys.Fs.make_dir_all("/repo/pkg/pipeline/gpu")?
+        std.sys.Fs.make_dir_all("/repo/tools/verify")?
+        // Omit workspace.blood to trigger workspace-manifest-missing.
+        // Dep { caps: [] } must NOT satisfy top-level caps: []!
+        std.sys.write_text("/repo/pkg/domain/package.blood", "Package {\n  name: \"fastconv.domain\"\n  deps: [Dep { name: \"fc.a\", caps: [] }]\n}\n")?
+        // Whitespace/path bypasses: needs\n{, dbg (, unsafe{, std.Unsafe, /usr/bin/ffmpeg
+        std.sys.write_text("/repo/pkg/domain/bad.blood", "pub fn f() needs\n{ std.sys.Fs } {\n  let u = std.Unsafe\n  let k = unsafe{ 1 }\n  dbg (k)\n}\nlet p = \"/usr/bin/ffmpeg\"\n")?
+        // Multiline wildcard symbols: must be caught.
+        std.sys.write_text("/repo/pkg/pipeline/gpu/package.blood", "Package {\n  name: \"g\"\n  ffi: Ffi {\n    symbols: [\n      \"cu*\"\n    ]\n  }\n}\n")?
+        // Lockfile with missing, unquoted, and bad SPDX expressions.
+        std.sys.write_text("/repo/package.lock", "name: \"a\"\nlicense: \"MIT\nname: \"b\"\nlicense: \"(MIT OR Apache-2.0) AND GPL-2.0-only\"\nname: \"c\"\n")?
+
+        let report = verify_repo("/repo")?
+        let has_ws = false
+        let has_caps = false
+        let has_needs = false
+        let has_unsafe_blk = false
+        let has_std_unsafe = false
+        let has_dbg = false
+        let has_ffmpeg = false
+        let has_wildcard = false
+        let has_spdx = false
+        let has_spdx_missing = false
+        for f in report.findings {
+            if f.rule == "workspace-manifest-missing" { has_ws = true }
+            if f.rule == "pure-pkg-caps-empty" { has_caps = true }
+            if f.rule == "pure-pkg-no-needs" { has_needs = true }
+            if f.rule == "no-unsafe-block" { has_unsafe_blk = true }
+            if f.rule == "no-std-unsafe-outside-ffi" { has_std_unsafe = true }
+            if f.rule == "no-dbg-in-prod" { has_dbg = true }
+            if f.rule == "no-ffmpeg-in-prod" { has_ffmpeg = true }
+            if f.rule == "exact-ffi-allowlist" { has_wildcard = true }
+            if f.rule == "spdx-license" { has_spdx = true }
+            if f.rule == "spdx-license-missing" { has_spdx_missing = true }
+        }
+        assert has_ws
+        assert has_caps
+        assert has_needs
+        assert has_unsafe_blk
+        assert has_std_unsafe
+        assert has_dbg
+        assert has_ffmpeg
+        assert has_wildcard
+        assert has_spdx
+        assert has_spdx_missing
+    }
+}

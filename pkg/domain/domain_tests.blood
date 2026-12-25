@@ -1,0 +1,244 @@
+namespace fastconv.domain
+
+test "image format matrix and extensions" {
+    assert image_can_decode(.Png)
+    assert !image_can_decode(.Heic)
+    assert image_supports_lossless(.Webp)
+    assert !image_supports_lossless(.Jpeg)
+    assert image_supports_quality(.Avif)
+    assert !image_supports_quality(.Png)
+    assert !image_supports_quality(.Gif)
+    assert image_extension(.Jpeg) == "jpg"
+    assert image_from_extension("jpeg")? == .Jpeg
+    assert image_from_extension("tiff")? == .Tiff
+    assert animation_from_extension("apng")? == .Apng
+    assert animation_from_extension("heics")? == .Heic
+    let bad = try { image_from_extension("psd")? }
+    assert bad is .Err(.UnknownFormat)
+    let bad_anim = try { animation_from_extension("mp4")? }
+    assert bad_anim is .Err(.UnknownFormat)
+}
+
+test "audio and video container matrices match fastconv" {
+    assert audio_default_codec(.Ogg) == .Vorbis
+    assert audio_default_codec(.Alac) == .Alac
+    assert audio_extension(.M4a) == "m4a"
+    assert audio_extension(.Alac) == "m4a"
+    assert audio_supports_codec(.Ogg, .Opus)
+    assert audio_supports_codec(.Ogg, .Flac)
+    assert audio_supports_codec(.M4a, .Alac)
+    assert !audio_supports_codec(.Wav, .Mp3)
+    assert !audio_supports_codec(.Flac, .Copy)
+
+    assert container_default_video(.Webm) == .Vp9
+    assert container_default_video(.Mp4) == .H264
+    // MKV transcode default is AAC; --add-audio default is Opus (matches fastconv).
+    assert container_default_audio(.Mkv) == .Aac
+    assert container_default_added_audio(.Mkv) == .Opus
+    assert container_default_audio(.Webm) == .Opus
+    assert container_default_audio(.Mp4) == .Aac
+
+    assert container_supports_video(.Webm, .Vp9)
+    assert container_supports_video(.Webm, .Av1)
+    assert !container_supports_video(.Webm, .H264)
+    assert !container_supports_video(.Mp4, .Mjpeg)
+    assert !container_supports_video(.Ts, .Vp9)
+    assert !container_supports_video(.Ts, .Mjpeg)
+    assert !container_supports_video(.Mp4, .Copy)
+
+    assert container_supports_audio(.Mp4, .Aac)
+    assert !container_supports_audio(.Mp4, .Vorbis)
+    assert !container_supports_audio(.Mp4, .Pcm)
+    assert container_supports_audio(.Mkv, .Vorbis)
+    assert container_supports_audio(.Webm, .Opus)
+    assert !container_supports_audio(.Webm, .Aac)
+    assert !container_supports_audio(.Ts, .Flac)
+
+    assert animation_extension(.Apng) == "apng"
+}
+
+test "mediacodec and nvenc hardware capability matrices match fastconv" {
+    assert gpu_supports_heic_image(.Nvenc)
+    assert gpu_supports_heic_image(.MediaCodec)
+    assert !gpu_supports_heic_image(.Vaapi)
+
+    assert gpu_supports_video_encode(.Nvenc, .H264)
+    assert gpu_supports_video_encode(.Nvenc, .Hevc)
+    assert !gpu_supports_video_encode(.Nvenc, .Av1)
+
+    // MediaCodec supports H264/HEVC/AV1, NOT VP9.
+    assert gpu_supports_video_encode(.MediaCodec, .H264)
+    assert gpu_supports_video_encode(.MediaCodec, .Hevc)
+    assert gpu_supports_video_encode(.MediaCodec, .Av1)
+    assert !gpu_supports_video_encode(.MediaCodec, .Vp9)
+    assert !gpu_supports_video_encode(.Vaapi, .H264)
+}
+
+test "quality and dimensions validation" {
+    assert Quality.from_u8(0)?.value() == 0
+    assert Quality.from_u8(100)?.value() == 100
+    let over = try { Quality.from_u8(101)? }
+    assert over is .Err(.QualityOutOfRange)
+
+    let d = Dimensions.even_from_wh(3840, 2160)?
+    assert d.width() == 3840
+    assert d.height() == 2160
+    assert d.pixel_count() == 8294400
+
+    let max_d = Dimensions.from_wh(65535, 65535)?
+    assert max_d.pixel_count() == 4294836225
+
+    let odd_w = try { Dimensions.even_from_wh(1921, 1080)? }
+    assert odd_w is .Err(.OddVideoDimensions)
+
+    let odd_h = try { Dimensions.even_from_wh(1920, 1081)? }
+    assert odd_h is .Err(.OddVideoDimensions)
+
+    let zero = try { Dimensions.from_wh(0, 100)? }
+    assert zero is .Err(.InvalidDimensions)
+
+    let huge = try { Dimensions.from_wh(65536, 10)? }
+    assert huge is .Err(.InvalidDimensions)
+}
+
+test "image compression legality and distinct errors" {
+    assert image_compression_from(.Png, true, .None)? == .Lossless
+    let png_q = try { image_compression_from(.Png, false, .Some(80))? }
+    assert png_q is .Err(.QualityNotAllowedForLossless)
+
+    let gif_q = try { image_compression_from(.Gif, false, .Some(80))? }
+    assert gif_q is .Err(.QualityNotSupported)
+
+    let both = try { image_compression_from(.Webp, true, .Some(80))? }
+    assert both is .Err(.QualityNotAllowedForLossless)
+
+    let jpg_ll = try { image_compression_from(.Jpeg, true, .None)? }
+    assert jpg_ll is .Err(.LosslessNotSupported)
+
+    let jxl_q = image_compression_from(.Jxl, false, .Some(80))?
+    assert jxl_q is .Lossy { quality: _ }
+}
+
+test "execution plans enforce validated factory invariants" {
+    // Valid CPU & GPU HEIC plans (NVENC and MediaCodec)
+    let cpu_png = plan_image(.Webp, .Png, true, .None, .Cpu)?.as_plan()
+    assert cpu_png is .ImageCpu { source: .Webp, target: .Png, compression: .Lossless }
+
+    let gpu_heic = plan_image(.Png, .Heic, false, .Some(80), .Gpu(.Nvenc))?.as_plan()
+    assert gpu_heic is .ImageGpuHeic { backend: .Nvenc, source: .Png, quality: _ }
+
+    let mc_heic = plan_image(.Png, .Heic, false, .None, .Gpu(.MediaCodec))?.as_plan()
+    assert mc_heic is .ImageGpuHeic { backend: .MediaCodec, source: .Png, quality: _ }
+
+    let heic_src = try { plan_image(.Heic, .Png, true, .None, .Cpu)? }
+    assert heic_src is .Err(.UnsupportedInputFormat)
+
+    let gpu_png = try { plan_image(.Webp, .Png, true, .None, .Gpu(.Nvenc))? }
+    assert gpu_png is .Err(.GpuImageOnlyHeic)
+
+    let gpu_vaapi = try { plan_image(.Png, .Heic, false, .Some(80), .Gpu(.Vaapi))? }
+    assert gpu_vaapi is .Err(.UnsupportedGpuBackend)
+
+    // Audio plan validation
+    let aud_ok = plan_audio(.Ogg, .Some(.Opus), .Cpu)?.as_plan()
+    assert aud_ok is .AudioCpu { codec: .Opus, target: .Ogg }
+
+    let aud_bad = try { plan_audio(.Wav, .Some(.Mp3), .Cpu)? }
+    assert aud_bad is .Err(.IncompatibleContainerCodec)
+
+    let aud_copy = try { plan_audio(.Flac, .Some(.Copy), .Cpu)? }
+    assert aud_copy is .Err(.InvalidCodecCopy)
+
+    let aud_gpu = try { plan_audio(.Flac, .None, .Gpu(.Nvenc))? }
+    assert aud_gpu is .Err(.GpuAudioUnsupported)
+
+    // Video plan validation
+    let remux_ok = plan_remux(.Mp4, .Mkv).as_plan()
+    assert remux_ok is .Remux { source: .Mp4, target: .Mkv }
+
+    let vid_ok = plan_video_cpu(.Mp4, .H264, .Some(.Aac))?.as_plan()
+    assert vid_ok is .VideoCpu { container: .Mp4, video: .H264, audio: .Some(.Aac) }
+
+    let vid_copy = try { plan_video_cpu(.Mp4, .Copy, .None)? }
+    assert vid_copy is .Err(.InvalidCodecCopy)
+
+    let vid_bad_aud = try { plan_video_cpu(.Webm, .Vp9, .Some(.Aac))? }
+    assert vid_bad_aud is .Err(.IncompatibleContainerCodec)
+
+    let vid_aud_copy = try { plan_video_cpu(.Mp4, .H264, .Some(.Copy))? }
+    assert vid_aud_copy is .Err(.InvalidCodecCopy)
+
+    let hevc_cpu = try { plan_video_cpu(.Mp4, .Hevc, .None)? }
+    assert hevc_cpu is .Err(.CpuHevcVideoUnsupported)
+
+    let webm_h264 = try { plan_video_cpu(.Webm, .H264, .None)? }
+    assert webm_h264 is .Err(.IncompatibleContainerCodec)
+
+    // GPU zero-copy validation
+    let zc_filter = try {
+        plan_video_gpu_zero_copy(.Nvenc, .Mp4, .H264, ZeroCopyChecks { cpu_pixel_filters: true, audio_transcode: false })?
+    }
+    assert zc_filter is .Err(.GpuZeroCopyRejectsCpuFilters)
+
+    let zc_audio = try {
+        plan_video_gpu_zero_copy(.Nvenc, .Mp4, .H264, ZeroCopyChecks { cpu_pixel_filters: false, audio_transcode: true })?
+    }
+    assert zc_audio is .Err(.GpuZeroCopyRejectsAudio)
+
+    let zc_copy = try {
+        plan_video_gpu_zero_copy(.Nvenc, .Mp4, .Copy, ZeroCopyChecks { cpu_pixel_filters: false, audio_transcode: false })?
+    }
+    assert zc_copy is .Err(.InvalidCodecCopy)
+
+    let zc_mc_av1 = plan_video_gpu_zero_copy(.MediaCodec, .Mp4, .Av1, ZeroCopyChecks { cpu_pixel_filters: false, audio_transcode: false })?.as_plan()
+    assert zc_mc_av1 is .VideoGpuZeroCopy { backend: .MediaCodec, container: .Mp4, video: .Av1 }
+
+    let zc_mc_vp9 = try {
+        plan_video_gpu_zero_copy(.MediaCodec, .Mp4, .Vp9, ZeroCopyChecks { cpu_pixel_filters: false, audio_transcode: false })?
+    }
+    assert zc_mc_vp9 is .Err(.UnsupportedGpuBackend)
+
+    // Frames & Stack plans
+    let fr_ok = plan_frames_cpu(.Png, true, .None)?.as_plan()
+    assert fr_ok is .FramesCpu { target: .Png, compression: .Lossless }
+
+    let fr_bad = try { plan_frames_cpu(.Jpeg, true, .None)? }
+    assert fr_bad is .Err(.LosslessNotSupported)
+
+    let st_mc = try { plan_stack_video(.Mp4, .H264, .Gpu(.MediaCodec))? }
+    assert st_mc is .Err(.UnsupportedGpuBackend)
+
+    let st_ok = plan_stack_video(.Mp4, .H264, .Gpu(.Nvenc))?.as_plan()
+    assert st_ok is .StackVideo { container: .Mp4, video: .H264, backend: .Gpu(.Nvenc) }
+}
+
+test "resource budget bounds, admission, and loop count" {
+    let b = ResourceBudget.desktop_default(4)?
+    assert b.max_workers() == 4
+    assert b.streaming_video_cap_bytes() == 256 * 1024 * 1024
+    assert b.max_memory_bytes() == 3 * 1024 * 1024 * 1024
+
+    let m = ResourceBudget.mobile_default(2)?
+    assert m.streaming_video_cap_bytes() == 128 * 1024 * 1024
+
+    let bytes = b.admit_image(Dimensions.from_wh(3840, 2160)?, 4)?
+    assert bytes == 3840 * 2160 * 4
+
+    let huge_img = try { m.admit_image(Dimensions.from_wh(20000, 20000)?, 4)? }
+    assert huge_img is .Err(.BudgetExceeded)
+
+    let bad_workers = try { ResourceBudget.desktop_default(0)? }
+    assert bad_workers is .Err(.InvalidBudget)
+
+    let too_many_workers = try { ResourceBudget.desktop_default(MAX_WORKERS + 1)? }
+    assert too_many_workers is .Err(.InvalidBudget)
+
+    let bad_cap = try { ResourceBudget.from_limits(1024, 2048, 1)? }
+    assert bad_cap is .Err(.InvalidBudget)
+
+    assert LoopCount.from_u16(0) == .Infinite
+    assert LoopCount.from_u16(65535) == .Times(65535)
+    assert LoopCount.from_positive(3)? == .Times(3)
+    let bad_loop = try { LoopCount.from_positive(0)? }
+    assert bad_loop is .Err(.InvalidLoopCount)
+}
