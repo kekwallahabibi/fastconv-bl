@@ -1,0 +1,61 @@
+namespace fastconv.domain
+
+/// Known hardware media acceleration backends.
+@derive(Copy, Eq, Hash)
+pub enum GpuBackend {
+    Nvenc,
+    Vaapi,
+    Vulkan,
+    Qsv,
+    Amf,
+    VideoToolbox,
+    MediaCodec,
+}
+
+/// Requested execution backend (explicit, zero silent fallback).
+@derive(Copy, Eq, Hash)
+pub enum BackendChoice {
+    Auto,
+    Cpu,
+    Gpu(GpuBackend),
+}
+
+/// Hardware decode selection for video transcoding.
+@derive(Copy, Eq, Hash)
+pub enum HwDecodeMode {
+    Auto,
+    Cpu,
+    Nvdec,
+    MediaCodec,
+}
+
+/// Advertised hardware capability level reported by probe.
+@derive(Copy, Eq, Hash)
+pub enum GpuCapability {
+    EncodeAndDecode,
+    DecodeOnly,
+    ComputeOnly,
+}
+
+/// Whether a GPU backend supports still-image HEIC hardware encoding (matches fastconv).
+pub fn gpu_supports_heic_image(backend: GpuBackend) -> bool {
+    match backend {
+        .Nvenc | .MediaCodec => true,
+        .Vaapi | .Vulkan | .Qsv | .Amf | .VideoToolbox => false,
+    }
+}
+
+/// Whether a GPU backend supports zero-copy video encode for a given codec (matches fastconv).
+pub fn gpu_supports_video_encode(backend: GpuBackend, codec: VideoCodec) -> bool {
+    match backend {
+        .Nvenc => match codec {
+            .H264 | .Hevc => true,
+            .Av1 | .Vp9 | .Mjpeg | .Copy => false,
+        },
+        .MediaCodec => match codec {
+            .H264 | .Hevc | .Av1 => true,
+            .Vp9 | .Mjpeg | .Copy => false,
+        },
+        .Vaapi | .Vulkan | .Qsv | .Amf | .VideoToolbox => false,
+    }
+}

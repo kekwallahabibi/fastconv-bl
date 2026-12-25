@@ -1,0 +1,247 @@
+namespace fastconv.verify
+
+/// Error from parsing or evaluating an SPDX license expression.
+@derive(Copy, Eq)
+pub enum SpdxError {
+    EmptyExpression,
+    UnexpectedToken,
+    UnclosedParen,
+    NestingTooDeep,
+    IncompatibleLicense,
+}
+
+priv const MAX_SPDX_DEPTH: u32 = 32
+
+priv enum Token {
+    Id(str),
+    And,
+    Or,
+    With,
+    LParen,
+    RParen,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9')
+}
+
+priv fn is_spdx_id_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_' || b == ':'
+}
+
+/// Validate SPDX 2.3 Annex D.1 identifier syntax: must start with ASCII alnum,
+/// and `+` is permitted only once at the very end of the identifier.
+priv fn is_valid_spdx_id(word: str) -> bool {
+    let n = word.len()
+    if n == 0 || !is_ascii_alnum(word.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while (i < n) {
+        let b = word.byte(i)
+        if b == '+' {
+            return i + 1 == n
+        }
+        if !is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' && b != ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// ASCII lowercase normalization for SPDX 2.3 Annex D.2 case-insensitive ID matching.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8(vec) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn tokenize_spdx(expr: str) -> Vec<Token> fails { SpdxError } {
+    let tokens: Vec<Token> = []
+    let n = expr.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = expr.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else if b == '(' {
+            tokens.push(.LParen)
+            i += 1
+        } else if b == ')' {
+            tokens.push(.RParen)
+            i += 1
+        } else if is_spdx_id_byte(b) {
+            let start = i
+            while (i < n && is_spdx_id_byte(expr.byte(i))) {
+                i += 1
+            }
+            let word = expr[start..i]
+            // Operators remain strictly case-sensitive per SPDX 2.3 Annex D.2.
+            if word == "AND" {
+                tokens.push(.And)
+            } else if word == "OR" {
+                tokens.push(.Or)
+            } else if word == "WITH" {
+                tokens.push(.With)
+            } else {
+                if !is_valid_spdx_id(word) {
+                    fail .UnexpectedToken
+                }
+                tokens.push(.Id(word.clone()))
+            }
+        } else {
+            fail .UnexpectedToken
+        }
+    }
+    tokens
+}
+
+/// Strict allowlist of AGPL-3.0-only-compatible standalone SPDX license IDs (lowercased).
+priv fn is_allowed_license_id(id: str) -> bool {
+    let lower = ascii_lower(id)
+    match lower {
+        "mit" | "mit-0" | "apache-2.0" | "bsd-2-clause" | "bsd-3-clause" |
+        "zlib" | "isc" | "unlicense" | "cc0-1.0" | "mpl-2.0" |
+        "agpl-3.0" | "agpl-3.0-only" | "agpl-3.0-or-later" |
+        "gpl-3.0" | "gpl-3.0-only" | "gpl-3.0-or-later" |
+        "gpl-2.0-or-later" |
+        "lgpl-3.0" | "lgpl-3.0-only" | "lgpl-3.0-or-later" |
+        "lgpl-2.1-only" | "lgpl-2.1-or-later" |
+        "unicode-3.0" | "unicode-dfs-2016" | "bsl-1.0" | "0bsd" => true,
+        _ => false,
+    }
+}
+
+/// Strict allowlist of audited `(license_id, exception_id)` pairs (case-insensitive).
+/// Unknown exceptions MUST fail closed (false), never fall through to base license.
+priv fn is_allowed_with_exception(license_id: str, exc_id: str) -> bool {
+    let lic = ascii_lower(license_id)
+    let exc = ascii_lower(exc_id)
+    if lic == "apache-2.0" && exc == "llvm-exception" {
+        return true
+    }
+    false
+}
+
+priv fn parse_atom(tokens: [Token], mut pos: u64, depth: u32) -> bool fails { SpdxError } {
+    if pos >= tokens.len() {
+        fail .UnexpectedToken
+    }
+    match tokens[pos] {
+        .LParen => {
+            if depth >= MAX_SPDX_DEPTH {
+                fail .NestingTooDeep
+            }
+            pos += 1
+            let ok = parse_or(tokens, mut pos, depth + 1)?
+            if pos >= tokens.len() {
+                fail .UnclosedParen
+            }
+            match tokens[pos] {
+                .RParen => {
+                    pos += 1
+                    ok
+                },
+                _ => fail .UnclosedParen,
+            }
+        },
+        .Id(id) => {
+            pos += 1
+            if pos < tokens.len() {
+                match tokens[pos] {
+                    .With => {
+                        pos += 1
+                        if pos >= tokens.len() {
+                            fail .UnexpectedToken
+                        }
+                        match tokens[pos] {
+                            .Id(exc) => {
+                                pos += 1
+                                is_allowed_with_exception(id, exc)
+                            },
+                            _ => fail .UnexpectedToken,
+                        }
+                    },
+                    _ => is_allowed_license_id(id),
+                }
+            } else {
+                is_allowed_license_id(id)
+            }
+        },
+        _ => fail .UnexpectedToken,
+    }
+}
+
+priv fn parse_and(tokens: [Token], mut pos: u64, depth: u32) -> bool fails { SpdxError } {
+    let ok = parse_atom(tokens, mut pos, depth)?
+    while (pos < tokens.len()) {
+        match tokens[pos] {
+            .And => {
+                pos += 1
+                let rhs = parse_atom(tokens, mut pos, depth)?
+                ok = ok && rhs
+            },
+            _ => break,
+        }
+    }
+    ok
+}
+
+priv fn parse_or(tokens: [Token], mut pos: u64, depth: u32) -> bool fails { SpdxError } {
+    let ok = parse_and(tokens, mut pos, depth)?
+    while (pos < tokens.len()) {
+        match tokens[pos] {
+            .Or => {
+                pos += 1
+                let rhs = parse_and(tokens, mut pos, depth)?
+                ok = ok || rhs
+            },
+            _ => break,
+        }
+    }
+    ok
+}
+
+/// Human-readable reason for an SpdxError variant.
+pub fn spdx_error_label(err: SpdxError) -> str {
+    match err {
+        .EmptyExpression => "empty SPDX expression",
+        .UnexpectedToken => "malformed SPDX syntax",
+        .UnclosedParen => "unclosed parenthesis in SPDX expression",
+        .NestingTooDeep => "SPDX parenthesis nesting exceeded limit",
+        .IncompatibleLicense => "license incompatible with AGPL-3.0-only",
+    }
+}
+
+/// Validate a full parenthesized SPDX expression for AGPL-3.0-only compatibility.
+pub fn validate_spdx(expr: str) -> () fails { SpdxError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail .EmptyExpression
+    }
+    let tokens = tokenize_spdx(trimmed)?
+    if tokens.is_empty() {
+        fail .EmptyExpression
+    }
+    let pos: u64 = 0
+    let ok = parse_or(tokens.view_of(), mut pos, 0)?
+    if pos != tokens.len() {
+        fail .UnexpectedToken
+    }
+    if !ok {
+        fail .IncompatibleLicense
+    }
+}

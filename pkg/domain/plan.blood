@@ -1,0 +1,534 @@
+namespace fastconv.domain
+
+/// Maximum supported worker concurrency and memory budget bounds (R-MEM-06).
+pub const MAX_WORKERS: u32 = 256
+pub const MAX_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024
+
+/// Closed error type for invalid domain invariants and forbidden execution plans.
+@derive(Copy, Eq)
+pub enum Error {
+    UnknownFormat,
+    UnsupportedInputFormat,
+    QualityOutOfRange,
+    QualityNotAllowedForLossless,
+    QualityNotSupported,
+    LosslessNotSupported,
+    InvalidDimensions,
+    OddVideoDimensions,
+    InvalidLoopCount,
+    InvalidBudget,
+    BudgetExceeded,
+    IncompatibleContainerCodec,
+    CpuHevcVideoUnsupported,
+    UnsupportedGpuBackend,
+    GpuImageOnlyHeic,
+    GpuAudioUnsupported,
+    GpuZeroCopyRejectsCpuFilters,
+    GpuZeroCopyRejectsAudio,
+    InvalidCodecCopy,
+}
+
+/// Validated lossy quality factor in 0..=100.
+@derive(Copy, Eq)
+pub struct Quality {
+    priv value: u8
+}
+
+/// Construct a validated Quality in 0..=100.
+pub fn Quality.from_u8(v: u8) -> Quality fails { Error } {
+    if v > 100 {
+        fail .QualityOutOfRange
+    }
+    Quality { value: v }
+}
+
+/// Return the validated quality value.
+pub fn Quality.value(q: Quality) -> u8 {
+    q.value
+}
+
+/// Domain-legal compression mode for a still image output.
+@derive(Copy, Eq)
+pub enum ImageCompression {
+    Default,
+    Lossless,
+    Lossy { quality: Quality },
+}
+
+/// Build a domain-legal ImageCompression for a target image format.
+pub fn image_compression_from(
+    fmt: ImageFormat,
+    lossless: bool,
+    quality: Option<u8>,
+) -> ImageCompression fails { Error } {
+    if lossless {
+        if quality.is_some() {
+            fail .QualityNotAllowedForLossless
+        }
+        if !image_supports_lossless(fmt) {
+            fail .LosslessNotSupported
+        }
+        return .Lossless
+    }
+    match quality {
+        .Some(q) => {
+            if !image_supports_quality(fmt) {
+                if image_supports_lossless(fmt) {
+                    fail .QualityNotAllowedForLossless
+                }
+                fail .QualityNotSupported
+            }
+            .Lossy { quality: Quality.from_u8(q)? }
+        },
+        .None => .Default,
+    }
+}
+
+/// Validated non-zero pixel dimensions with overflow-safe area math.
+@derive(Copy, Eq)
+pub struct Dimensions {
+    priv width: u32
+    priv height: u32
+}
+
+/// Construct non-zero dimensions bounded to 65,535 per axis.
+pub fn Dimensions.from_wh(width: u32, height: u32) -> Dimensions fails { Error } {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        fail .InvalidDimensions
+    }
+    Dimensions { width: width, height: height }
+}
+
+/// Construct non-zero even dimensions required by YUV420/video encoders.
+pub fn Dimensions.even_from_wh(width: u32, height: u32) -> Dimensions fails { Error } {
+    let dims = Dimensions.from_wh(width, height)?
+    if (dims.width & 1) != 0 || (dims.height & 1) != 0 {
+        fail .OddVideoDimensions
+    }
+    dims
+}
+
+/// Return the validated width in pixels.
+pub fn Dimensions.width(dims: Dimensions) -> u32 {
+    dims.width
+}
+
+/// Return the validated height in pixels.
+pub fn Dimensions.height(dims: Dimensions) -> u32 {
+    dims.height
+}
+
+/// Return total pixel count using wide u64 math (cannot overflow for <= 65535^2).
+pub fn Dimensions.pixel_count(dims: Dimensions) -> u64 {
+    dims.width.to_u64() * dims.height.to_u64()
+}
+
+/// Validated strictly positive finite loop count (1..=65535).
+@derive(Copy, Eq)
+pub struct PositiveCount {
+    priv value: u16
+}
+
+/// Construct a validated positive count in 1..=65535.
+pub fn PositiveCount.from_u16(n: u16) -> PositiveCount fails { Error } {
+    if n == 0 {
+        fail .InvalidLoopCount
+    }
+    PositiveCount { value: n }
+}
+
+/// Return the validated positive count.
+pub fn PositiveCount.value(c: PositiveCount) -> u16 {
+    c.value
+}
+
+/// Loop count for animated image outputs only (never carried by video plans).
+/// Zero finite counts are unrepresentable via PositiveCount.
+@derive(Copy, Eq)
+pub enum LoopCount {
+    Infinite,
+    Times(PositiveCount),
+}
+
+/// Convert loop count flag (0 means infinite; 1..=65535 finite).
+pub fn LoopCount.from_u16(n: u16) -> LoopCount {
+    if n == 0 {
+        .Infinite
+    } else {
+        .Times(PositiveCount { value: n })
+    }
+}
+
+/// Validate a strictly positive finite loop count (rejects 0 with InvalidLoopCount).
+pub fn LoopCount.from_positive(n: u16) -> LoopCount fails { Error } {
+    .Times(PositiveCount.from_u16(n)?)
+}
+
+/// Memory and worker concurrency budget enforced before allocations grow.
+@derive(Copy, Eq)
+pub struct ResourceBudget {
+    priv max_memory_bytes: u64
+    priv streaming_video_cap_bytes: u64
+    priv max_workers: u32
+}
+
+/// Default desktop budget matching fastconv's 256 MiB streaming video admission cap.
+pub fn ResourceBudget.desktop_default(workers: u32) -> ResourceBudget fails { Error } {
+    ResourceBudget.from_limits(3 * 1024 * 1024 * 1024, 256 * 1024 * 1024, workers)?
+}
+
+/// Conservative mobile budget.
+pub fn ResourceBudget.mobile_default(workers: u32) -> ResourceBudget fails { Error } {
+    ResourceBudget.from_limits(512 * 1024 * 1024, 128 * 1024 * 1024, workers)?
+}
+
+/// Validate explicit memory and worker caps with upper bounds (R-MEM-06).
+pub fn ResourceBudget.from_limits(
+    max_memory_bytes: u64,
+    streaming_video_cap_bytes: u64,
+    max_workers: u32,
+) -> ResourceBudget fails { Error } {
+    if max_memory_bytes == 0 || streaming_video_cap_bytes == 0 || max_workers == 0 {
+        fail .InvalidBudget
+    }
+    if max_workers > MAX_WORKERS || max_memory_bytes > MAX_MEMORY_BUDGET_BYTES {
+        fail .InvalidBudget
+    }
+    if streaming_video_cap_bytes > max_memory_bytes {
+        fail .InvalidBudget
+    }
+    ResourceBudget {
+        max_memory_bytes: max_memory_bytes,
+        streaming_video_cap_bytes: streaming_video_cap_bytes,
+        max_workers: max_workers,
+    }
+}
+
+/// Check that a raw decoded frame of dims * bytes_per_pixel fits inside max_memory_bytes.
+pub fn ResourceBudget.admit_image(
+    budget: ResourceBudget,
+    dims: Dimensions,
+    bytes_per_pixel: u8,
+) -> u64 fails { Error } {
+    let bpp = bytes_per_pixel.to_u64()
+    if bpp == 0 {
+        fail .InvalidBudget
+    }
+    let pixels = dims.pixel_count()
+    if pixels > budget.max_memory_bytes / bpp {
+        fail .BudgetExceeded
+    }
+    pixels * bpp
+}
+
+/// Total admission memory budget in bytes.
+pub fn ResourceBudget.max_memory_bytes(budget: ResourceBudget) -> u64 {
+    budget.max_memory_bytes
+}
+
+/// Single streaming video track admission ceiling in bytes.
+pub fn ResourceBudget.streaming_video_cap_bytes(budget: ResourceBudget) -> u64 {
+    budget.streaming_video_cap_bytes
+}
+
+/// Maximum worker concurrency allowed under this budget.
+pub fn ResourceBudget.max_workers(budget: ResourceBudget) -> u32 {
+    budget.max_workers
+}
+
+/// Execution plan payload. Always construct through the `plan_*` factories, which
+/// return `ValidatedPlan` so callers cannot bypass domain invariants.
+@derive(Copy, Eq)
+pub enum ExecutionPlan {
+    ImageCpu {
+        source: ImageFormat,
+        target: ImageFormat,
+        compression: ImageCompression,
+    },
+    ImageGpuHeic {
+        backend: GpuBackend,
+        source: ImageFormat,
+        quality: Quality,
+    },
+    AudioCpu {
+        codec: AudioCodec,
+        target: AudioFormat,
+    },
+    Remux {
+        source: VideoContainer,
+        target: VideoContainer,
+    },
+    VideoCpu {
+        container: VideoContainer,
+        video: VideoCodec,
+        audio: Option<AudioCodec>,
+    },
+    VideoGpuZeroCopy {
+        backend: GpuBackend,
+        container: VideoContainer,
+        video: VideoCodec,
+    },
+    AnimationCpu {
+        target: AnimationFormat,
+        loop_count: LoopCount,
+    },
+    FramesCpu {
+        target: ImageFormat,
+        compression: ImageCompression,
+    },
+    StackAnimationCpu {
+        target: AnimationFormat,
+        loop_count: LoopCount,
+    },
+    StackVideo {
+        container: VideoContainer,
+        video: VideoCodec,
+        backend: BackendChoice,
+    },
+}
+
+/// Opaque handle proving an ExecutionPlan was constructed via a validating factory.
+@derive(Copy, Eq)
+pub struct ValidatedPlan {
+    priv inner: ExecutionPlan
+}
+
+/// Inspect the validated ExecutionPlan payload.
+pub fn ValidatedPlan.as_plan(vp: ValidatedPlan) -> ExecutionPlan {
+    vp.inner
+}
+
+/// Construct a validated still-image conversion plan (explicit CPU vs GPU HEIC).
+pub fn plan_image(
+    source: ImageFormat,
+    target: ImageFormat,
+    lossless: bool,
+    quality: Option<u8>,
+    backend: BackendChoice,
+) -> ValidatedPlan fails { Error } {
+    if !image_can_decode(source) {
+        fail .UnsupportedInputFormat
+    }
+    let compression = image_compression_from(target, lossless, quality)?
+    match backend {
+        .Auto | .Cpu => ValidatedPlan {
+            inner: .ImageCpu {
+                source: source,
+                target: target,
+                compression: compression,
+            },
+        },
+        .Gpu(gpu) => {
+            match target {
+                .Heic => {
+                    if !gpu_supports_heic_image(gpu) {
+                        fail .UnsupportedGpuBackend
+                    }
+                    let q = match compression {
+                        .Lossy { quality: q_val } => q_val,
+                        .Default => Quality.from_u8(80)?,
+                        .Lossless => fail .LosslessNotSupported,
+                    }
+                    ValidatedPlan {
+                        inner: .ImageGpuHeic {
+                            backend: gpu,
+                            source: source,
+                            quality: q,
+                        },
+                    }
+                },
+                .Png | .Jpeg | .Webp | .Bmp | .Qoi | .Tiff | .Jxl | .Avif | .Gif | .Ico | .Pnm => fail .GpuImageOnlyHeic,
+            }
+        },
+    }
+}
+
+/// Construct a validated audio conversion plan (CPU-only; validates container/codec pair).
+pub fn plan_audio(
+    target: AudioFormat,
+    codec: Option<AudioCodec>,
+    backend: BackendChoice,
+) -> ValidatedPlan fails { Error } {
+    match backend {
+        .Auto | .Cpu => {
+            let chosen = codec ?? audio_default_codec(target)
+            if chosen == .Copy {
+                fail .InvalidCodecCopy
+            }
+            if !audio_supports_codec(target, chosen) {
+                fail .IncompatibleContainerCodec
+            }
+            ValidatedPlan { inner: .AudioCpu { codec: chosen, target: target } }
+        },
+        .Gpu(_) => fail .GpuAudioUnsupported,
+    }
+}
+
+/// Construct a validated zero-re-encode container remux plan, checking that all
+/// probed video/audio stream codecs are representable in the target container.
+pub fn plan_remux(
+    source: VideoContainer,
+    target: VideoContainer,
+    video_codecs: [VideoCodec],
+    audio_codecs: [AudioCodec],
+) -> ValidatedPlan fails { Error } {
+    for vc in video_codecs {
+        if vc == .Copy {
+            fail .InvalidCodecCopy
+        }
+        if !container_supports_video(target, vc) {
+            fail .IncompatibleContainerCodec
+        }
+    }
+    for ac in audio_codecs {
+        if ac == .Copy {
+            fail .InvalidCodecCopy
+        }
+        if !container_supports_audio(target, ac) {
+            fail .IncompatibleContainerCodec
+        }
+    }
+    ValidatedPlan { inner: .Remux { source: source, target: target } }
+}
+
+/// Construct a validated CPU video encode plan (rejects .Copy, CPU HEVC, and bad audio/video pairs).
+pub fn plan_video_cpu(
+    container: VideoContainer,
+    video: VideoCodec,
+    audio: Option<AudioCodec>,
+) -> ValidatedPlan fails { Error } {
+    if video == .Copy {
+        fail .InvalidCodecCopy
+    }
+    if !container_supports_video(container, video) {
+        fail .IncompatibleContainerCodec
+    }
+    if audio is .Some(ac) {
+        if ac == .Copy {
+            fail .InvalidCodecCopy
+        }
+        if !container_supports_audio(container, ac) {
+            fail .IncompatibleContainerCodec
+        }
+    }
+    match video {
+        .Hevc => fail .CpuHevcVideoUnsupported,
+        .H264 | .Av1 | .Vp9 | .Mjpeg | .Copy => ValidatedPlan {
+            inner: .VideoCpu {
+                container: container,
+                video: video,
+                audio: audio,
+            },
+        },
+    }
+}
+
+/// Features requested for a video job that must be checked before GPU zero-copy.
+@derive(Copy, Eq)
+pub struct ZeroCopyChecks {
+    pub cpu_pixel_filters: bool
+    pub audio_transcode: bool
+}
+
+/// Construct a validated GPU zero-copy video plan (statically rejects CPU pixel filters, audio, & .Copy).
+pub fn plan_video_gpu_zero_copy(
+    backend: GpuBackend,
+    container: VideoContainer,
+    video: VideoCodec,
+    checks: ZeroCopyChecks,
+) -> ValidatedPlan fails { Error } {
+    if checks.cpu_pixel_filters {
+        fail .GpuZeroCopyRejectsCpuFilters
+    }
+    if checks.audio_transcode {
+        fail .GpuZeroCopyRejectsAudio
+    }
+    if video == .Copy {
+        fail .InvalidCodecCopy
+    }
+    if !container_supports_video(container, video) {
+        fail .IncompatibleContainerCodec
+    }
+    if !gpu_supports_video_encode(backend, video) {
+        fail .UnsupportedGpuBackend
+    }
+    ValidatedPlan {
+        inner: .VideoGpuZeroCopy {
+            backend: backend,
+            container: container,
+            video: video,
+        },
+    }
+}
+
+/// Construct a validated CPU animation output plan.
+pub fn plan_animation_cpu(target: AnimationFormat, loop_count: LoopCount) -> ValidatedPlan {
+    ValidatedPlan {
+        inner: .AnimationCpu {
+            target: target,
+            loop_count: loop_count,
+        },
+    }
+}
+
+/// Construct a validated CPU still-frame extraction plan.
+pub fn plan_frames_cpu(
+    target: ImageFormat,
+    lossless: bool,
+    quality: Option<u8>,
+) -> ValidatedPlan fails { Error } {
+    let compression = image_compression_from(target, lossless, quality)?
+    ValidatedPlan {
+        inner: .FramesCpu {
+            target: target,
+            compression: compression,
+        },
+    }
+}
+
+/// Construct a validated CPU image-stack animation plan.
+pub fn plan_stack_animation_cpu(target: AnimationFormat, loop_count: LoopCount) -> ValidatedPlan {
+    ValidatedPlan {
+        inner: .StackAnimationCpu {
+            target: target,
+            loop_count: loop_count,
+        },
+    }
+}
+
+/// Construct a validated image-stack video plan (excludes .Copy, CPU HEVC, and MediaCodec per R-MOBILE-04).
+pub fn plan_stack_video(
+    container: VideoContainer,
+    video: VideoCodec,
+    backend: BackendChoice,
+) -> ValidatedPlan fails { Error } {
+    if video == .Copy {
+        fail .InvalidCodecCopy
+    }
+    if !container_supports_video(container, video) {
+        fail .IncompatibleContainerCodec
+    }
+    match backend {
+        .Auto => (),
+        .Cpu => {
+            if video == .Hevc {
+                fail .CpuHevcVideoUnsupported
+            }
+        },
+        .Gpu(gpu) => {
+            if gpu == .MediaCodec {
+                fail .UnsupportedGpuBackend
+            }
+            if !gpu_supports_video_encode(gpu, video) {
+                fail .UnsupportedGpuBackend
+            }
+        },
+    }
+    ValidatedPlan {
+        inner: .StackVideo {
+            container: container,
+            video: video,
+            backend: backend,
+        },
+    }
+}

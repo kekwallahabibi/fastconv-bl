@@ -1,0 +1,9 @@
+Package {
+    name: "fastconv.cli"
+    version: "0.1.0"
+    entry: "fastconv.cli.main"
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "fastconv.domain", caps: [] }
+    ]
+}

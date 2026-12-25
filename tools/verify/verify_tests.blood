@@ -1,0 +1,134 @@
+namespace fastconv.verify
+
+test "spdx accepts agpl-compatible expressions, case-insensitive IDs, and audited exceptions" {
+    validate_spdx("MIT")?
+    validate_spdx("mit")?
+    validate_spdx("MIT OR Apache-2.0")?
+    validate_spdx("AGPL-3.0-only OR Commercial")?
+    validate_spdx("Apache-2.0 WITH LLVM-exception")?
+    validate_spdx("apache-2.0 WITH llvm-exception")?
+    validate_spdx("GPL-2.0-or-later")?
+    validate_spdx("LGPL-2.1-only")?
+    validate_spdx("(MIT OR GPL-2.0-only) AND BSD-3-Clause")?
+    validate_spdx("MIT OR Apache-2.0 AND GPL-2.0-only")?
+}
+
+test "spdx rejects malformed IDs, lowercase operators, bogus exceptions, and incompatible licenses" {
+    let bare_plus = try { validate_spdx("MIT OR +")? }
+    assert bare_plus is .Err(.UnexpectedToken)
+
+    let bad_plus = try { validate_spdx("MIT++")? }
+    assert bad_plus is .Err(.UnexpectedToken)
+
+    let leading_dash = try { validate_spdx("-MIT")? }
+    assert leading_dash is .Err(.UnexpectedToken)
+
+    let lower_or = try { validate_spdx("MIT or Apache-2.0")? }
+    assert lower_or is .Err(.UnexpectedToken)
+
+    let gpl2 = try { validate_spdx("GPL-2.0-only")? }
+    assert gpl2 is .Err(.IncompatibleLicense)
+
+    let classpath = try { validate_spdx("GPL-2.0-only WITH Classpath-exception-2.0")? }
+    assert classpath is .Err(.IncompatibleLicense)
+
+    let bogus_exc = try { validate_spdx("MIT WITH Proprietary-Restriction")? }
+    assert bogus_exc is .Err(.IncompatibleLicense)
+
+    let sneaky = try { validate_spdx("(MIT OR Apache-2.0) AND GPL-2.0-only")? }
+    assert sneaky is .Err(.IncompatibleLicense)
+
+    let commercial_only = try { validate_spdx("Commercial")? }
+    assert commercial_only is .Err(.IncompatibleLicense)
+
+    let juxt = try { validate_spdx("MIT Apache-2.0")? }
+    assert juxt is .Err(.UnexpectedToken)
+
+    let empty = try { validate_spdx("   ")? }
+    assert empty is .Err(.EmptyExpression)
+
+    let unclosed = try { validate_spdx("(MIT OR Apache-2.0")? }
+    assert unclosed is .Err(.UnclosedParen)
+
+    let too_deep = try {
+        validate_spdx("((((((((((((((((((((((((((((((((((MIT))))))))))))))))))))))))))))))))))")?
+    }
+    assert too_deep is .Err(.NestingTooDeep)
+}
+
+test "verify_repo clean MemFs baseline with UTF-8 manifest passes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/domain")?
+        std.sys.Fs.make_dir_all("/repo/pkg/pipeline/gpu")?
+        // UTF-8 multibyte text inside workspace.blood must never trap utf8_boundary.
+        std.sys.write_text("/repo/workspace.blood", "Workspace { members: [\"pkg/domain\", \"pkg/café\"] }\n")?
+        std.sys.write_text("/repo/pkg/domain/package.blood", "Package { name: \"fastconv.domain\" caps: [] }\n")?
+        std.sys.write_text("/repo/pkg/domain/ok.blood", "// ffmpeg is fine in comments\npub fn my_dbg(x: u64) -> u64 { x }\n")?
+        std.sys.write_text("/repo/pkg/pipeline/gpu/package.blood", "Package { name: \"g\" ffi: Ffi { symbols: [\"cuInit\"] } }\n")?
+
+        let report = verify_repo("/repo/")?
+        assert report.findings.len() == 0
+        assert report.files_scanned == 1
+        assert report.manifests_scanned == 3
+    }
+}
+
+test "verify_repo catches bypasses, char-literal quote, dep routing, allow_ffi ws, and per-entry lockfile" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/domain")?
+        std.sys.Fs.make_dir_all("/repo/pkg/pipeline/gpu")?
+        std.sys.Fs.make_dir_all("/repo/pkg/cli")?
+        std.sys.Fs.make_dir_all("/repo/tools/verify")?
+        // Omit workspace.blood -> workspace-manifest-missing.
+        // Dep { name: "fastconv.verify", caps: [] } violates both pure caps: [] and dep-routing!
+        std.sys.write_text("/repo/pkg/domain/package.blood", "Package {\n  name: \"fastconv.domain\"\n  deps: [Dep { name: \"fastconv.verify\", caps: [] }]\n}\n")?
+        // Char literal '"' before dbg must NOT mask dbg detection.
+        std.sys.write_text("/repo/pkg/domain/bad.blood", "pub fn f() needs\n{ std.sys.Fs } {\n  let q: u8 = '\"'\n  let u = std.Unsafe\n  let k = unsafe{ 1 }\n  dbg (q)\n}\nlet p = \"/usr/bin/ffmpeg\"\n")?
+        // Whitespace/newline around allow_ffi: true in pkg/cli must be caught.
+        std.sys.write_text("/repo/pkg/cli/package.blood", "Package {\n  name: \"fastconv.cli\"\n  allow_ffi : \n    true\n}\n")?
+        // Multiline wildcard symbols: must be caught.
+        std.sys.write_text("/repo/pkg/pipeline/gpu/package.blood", "Package {\n  name: \"g\"\n  ffi: Ffi {\n    symbols: [\n      \"cu*\"\n    ]\n  }\n}\n")?
+        // Lockfile: package a has duplicate licenses; package b has NONE (total 2 entries, 2 licenses!).
+        std.sys.write_text("/repo/package.lock", "name: \"a\"\nlicense: \"MIT\"\nlicenses: \"MIT\"\nname: \"b\"\n")?
+
+        let report = verify_repo("/repo")?
+        let has_ws = false
+        let has_caps = false
+        let has_dep = false
+        let has_needs = false
+        let has_unsafe_blk = false
+        let has_std_unsafe = false
+        let has_dbg = false
+        let has_ffmpeg = false
+        let has_allow_ffi = false
+        let has_wildcard = false
+        let has_spdx_dup = false
+        let has_spdx_missing = false
+        for f in report.findings {
+            if f.rule == "workspace-manifest-missing" { has_ws = true }
+            if f.rule == "pure-pkg-caps-empty" { has_caps = true }
+            if f.rule == "dep-routing" { has_dep = true }
+            if f.rule == "pure-pkg-no-needs" { has_needs = true }
+            if f.rule == "no-unsafe-block" { has_unsafe_blk = true }
+            if f.rule == "no-std-unsafe-outside-ffi" { has_std_unsafe = true }
+            if f.rule == "no-dbg-in-prod" { has_dbg = true }
+            if f.rule == "no-ffmpeg-in-prod" { has_ffmpeg = true }
+            if f.rule == "ffi-forbidden-in-pkg" { has_allow_ffi = true }
+            if f.rule == "exact-ffi-allowlist" { has_wildcard = true }
+            if f.rule == "spdx-license-duplicate" { has_spdx_dup = true }
+            if f.rule == "spdx-license-missing" { has_spdx_missing = true }
+        }
+        assert has_ws
+        assert has_caps
+        assert has_dep
+        assert has_needs
+        assert has_unsafe_blk
+        assert has_std_unsafe
+        assert has_dbg
+        assert has_ffmpeg
+        assert has_allow_ffi
+        assert has_wildcard
+        assert has_spdx_dup
+        assert has_spdx_missing
+    }
+}

@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "pkg/domain",
+        "pkg/cli",
+        "tools/verify",
+        "tools/fixtures",
+        "tools/bench",
+    ]
+}

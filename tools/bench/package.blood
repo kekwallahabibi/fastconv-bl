@@ -1,0 +1,6 @@
+Package {
+    name: "fastconv.bench"
+    version: "0.1.0"
+    entry: "fastconv.bench.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+}

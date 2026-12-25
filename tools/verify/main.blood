@@ -1,0 +1,116 @@
+namespace fastconv.verify
+
+priv fn usage() -> str {
+    "fastconv-verify 0.1.0 — fastconv-bl mechanical guardrail verifier\n\nUsage:\n  fastconv-verify\n  fastconv-verify help\n  fastconv-verify version\n"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${s}\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Entrypoint running all repository checks and optional NAS rules-sync gate.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        match args[0] {
+            "-h" | "--help" | "help" => {
+                if args.len() != 1 {
+                    std.sys.Stdio.eprintln("fastconv-verify: unexpected argument '${args[1]}'")
+                    return 2
+                }
+                std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            },
+            "-V" | "--version" | "version" => {
+                if args.len() != 1 {
+                    std.sys.Stdio.eprintln("fastconv-verify: unexpected argument '${args[1]}'")
+                    return 2
+                }
+                std.sys.Stdio.write_out("fastconv-verify 0.1.0\n") catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            },
+            _ => {
+                std.sys.Stdio.eprintln("fastconv-verify: unknown argument '${args[0]}'")
+                return 2
+            },
+        }
+    }
+
+    let report = verify_repo(".") catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("fastconv-verify: I/O error (${kind}) reading '${path}'")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fastconv-verify: malformed UTF-8 in source file")
+            return 1
+        },
+    }
+
+    let failed = false
+    for note in report.notes {
+        write_line(note) catch { std.sys.IoError { .. } => return 1 }
+    }
+    for f in report.findings {
+        failed = true
+        std.sys.Stdio.eprintln("FAIL [${f.rule}] ${f.path}:${f.line}: ${f.detail}")
+    }
+
+    let home = std.sys.Env.var("HOME")
+    match home {
+        .Some(h) => {
+            let sync_bin = "${h}/.local/share/agent-config/bin/check-fastconv-rules-sync"
+            let has_sync = std.sys.Fs.exists(sync_bin) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("FAIL [rules-sync] I/O error (${kind}) checking '${path}'")
+                    return 1
+                },
+            }
+            if has_sync {
+                let cmd = std.sys.Command {
+                    program: sync_bin,
+                    args: ["--repo", ".", "--base", "origin/main"],
+                    cwd: ".",
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    timeout_ns: 30_000_000_000,
+                }
+                let _out = std.sys.Process.run(cmd) catch {
+                    std.sys.IoError { kind, path } => {
+                        if kind == .TimedOut {
+                            std.sys.Stdio.eprintln("FAIL [rules-sync] timed out after 30s running '${path}'")
+                        } else {
+                            std.sys.Stdio.eprintln("FAIL [rules-sync] I/O error (${kind}) running '${path}'")
+                        }
+                        return 1
+                    },
+                    std.sys.Nonzero { output } => {
+                        let err_txt = output.stderr.trim()
+                        let out_txt = output.stdout.trim()
+                        std.sys.Stdio.eprintln("FAIL [rules-sync] exited with status ${output.status}")
+                        if !err_txt.is_empty() {
+                            std.sys.Stdio.eprintln(err_txt)
+                        } else if !out_txt.is_empty() {
+                            std.sys.Stdio.eprintln(out_txt)
+                        }
+                        return 1
+                    },
+                }
+                write_line("ok: check-fastconv-rules-sync passed") catch { std.sys.IoError { .. } => return 1 }
+            } else {
+                write_line("skip: check-fastconv-rules-sync not installed on host") catch { std.sys.IoError { .. } => return 1 }
+            }
+        },
+        .None => {
+            write_line("skip: HOME unset; check-fastconv-rules-sync skipped") catch { std.sys.IoError { .. } => return 1 }
+        },
+    }
+
+    if failed {
+        return 1
+    }
+    let summary = "ok: verified ${report.files_scanned} .blood files and ${report.manifests_scanned} manifests (0 violations)"
+    write_line(summary) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
