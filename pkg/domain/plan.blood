@@ -123,11 +123,31 @@ pub fn Dimensions.pixel_count(dims: Dimensions) -> u64 {
     dims.width.to_u64() * dims.height.to_u64()
 }
 
+/// Validated strictly positive finite loop count (1..=65535).
+@derive(Copy, Eq)
+pub struct PositiveCount {
+    priv value: u16
+}
+
+/// Construct a validated positive count in 1..=65535.
+pub fn PositiveCount.from_u16(n: u16) -> PositiveCount fails { Error } {
+    if n == 0 {
+        fail .InvalidLoopCount
+    }
+    PositiveCount { value: n }
+}
+
+/// Return the validated positive count.
+pub fn PositiveCount.value(c: PositiveCount) -> u16 {
+    c.value
+}
+
 /// Loop count for animated image outputs only (never carried by video plans).
+/// Zero finite counts are unrepresentable via PositiveCount.
 @derive(Copy, Eq)
 pub enum LoopCount {
     Infinite,
-    Times(u16),
+    Times(PositiveCount),
 }
 
 /// Convert loop count flag (0 means infinite; 1..=65535 finite).
@@ -135,16 +155,13 @@ pub fn LoopCount.from_u16(n: u16) -> LoopCount {
     if n == 0 {
         .Infinite
     } else {
-        .Times(n)
+        .Times(PositiveCount { value: n })
     }
 }
 
 /// Validate a strictly positive finite loop count (rejects 0 with InvalidLoopCount).
 pub fn LoopCount.from_positive(n: u16) -> LoopCount fails { Error } {
-    if n == 0 {
-        fail .InvalidLoopCount
-    }
-    .Times(n)
+    .Times(PositiveCount.from_u16(n)?)
 }
 
 /// Memory and worker concurrency budget enforced before allocations grow.
@@ -347,8 +364,30 @@ pub fn plan_audio(
     }
 }
 
-/// Construct a validated zero-re-encode container remux plan.
-pub fn plan_remux(source: VideoContainer, target: VideoContainer) -> ValidatedPlan {
+/// Construct a validated zero-re-encode container remux plan, checking that all
+/// probed video/audio stream codecs are representable in the target container.
+pub fn plan_remux(
+    source: VideoContainer,
+    target: VideoContainer,
+    video_codecs: [VideoCodec],
+    audio_codecs: [AudioCodec],
+) -> ValidatedPlan fails { Error } {
+    for vc in video_codecs {
+        if vc == .Copy {
+            fail .InvalidCodecCopy
+        }
+        if !container_supports_video(target, vc) {
+            fail .IncompatibleContainerCodec
+        }
+    }
+    for ac in audio_codecs {
+        if ac == .Copy {
+            fail .InvalidCodecCopy
+        }
+        if !container_supports_audio(target, ac) {
+            fail .IncompatibleContainerCodec
+        }
+    }
     ValidatedPlan { inner: .Remux { source: source, target: target } }
 }
 

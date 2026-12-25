@@ -153,8 +153,17 @@ test "execution plans enforce validated factory invariants" {
     assert aud_gpu is .Err(.GpuAudioUnsupported)
 
     // Video plan validation
-    let remux_ok = plan_remux(.Mp4, .Mkv).as_plan()
+    let remux_v: Vec<VideoCodec> = [.H264]
+    let remux_a: Vec<AudioCodec> = [.Aac]
+    let remux_ok = plan_remux(.Mp4, .Mkv, remux_v.view_of(), remux_a.view_of())?.as_plan()
     assert remux_ok is .Remux { source: .Mp4, target: .Mkv }
+
+    let remux_bad = try { plan_remux(.Avi, .Webm, remux_v.view_of(), remux_a.view_of())? }
+    assert remux_bad is .Err(.IncompatibleContainerCodec)
+
+    let remux_copy: Vec<VideoCodec> = [.Copy]
+    let remux_copy_err = try { plan_remux(.Mp4, .Mkv, remux_copy.view_of(), [])? }
+    assert remux_copy_err is .Err(.InvalidCodecCopy)
 
     let vid_ok = plan_video_cpu(.Mp4, .H264, .Some(.Aac))?.as_plan()
     assert vid_ok is .VideoCpu { container: .Mp4, video: .H264, audio: .Some(.Aac) }
@@ -237,8 +246,10 @@ test "resource budget bounds, admission, and loop count" {
     assert bad_cap is .Err(.InvalidBudget)
 
     assert LoopCount.from_u16(0) == .Infinite
-    assert LoopCount.from_u16(65535) == .Times(65535)
-    assert LoopCount.from_positive(3)? == .Times(3)
+    assert LoopCount.from_u16(65535) == .Times(PositiveCount.from_u16(65535)?)
+    assert LoopCount.from_positive(3)? == .Times(PositiveCount.from_u16(3)?)
     let bad_loop = try { LoopCount.from_positive(0)? }
     assert bad_loop is .Err(.InvalidLoopCount)
+    let bad_pos = try { PositiveCount.from_u16(0)? }
+    assert bad_pos is .Err(.InvalidLoopCount)
 }

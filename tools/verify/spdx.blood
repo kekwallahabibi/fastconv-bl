@@ -21,11 +21,52 @@ priv enum Token {
     RParen,
 }
 
-priv fn is_spdx_id_byte(b: u8) -> bool {
+priv fn is_ascii_alnum(b: u8) -> bool {
     (b >= 'A' && b <= 'Z') ||
     (b >= 'a' && b <= 'z') ||
-    (b >= '0' && b <= '9') ||
-    b == '-' || b == '.' || b == '+' || b == '_' || b == ':'
+    (b >= '0' && b <= '9')
+}
+
+priv fn is_spdx_id_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_' || b == ':'
+}
+
+/// Validate SPDX 2.3 Annex D.1 identifier syntax: must start with ASCII alnum,
+/// and `+` is permitted only once at the very end of the identifier.
+priv fn is_valid_spdx_id(word: str) -> bool {
+    let n = word.len()
+    if n == 0 || !is_ascii_alnum(word.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while (i < n) {
+        let b = word.byte(i)
+        if b == '+' {
+            return i + 1 == n
+        }
+        if !is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' && b != ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// ASCII lowercase normalization for SPDX 2.3 Annex D.2 case-insensitive ID matching.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8(vec) catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn tokenize_spdx(expr: str) -> Vec<Token> fails { SpdxError } {
@@ -48,6 +89,7 @@ priv fn tokenize_spdx(expr: str) -> Vec<Token> fails { SpdxError } {
                 i += 1
             }
             let word = expr[start..i]
+            // Operators remain strictly case-sensitive per SPDX 2.3 Annex D.2.
             if word == "AND" {
                 tokens.push(.And)
             } else if word == "OR" {
@@ -55,6 +97,9 @@ priv fn tokenize_spdx(expr: str) -> Vec<Token> fails { SpdxError } {
             } else if word == "WITH" {
                 tokens.push(.With)
             } else {
+                if !is_valid_spdx_id(word) {
+                    fail .UnexpectedToken
+                }
                 tokens.push(.Id(word.clone()))
             }
         } else {
@@ -64,25 +109,28 @@ priv fn tokenize_spdx(expr: str) -> Vec<Token> fails { SpdxError } {
     tokens
 }
 
-/// Strict allowlist of AGPL-3.0-only-compatible standalone SPDX license IDs.
+/// Strict allowlist of AGPL-3.0-only-compatible standalone SPDX license IDs (lowercased).
 priv fn is_allowed_license_id(id: str) -> bool {
-    match id {
-        "MIT" | "MIT-0" | "Apache-2.0" | "BSD-2-Clause" | "BSD-3-Clause" |
-        "Zlib" | "ISC" | "Unlicense" | "CC0-1.0" | "MPL-2.0" |
-        "AGPL-3.0" | "AGPL-3.0-only" | "AGPL-3.0-or-later" |
-        "GPL-3.0" | "GPL-3.0-only" | "GPL-3.0-or-later" |
-        "GPL-2.0-or-later" |
-        "LGPL-3.0" | "LGPL-3.0-only" | "LGPL-3.0-or-later" |
-        "LGPL-2.1-only" | "LGPL-2.1-or-later" |
-        "Unicode-3.0" | "Unicode-DFS-2016" | "BSL-1.0" | "0BSD" => true,
+    let lower = ascii_lower(id)
+    match lower {
+        "mit" | "mit-0" | "apache-2.0" | "bsd-2-clause" | "bsd-3-clause" |
+        "zlib" | "isc" | "unlicense" | "cc0-1.0" | "mpl-2.0" |
+        "agpl-3.0" | "agpl-3.0-only" | "agpl-3.0-or-later" |
+        "gpl-3.0" | "gpl-3.0-only" | "gpl-3.0-or-later" |
+        "gpl-2.0-or-later" |
+        "lgpl-3.0" | "lgpl-3.0-only" | "lgpl-3.0-or-later" |
+        "lgpl-2.1-only" | "lgpl-2.1-or-later" |
+        "unicode-3.0" | "unicode-dfs-2016" | "bsl-1.0" | "0bsd" => true,
         _ => false,
     }
 }
 
-/// Strict allowlist of audited `(license_id, exception_id)` pairs.
+/// Strict allowlist of audited `(license_id, exception_id)` pairs (case-insensitive).
 /// Unknown exceptions MUST fail closed (false), never fall through to base license.
 priv fn is_allowed_with_exception(license_id: str, exc_id: str) -> bool {
-    if license_id == "Apache-2.0" && exc_id == "LLVM-exception" {
+    let lic = ascii_lower(license_id)
+    let exc = ascii_lower(exc_id)
+    if lic == "apache-2.0" && exc == "llvm-exception" {
         return true
     }
     false
