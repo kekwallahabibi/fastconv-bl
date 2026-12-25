@@ -1,0 +1,49 @@
+# Blood compiler stores, caches & build artifacts
+.blood/
+.blood-db/
+/scratch/
+*.db
+*.db-*
+*.profdata
+*.profraw
+
+# Native & C-FFI build outputs
+/dist/
+/build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.dSYM/
+/fastconv-bl
+/fastconv-bl-fx
+
+# Generated local benchmark fixtures (never commit generated media)
+/fixtures/*
+!/fixtures/.gitkeep
+
+# Temporary benchmark and conversion outputs
+/bench-output
+*.bench.tmp
+*.out.mp4
+*.out.mkv
+*.out.webm
+*.out.wav
+*.out.flac
+*.out.png
+*.out.webp
+*.out.avif
+*.log
+
+# OS and editor metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.env
+.env.*

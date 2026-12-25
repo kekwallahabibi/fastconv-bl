@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-x86-64:
+    name: Blood Check, Lint, Test (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check for Blood workspace
+        id: has_code
+        run: |
+          if [ -f workspace.blood ] || [ -f package.blood ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No workspace.blood or package.blood yet — skipping Blood build checks."
+          fi
+
+      - name: Install Blood toolchain
+        if: steps.has_code.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood workspace
+        if: steps.has_code.outputs.ready == 'true'
+        env:
+          BLOOD_TOOLCHAIN_AUTO: "1"
+        run: |
+          set -euo pipefail
+          blood --version
+          blood load .
+          blood check
+          blood lint
+          blood test --all-reaching
+
+  verify-arm64:
+    name: Blood Check, Lint, Test (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check for Blood workspace
+        id: has_code
+        run: |
+          if [ -f workspace.blood ] || [ -f package.blood ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No workspace.blood or package.blood yet — skipping Blood build checks."
+          fi
+
+      - name: Install Blood toolchain
+        if: steps.has_code.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood workspace
+        if: steps.has_code.outputs.ready == 'true'
+        env:
+          BLOOD_TOOLCHAIN_AUTO: "1"
+        run: |
+          set -euo pipefail
+          blood --version
+          blood load .
+          blood check
+          blood lint
+          blood test --all-reaching
