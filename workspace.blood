@@ -3,6 +3,7 @@ Workspace {
         "pkg/domain",
         "pkg/deps/fc-deflate",
         "pkg/deps/fc-png",
+        "pkg/deps/fc-lzw",
         "pkg/cli",
         "pkg/deps/fc-wav",
         "pkg/deps/fc-yuv",

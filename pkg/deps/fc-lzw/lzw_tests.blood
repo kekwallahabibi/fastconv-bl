@@ -1,0 +1,729 @@
+namespace fc.lzw
+
+priv fn flavors() -> [Flavor; 2] {
+    [.Gif, .Tiff]
+}
+
+priv fn roundtrip(data: [u8], min_code_size: u8) -> () fails { Error } {
+    for flavor in flavors() {
+        let encoded: Vec<u8> = encode(data, min_code_size, flavor)?
+        let decoded: Vec<u8> = decode(encoded.view_of(), min_code_size, flavor, DEFAULT_MAX_OUTPUT)?
+        assert decoded.view_of() == data
+        let hinted: Vec<u8> = encode_with_capacity(data, min_code_size, flavor, 0)?
+        assert hinted.view_of() == encoded.view_of()
+    }
+}
+
+/// Deterministic xorshift64 byte generator (no external RNG dependency).
+priv fn xorshift_bytes(seed: u64, len: u64) -> Vec<u8> {
+    let state: u64 = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while (i < len) {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push_byte(((state >> 24) & 0xFF).to_u8())
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn masked_bytes(seed: u64, len: u64, mask: u8) -> Vec<u8> {
+    let raw: Vec<u8> = xorshift_bytes(seed, len)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for b in raw.view_of() {
+        out.push_byte(b & mask)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn repeated_bytes(pattern: [u8], len: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let plen: u64 = pattern.len()
+    let i: u64 = 0
+    while (i < len) {
+        out.push_byte(pattern[i % plen])
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_codes(codes: [u16], width: u8, msb_first: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let w: BitWriter = BitWriter.new(msb_first)
+    for code in codes {
+        w.write(code, width, mut out)
+    }
+    w.finish(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_into_slice(src: [u8], mut pos: u64, mut dst: [u8]) -> u64 {
+    if pos >= src.len() {
+        return 0
+    }
+    let rem: u64 = src.len() - pos
+    let take: u64 = if rem < dst.len() { rem } else { dst.len() }
+    let i: u64 = 0
+    while (i < take) {
+        dst[i] = src[pos + i]
+        i += 1
+    }
+    pos += take
+    take
+}
+
+priv fn stream_decode_all(
+    encoded: [u8],
+    min_code_size: u8,
+    flavor: Flavor,
+    max_output: u64,
+    buf_size: u64,
+) -> Vec<u8> fails { Error } {
+    let dec: Decoder = Decoder.new(min_code_size, flavor, max_output)
+    let src_pos: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf_size)
+    loop {
+        chunk.clear()
+        let read: u64 = dec.read(mut chunk, buf_size) { mut dst =>
+            .Ok(copy_into_slice(encoded, mut src_pos, mut dst))
+        }?
+        if read == 0 {
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        out.push_bytes(chunk.view_of())
+    }
+}
+
+test "roundtrip_empty" {
+    let empty: [u8] = []
+    roundtrip(empty, 8)?
+    roundtrip(empty, 2)?
+    let encoded: Vec<u8> = encode(empty, 8, .Gif)?
+    let decoded: Vec<u8> = decode(encoded.view_of(), 8, .Gif, DEFAULT_MAX_OUTPUT)?
+    assert decoded.len() == 0
+}
+
+test "roundtrip_single_byte" {
+    let v: u64 = 0
+    while (v <= 255) {
+        let single: [u8; 1] = [v.to_u8()]
+        roundtrip(single, 8)?
+        v += 1
+    }
+    let s: u64 = 0
+    while (s <= 3) {
+        let single: [u8; 1] = [s.to_u8()]
+        roundtrip(single, 2)?
+        s += 1
+    }
+}
+
+test "roundtrip_alternating" {
+    let ab: [u8; 2] = ['A', 'B']
+    let data: Vec<u8> = repeated_bytes(ab, 4001)
+    roundtrip(data.view_of(), 8)?
+    let z1: [u8; 2] = [0, 1]
+    let small: Vec<u8> = repeated_bytes(z1, 1001)
+    roundtrip(small.view_of(), 2)?
+}
+
+test "roundtrip_all_byte_values" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let v: u64 = 0
+    while (v <= 255) {
+        out.push_byte(v.to_u8())
+        v += 1
+    }
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    roundtrip(data.view_of(), 8)?
+}
+
+test "roundtrip_pseudo_random" {
+    let r8: Vec<u8> = xorshift_bytes(0x9E37_79B9_7F4A_7C15, 4096)
+    roundtrip(r8.view_of(), 8)?
+    let r2: Vec<u8> = masked_bytes(0xDEAD_BEEF, 4096, 0x03)
+    roundtrip(r2.view_of(), 2)?
+}
+
+test "roundtrip_highly_compressible" {
+    let a: [u8; 1] = ['A']
+    let runs8: Vec<u8> = repeated_bytes(a, 10000)
+    roundtrip(runs8.view_of(), 8)?
+    let one: [u8; 1] = [1]
+    let runs2: Vec<u8> = repeated_bytes(one, 10000)
+    roundtrip(runs2.view_of(), 2)?
+}
+
+test "roundtrip_incompressible" {
+    let noise: Vec<u8> = xorshift_bytes(42, 100 * 1024)
+    roundtrip(noise.view_of(), 8)?
+}
+
+test "roundtrip_width_boundaries" {
+    let lengths: [u64; 35] = [
+        1, 2, 3, 6, 7, 8, 9, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 126, 127, 128,
+        129, 254, 255, 256, 257, 510, 511, 512, 513, 1022, 1023, 1024, 1025,
+    ]
+    for length in lengths {
+        let d8: Vec<u8> = xorshift_bytes(7, length)
+        roundtrip(d8.view_of(), 8)?
+        let d2: Vec<u8> = masked_bytes(7, length, 0x03)
+        roundtrip(d2.view_of(), 2)?
+    }
+}
+
+test "roundtrip_clear_codes_mid_stream" {
+    let noise: Vec<u8> = xorshift_bytes(1234, 300 * 1024)
+    roundtrip(noise.view_of(), 8)?
+}
+
+test "roundtrip_all_min_code_sizes" {
+    let m: u8 = 2
+    while (m <= 8) {
+        let one: u64 = 1
+        let alpha: u64 = one << m.to_u32()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(alpha * 2)
+        let i: u64 = 0
+        while (i < alpha) {
+            out.push_byte(i.to_u8())
+            i += 1
+        }
+        let j: u64 = 0
+        while (j < alpha) {
+            out.push_byte((alpha - 1 - j).to_u8())
+            j += 1
+        }
+        let data: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+        roundtrip(data.view_of(), m)?
+        let mask: u8 = (alpha - 1).to_u8()
+        let rand: Vec<u8> = masked_bytes(0xCAFE + m.to_u64(), 1024, mask)
+        roundtrip(rand.view_of(), m)?
+        m = m + 1
+    }
+}
+
+test "cross_flavor_streams_do_not_panic" {
+    let data: Vec<u8> = xorshift_bytes(3, 512)
+    for source in flavors() {
+        let target: Flavor = match source {
+            .Gif => .Tiff,
+            .Tiff => .Gif,
+        }
+        let encoded: Vec<u8> = encode(data.view_of(), 8, source)?
+        let res = try { decode(encoded.view_of(), 8, target, DEFAULT_MAX_OUTPUT)? }
+        match res {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+test "invalid_min_code_sizes_are_rejected" {
+    let bad: [u8; 4] = [0, 1, 9, 255]
+    let x: [u8; 1] = ['x']
+    let sample: [u8; 3] = [0, 1, 2]
+    for size in bad {
+        let er = try { encode(x, size, .Gif)? }
+        match er {
+            .Err(.InvalidMinCodeSize(rejected)) => assert rejected == size,
+            _ => assert false,
+        }
+        let dr = try { decode(sample, size, .Gif, 1024)? }
+        match dr {
+            .Err(.InvalidMinCodeSize(rejected)) => assert rejected == size,
+            _ => assert false,
+        }
+        let enc_r = try { Encoder.new(size, .Gif)? }
+        match enc_r {
+            .Err(.InvalidMinCodeSize(rejected)) => assert rejected == size,
+            .Ok(enc) => {
+                Encoder.abort(move enc)
+                assert false
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "encode_rejects_symbols_outside_alphabet" {
+    let ok_data: [u8; 4] = [0, 1, 2, 3]
+    let ok_res = try { encode(ok_data, 2, .Gif)? }
+    assert ok_res.is_ok()
+
+    let bad4: [u8; 2] = [0, 4]
+    let r1 = try { encode(bad4, 2, .Gif)? }
+    match r1 {
+        .Err(.InvalidCode(4)) => (),
+        _ => assert false,
+    }
+
+    let bad255: [u8; 1] = [255]
+    let r2 = try { encode(bad255, 2, .Tiff)? }
+    match r2 {
+        .Err(.InvalidCode(255)) => (),
+        _ => assert false,
+    }
+
+    // Verify invalid chunk leaves streaming encoder unmutated so subsequent valid write works.
+    let enc: Encoder = Encoder.new(2, .Gif)?
+    let bad_chunk_res = try { enc.write_chunk(bad4)? }
+    match bad_chunk_res {
+        .Err(.InvalidCode(4)) => (),
+        _ => assert false,
+    }
+    let write_ok = try { enc.write_chunk(ok_data)? }
+    assert write_ok.is_ok()
+    let streamed: Vec<u8> = Encoder.finish(move enc)?
+    let expected: Vec<u8> = encode(ok_data, 2, .Gif)?
+    assert streamed.view_of() == expected.view_of()
+}
+
+test "decode_requires_eoi" {
+    let encoded: Vec<u8> = encode("hello world", 8, .Gif)?
+    let trunc: [u8] = encoded.view_of()[0..(encoded.len() - 1)]
+    let r1 = try { decode(trunc, 8, .Gif, DEFAULT_MAX_OUTPUT)? }
+    assert r1 is .Err(.Truncated)
+
+    let empty: [u8] = []
+    let r2 = try { decode(empty, 8, .Gif, DEFAULT_MAX_OUTPUT)? }
+    assert r2 is .Err(.Truncated)
+}
+
+test "decode_rejects_invalid_code" {
+    for flavor in flavors() {
+        let msb: bool = flavor == .Tiff
+        let codes: [u16; 2] = [256, 300]
+        let stream: Vec<u8> = pack_codes(codes, 9, msb)
+        let r1 = try { decode(stream.view_of(), 8, flavor, DEFAULT_MAX_OUTPUT)? }
+        match r1 {
+            .Err(.InvalidCode(300)) => (),
+            _ => assert false,
+        }
+        // code == next_free (258) with no previous code must fail InvalidCode(258).
+        let kw_no_prev: [u16; 2] = [256, 258]
+        let stream2: Vec<u8> = pack_codes(kw_no_prev, 9, msb)
+        let r2 = try { decode(stream2.view_of(), 8, flavor, DEFAULT_MAX_OUTPUT)? }
+        match r2 {
+            .Err(.InvalidCode(258)) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "output_cap_is_enforced" {
+    let a: [u8; 1] = ['A']
+    let data: Vec<u8> = repeated_bytes(a, 1000)
+    let encoded: Vec<u8> = encode(data.view_of(), 8, .Gif)?
+
+    let r10 = try { decode(encoded.view_of(), 8, .Gif, 10)? }
+    assert r10 is .Err(.OutputTooLarge)
+
+    let r0 = try { decode(encoded.view_of(), 8, .Gif, 0)? }
+    assert r0 is .Err(.OutputTooLarge)
+
+    let r_minus1 = try { decode(encoded.view_of(), 8, .Gif, data.len() - 1)? }
+    assert r_minus1 is .Err(.OutputTooLarge)
+
+    let exact: Vec<u8> = decode(encoded.view_of(), 8, .Gif, data.len())?
+    assert exact.view_of() == data.view_of()
+
+    // Empty stream with valid Clear + EOI succeeds under max_output == 0.
+    let empty: [u8] = []
+    let enc_empty: Vec<u8> = encode(empty, 8, .Gif)?
+    let dec_empty: Vec<u8> = decode(enc_empty.view_of(), 8, .Gif, 0)?
+    assert dec_empty.len() == 0
+
+    // KwKwK boundary: [A, A, A] produces "A" (1) then KwKwK "AA" (2), total 3 bytes.
+    let aaa: [u8; 3] = ['A', 'A', 'A']
+    let enc_aaa: Vec<u8> = encode(aaa, 8, .Gif)?
+    let r_kw2 = try { decode(enc_aaa.view_of(), 8, .Gif, 2)? }
+    assert r_kw2 is .Err(.OutputTooLarge)
+    let ok_kw3: Vec<u8> = decode(enc_aaa.view_of(), 8, .Gif, 3)?
+    assert ok_kw3.view_of() == aaa
+}
+
+test "trailing_bytes_after_eoi_are_ignored" {
+    let encoded: Vec<u8> = encode("trailing", 8, .Tiff)?
+    let ext: std.bytes.Bytes = std.bytes.Bytes.new()
+    ext.push_bytes(encoded.view_of())
+    let tail: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+    ext.push_bytes(tail)
+    let decoded: Vec<u8> = decode(ext.view_of(), 8, .Tiff, DEFAULT_MAX_OUTPUT)?
+    let want: Vec<u8> = std.bytes.of_str("trailing")
+    assert decoded.view_of() == want.view_of()
+}
+
+test "empty_stream_is_minimal" {
+    let empty: [u8] = []
+    let gif_enc: Vec<u8> = encode(empty, 8, .Gif)?
+    let gif_want: [u8; 3] = [0x00, 0x03, 0x02]
+    assert gif_enc.view_of() == gif_want
+
+    let tiff_enc: Vec<u8> = encode(empty, 8, .Tiff)?
+    let tiff_want: [u8; 3] = [0x80, 0x40, 0x40]
+    assert tiff_enc.view_of() == tiff_want
+}
+
+test "error_describe" {
+    let e_min: Error = .InvalidMinCodeSize(9)
+    assert describe(e_min).contains("9")
+    assert describe(e_min).contains("2..=8")
+
+    let e_code: Error = .InvalidCode(300)
+    assert describe(e_code).contains("300")
+
+    let e_trunc: Error = .Truncated
+    assert describe(e_trunc).contains("truncated")
+
+    let e_cap: Error = .OutputTooLarge
+    assert describe(e_cap).contains("limit")
+
+    let e_io: Error = .Io("boom")
+    assert describe(e_io).contains("boom")
+    assert "${e_io}".contains("boom")
+}
+
+test "streaming_encoder_matches_slice" {
+    let data: Vec<u8> = xorshift_bytes(9, 2000)
+    let dv: [u8] = data.view_of()
+    let chunks: [u64; 5] = [1, 3, 7, 64, 4096]
+    for flavor in flavors() {
+        let expected: Vec<u8> = encode(dv, 8, flavor)?
+        for chunk in chunks {
+            let enc: Encoder = Encoder.new(8, flavor)?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let pos: u64 = 0
+            let failed: bool = false
+            while (pos < dv.len()) {
+                let rem: u64 = dv.len() - pos
+                let take: u64 = if rem < chunk { rem } else { chunk }
+                let wr = try {
+                    enc.write_chunk_to(dv[pos..(pos + take)]) { bytes =>
+                        out.push_bytes(bytes)
+                        .Ok(())
+                    }?
+                }
+                if wr.is_err() {
+                    failed = true
+                    break
+                }
+                pos += take
+            }
+            if failed {
+                Encoder.abort(move enc)
+                assert false
+            } else {
+                Encoder.finish_to(move enc) { bytes =>
+                    out.push_bytes(bytes)
+                    .Ok(())
+                }?
+                assert out.view_of() == expected.view_of()
+            }
+        }
+    }
+}
+
+test "encoder_writer_failure_is_permanent_and_not_replayed" {
+    let log: std.bytes.Bytes = std.bytes.Bytes.new()
+    let limit: u64 = 100
+    let enc: Encoder = Encoder.new(8, .Gif)?
+    let data: Vec<u8> = xorshift_bytes(5, 10000)
+
+    let r1 = try {
+        enc.write_chunk_to(data.view_of()) { bytes =>
+            if log.len() >= limit {
+                return .Err(.Io("writer failed"))
+            }
+            let rem: u64 = limit - log.len()
+            let take: u64 = if bytes.len() < rem { bytes.len() } else { rem }
+            log.push_bytes(bytes[0..take])
+            if take < bytes.len() {
+                .Err(.Io("writer failed mid-buffer"))
+            } else {
+                .Ok(())
+            }
+        }?
+    }
+    match r1 {
+        .Err(.Io(msg)) => assert msg.contains("writer failed"),
+        _ => assert false,
+    }
+    let delivered: u64 = log.len()
+    assert delivered > 0
+
+    let r2 = try {
+        enc.write_chunk_to(data.view_of()) { bytes =>
+            log.push_bytes(bytes)
+            .Ok(())
+        }?
+    }
+    assert r2 is .Err(.Io(_))
+    assert log.len() == delivered
+
+    let r3 = try {
+        Encoder.finish_to(move enc) { bytes =>
+            log.push_bytes(bytes)
+            .Ok(())
+        }?
+    }
+    assert r3 is .Err(.Io(_))
+    assert log.len() == delivered
+}
+
+test "streaming_decoder_matches_slice" {
+    let data: Vec<u8> = xorshift_bytes(10, 3000)
+    let buffers: [u64; 5] = [1, 3, 7, 64, 4096]
+    for flavor in flavors() {
+        let encoded: Vec<u8> = encode(data.view_of(), 8, flavor)?
+        let expected: Vec<u8> = decode(encoded.view_of(), 8, flavor, DEFAULT_MAX_OUTPUT)?
+        for buf_size in buffers {
+            let out: Vec<u8> = stream_decode_all(
+                encoded.view_of(),
+                8,
+                flavor,
+                DEFAULT_MAX_OUTPUT,
+                buf_size,
+            )?
+            assert out.view_of() == expected.view_of()
+        }
+    }
+}
+
+test "streaming_decoder_reports_missing_eoi" {
+    let encoded: Vec<u8> = encode("abcabcabc", 8, .Gif)?
+    let trunc: [u8] = encoded.view_of()[0..(encoded.len() - 1)]
+    let dec: Decoder = Decoder.new(8, .Gif, DEFAULT_MAX_OUTPUT)
+    let src_pos: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    let saw_truncated: bool = false
+    loop {
+        chunk.clear()
+        let res = try {
+            dec.read(mut chunk, 4) { mut dst =>
+                .Ok(copy_into_slice(trunc, mut src_pos, mut dst))
+            }?
+        }
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => out.push_bytes(chunk.view_of()),
+            .Err(.Truncated) => {
+                saw_truncated = true
+                break
+            },
+            .Err(_) => assert false,
+        }
+    }
+    let want: Vec<u8> = std.bytes.of_str("abcabcabc")
+    assert out.view_of() == want.view_of()
+    assert saw_truncated
+}
+
+test "streaming_decoder_enforces_output_cap" {
+    let b: [u8; 1] = ['B']
+    let src: Vec<u8> = repeated_bytes(b, 500)
+    let encoded: Vec<u8> = encode(src.view_of(), 8, .Tiff)?
+    let dec: Decoder = Decoder.new(8, .Tiff, 16)
+    let src_pos: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    let saw_cap: bool = false
+    loop {
+        chunk.clear()
+        let res = try {
+            dec.read(mut chunk, 8) { mut dst =>
+                .Ok(copy_into_slice(encoded.view_of(), mut src_pos, mut dst))
+            }?
+        }
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => out.push_bytes(chunk.view_of()),
+            .Err(.OutputTooLarge) => {
+                saw_cap = true
+                break
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert out.len() <= 16
+    assert saw_cap
+}
+
+test "streaming_decoder_rejects_invalid_min_code_size" {
+    let dec: Decoder = Decoder.new(1, .Gif, DEFAULT_MAX_OUTPUT)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    let res = try {
+        dec.read(mut chunk, 8) { mut _dst => .Ok(0) }?
+    }
+    match res {
+        .Err(.InvalidMinCodeSize(1)) => (),
+        _ => assert false,
+    }
+}
+
+test "streaming_decoder_retries_source_errors" {
+    let data: Vec<u8> = xorshift_bytes(12, 600)
+    let encoded: Vec<u8> = encode(data.view_of(), 8, .Gif)?
+    let expected: Vec<u8> = decode(encoded.view_of(), 8, .Gif, DEFAULT_MAX_OUTPUT)?
+    let src_pos: u64 = 0
+    let failed_once: bool = false
+    let fail_after: u64 = 10
+    let dec: Decoder = Decoder.new(8, .Gif, DEFAULT_MAX_OUTPUT)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    let errors: u64 = 0
+    loop {
+        chunk.clear()
+        let res = try {
+            dec.read(mut chunk, 4) { mut dst =>
+                if !failed_once && src_pos >= fail_after {
+                    failed_once = true
+                    .Err(.Io("transient source error"))
+                } else {
+                    .Ok(copy_into_slice(encoded.view_of(), mut src_pos, mut dst))
+                }
+            }?
+        }
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => out.push_bytes(chunk.view_of()),
+            .Err(.Io(msg)) => {
+                assert msg.contains("transient source error")
+                errors += 1
+                assert errors < 3
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert errors == 1
+    assert out.view_of() == expected.view_of()
+}
+
+test "streaming_decoder_failures_are_terminal" {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    let dec1: Decoder = Decoder.new(1, .Gif, DEFAULT_MAX_OUTPUT)
+    let i: u64 = 0
+    while (i < 3) {
+        chunk.clear()
+        let r = try { dec1.read(mut chunk, 8) { mut _dst => .Ok(0) }? }
+        assert r is .Err(.InvalidMinCodeSize(1))
+        i += 1
+    }
+
+    let b: [u8; 1] = ['B']
+    let src: Vec<u8> = repeated_bytes(b, 500)
+    let encoded: Vec<u8> = encode(src.view_of(), 8, .Tiff)?
+    let dec2: Decoder = Decoder.new(8, .Tiff, 16)
+    let src_pos: u64 = 0
+    let failed: bool = false
+    let step: u64 = 0
+    while (step < 10) {
+        chunk.clear()
+        let r = try {
+            dec2.read(mut chunk, 8) { mut dst =>
+                .Ok(copy_into_slice(encoded.view_of(), mut src_pos, mut dst))
+            }?
+        }
+        match r {
+            .Ok(0) => {
+                assert !failed
+                break
+            },
+            .Ok(_) => assert !failed,
+            .Err(_) => failed = true,
+        }
+        step += 1
+    }
+    assert failed
+}
+
+test "seeded_roundtrip" (seed: u64) {
+    let len: u64 = (seed % 512) + 1
+    let data: Vec<u8> = xorshift_bytes(seed ^ 0xA5A5_5A5A_1234_5678, len)
+    roundtrip(data.view_of(), 8)?
+    let small: Vec<u8> = masked_bytes(seed ^ 0x55AA_00FF, len, 0x03)
+    roundtrip(small.view_of(), 2)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_fixed_table_zero_alloc() -> bool {
+    let t: CodeTable = CodeTable.new(8, false)
+    let ok1: bool = t.clear() == 256 && t.eoi() == 257 && t.width() == 9
+    t.add(65, 66)
+    let ok2: bool = t.next_free() == 259 && t.length(258) == 2 && t.prefix(258) == 65 && t.suffix(258) == 66
+    t.reset()
+    let ok3: bool = t.next_free() == 258 && t.width() == 9
+    ok1 && ok2 && ok3
+}
+
+test "fixed_table_zero_heap_allocs" {
+    assert exercise_fixed_table_zero_alloc()
+}
+
+test "streaming_decoder_dirty_buffer_on_source_error_recovers" {
+    let encoded: Vec<u8> = encode("hello world", 8, .Gif)?
+    let dec: Decoder = Decoder.new(8, .Gif, DEFAULT_MAX_OUTPUT)
+    let failed_once: bool = false
+    let src_pos: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    let saw_err: bool = false
+    loop {
+        chunk.clear()
+        let res = try {
+            dec.read(mut chunk, 16) { mut dst =>
+                if !failed_once {
+                    failed_once = true
+                    let i: u64 = 0
+                    while (i < 4 && i < dst.len()) {
+                        dst[i] = 0xFF
+                        i += 1
+                    }
+                    .Err(.Io("boom"))
+                } else {
+                    .Ok(copy_into_slice(encoded.view_of(), mut src_pos, mut dst))
+                }
+            }?
+        }
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => out.push_bytes(chunk.view_of()),
+            .Err(.Io(msg)) => {
+                assert msg.contains("boom")
+                assert !saw_err
+                saw_err = true
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert saw_err
+    let want: Vec<u8> = std.bytes.of_str("hello world")
+    assert out.view_of() == want.view_of()
+}
+
+test "streaming_decoder_rejects_source_count_over_buffer_cap" {
+    let dec: Decoder = Decoder.new(8, .Gif, DEFAULT_MAX_OUTPUT)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    let res = try {
+        dec.read(mut chunk, 16) { mut _dst => .Ok(513) }?
+    }
+    match res {
+        .Err(.Io(msg)) => assert msg.contains("buffer length"),
+        _ => assert false,
+    }
+}
+
+test "decode_max_output_capacity_is_tight" {
+    let a: [u8; 1] = ['A']
+    let caps: [u64; 2] = [2048, 10000]
+    for max_out in caps {
+        let data: Vec<u8> = repeated_bytes(a, max_out)
+        let encoded: Vec<u8> = encode(data.view_of(), 8, .Gif)?
+        let decoded: Vec<u8> = decode(encoded.view_of(), 8, .Gif, max_out)?
+        assert decoded.view_of() == data.view_of()
+        assert decoded.cap() <= max_out
+    }
+}

@@ -1,0 +1,127 @@
+namespace fc.lzw
+
+// Oracle vectors captured from external reference encoders during development.
+//
+// No external tool is invoked at test time; payloads are frozen hex literals.
+
+priv fn nibble(ascii: u8) -> u8 {
+    if ascii >= '0' && ascii <= '9' {
+        ascii - '0'
+    } else if ascii >= 'a' && ascii <= 'f' {
+        ascii - 'a' + 10
+    } else {
+        0
+    }
+}
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let n: u64 = hex.len() / 2
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while (i + 1 < hex.len()) {
+        let hi: u8 = nibble(hex.byte(i))
+        let lo: u8 = nibble(hex.byte(i + 1))
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Reference GIF image-data sub-blocks (20x12 frame, min code size 8) and expected
+// decoded palette indices in stream order (non-interlaced).
+priv fn gif_payload_hex() -> str {
+    let s: str = "0001041132a0802181028614312090a0418149143060e4040102450c983840844422458b8a244caa620102a429132a5882"
+    s.push("0061c2c89227276c29d101541611243899c10062d4cc9a6134e46c610a4d0815a35a9840016acd8816a58c22555a040000214")
+    s.push("40818000464c080425503082240642b82244b1634708404c182454d1a2048a48401034716a3489850a90a840892a654a800298")
+    s.push("2040a94acfc95a48114171318426921c1c11486a08e21839abca6840b506844ac28e506440a516c487c4e238205a902858004")
+    s.push("1040a848010080841020701000edb2152fdadd98c0a3032409143161703c20")
+    s
+}
+
+priv fn gif_expected_hex() -> str {
+    let s: str = "0041420305860041024345060041420305860041490a0c8c4e08088a0c4c0e88480a0c8c4e08088a12935516109053131596"
+    s.push("101013935516109053135b251da05922249c661820a35b251da0611a249c2da668212aa32d2628a06b232da568212aa32d2645")
+    s.push("0000424404068040030385450001820444068008494b0b0d8e48080b8b4d0d08894a0c0c8e0808511213955510119253151590")
+    s.push("11121494561011921aa45c2618a15a241ca618611aa45c2618a05a246b252ea068222ba56e2029a26c242ea069222ca4058540")
+    s.push("01028445050080420404860000028444064e08088a0c0c0e88090a0c8c0e48098a4c0c0e48")
+    s
+}
+
+// Reference TIFF single LZW strip (20x12 RGB) and expected decoded bytes (720 = 20 * 12 * 3).
+priv fn tiff_payload_hex() -> str {
+    let s: str = "800020428001e0a000281e0002850409910581142082883c40f10d2843e090382c1e130b868021f0a8444c5114890a0f10"
+    s.push("4504a9911485c9e09123c4aca12d144be072b9449e5600969e25f07994ce545083c1a2f486444a110b84d22a30c83d361548")
+    s.push("8a4a23b4b8cd3a8951a441a5506504ad91249ad1e1363a04d6cf499f4226b359bd9ad12b835ae6b6d8bc359165a044a5b37")
+    s.push("82d9540a08ccb68120b24265b8791603110c8a4362f7dc4ce69f3188c16af0dcd40a0b33a24932d0f8ac9f3b7bc2686050a")
+    s.push("9358ad794914aaa132a75e3072f89cc7653cc54bf612993d4a6907c450a912598586f393a6c466d52a3e07951ee2c22a30ab")
+    s.push("9d96333fd85d2952bc059fb9348a7726bdeb3c13c34a84eea6f2dbfc0acb549bcaa1b87a16228093a30b2a96c3a7290beec4")
+    s.push("3f28ba80c321c8824aa835ec2a108d344f723cd824291a2289a2aee2308d28698b549a26c9c27485a78ac2549625c9828a92")
+    s.push("ad2fca728da54808")
+    s
+}
+
+priv fn tiff_expected_hex() -> str {
+    let s: str = "000000280078500050780028a00000c80078000050280028500000780078a00050c80028000000280078500050780028a0"
+    s.push("0000c80078000050280028282850502828782800a02878c82850002828282800502878782850a02828c8280000287828285")
+    s.push("0502828782800a02878c82850002828282800502878505000785078a05050c85028005000285078505050785028a05000c85")
+    s.push("078005050285028505000785078a05050c85028005000285078505050785028787850a07828c878000078782878505078287")
+    s.push("87800a07878c87850007828287800507878787850a07828c87800007878287850507828787800a07878a0a000c8a07800a05")
+    s.push("028a02850a00078a078a0a050c8a02800a00028a07850a05078a028a0a000c8a07800a05028a02850a00078a078a0a050c8a")
+    s.push("028c80050000028280000500078780050a00028c80000000078280050500028780000a00078c800500000282800005000787")
+    s.push("80050a00028c80000000078002800282878502850782828a02800c82878002850282828502800782878a02850c8282800280")
+    s.push("0282878502850782828a02800c82878002850282828285050505028785000a05078c85050005028285000505078785050a05")
+    s.push("028c85000005078285050505028785000a05078c85050005028285000505078507800787878a07850c8782800780028787")
+    s.push("8507850787828a07800c87878007850287828507800787878a07850c8782800780028787850785078782878a050a0a028c8a")
+    s.push("00000a07828a05050a02878a000a0a078c8a05000a02828a00050a07878a050a0a028c8a00000a07828a05050a02878a000a")
+    s.push("0a078a00000c80078000050280028500000780078a00050c80028000000280078500050780028a00000c8007800005028002")
+    s.push("8500000780078a00050c80028c82850002828282800502878782850a02828c82800002878282850502828782800a02878c82")
+    s.push("850002828282800502878782850a02828c82800002878")
+    s
+}
+
+test "gif_oracle_vector" {
+    let payload: Vec<u8> = hex_bytes(gif_payload_hex())
+    let expected: Vec<u8> = hex_bytes(gif_expected_hex())
+    let decoded: Vec<u8> = decode(payload.view_of(), 8, .Gif, DEFAULT_MAX_OUTPUT)?
+    assert decoded.view_of() == expected.view_of()
+}
+
+test "tiff_oracle_vector" {
+    let payload: Vec<u8> = hex_bytes(tiff_payload_hex())
+    let expected: Vec<u8> = hex_bytes(tiff_expected_hex())
+    let decoded: Vec<u8> = decode(payload.view_of(), 8, .Tiff, DEFAULT_MAX_OUTPUT)?
+    assert decoded.view_of() == expected.view_of()
+}
+
+test "gif_oracle_vector_streams_byte_by_byte" {
+    let payload: Vec<u8> = hex_bytes(gif_payload_hex())
+    let expected: Vec<u8> = hex_bytes(gif_expected_hex())
+    let dec: Decoder = Decoder.new(8, .Gif, DEFAULT_MAX_OUTPUT)
+    let pv: [u8] = payload.view_of()
+    let src_pos: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+    loop {
+        chunk.clear()
+        let read: u64 = dec.read(mut chunk, 1) { mut dst =>
+            if src_pos >= pv.len() {
+                .Ok(0)
+            } else {
+                let rem: u64 = pv.len() - src_pos
+                let take: u64 = if rem < dst.len() { rem } else { dst.len() }
+                let i: u64 = 0
+                while (i < take) {
+                    dst[i] = pv[src_pos + i]
+                    i += 1
+                }
+                src_pos += take
+                .Ok(take)
+            }
+        }?
+        if read == 0 {
+            break
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    assert out.view_of() == expected.view_of()
+}
