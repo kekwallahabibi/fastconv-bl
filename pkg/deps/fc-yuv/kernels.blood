@@ -1,0 +1,326 @@
+namespace fc.yuv
+
+// Axis B: compile-time specialized per-(matrix, range) integer kernels.
+//
+// Each `(matrix, range)` pair has dedicated `@inline(always)` functions whose
+// arithmetic expressions contain literal `>>16` fixed-point `i32` constants
+// directly (no coefficient struct indirection, no arrays, no traits).
+// Raw helpers expose the pre-shift integer sum so `kernels` derivation tests
+// can recover every single coefficient and offset bit-exactly via basis
+// evaluation while production loops inline the constants directly.
+
+/// Clamp an `i32` sample to `0..=255`.
+@inline(always)
+priv fn clamp_u8(value: i32) -> u8 {
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value.to_u8()
+    }
+}
+
+/// Range expansion shared by grayscale (4:0:0) and GBR paths.
+///
+/// Full range is identity; limited range computes
+/// `clamp_u8((((value - 16) * 76309) + 32768) >> 16)`.
+@inline(always)
+priv fn expand_limited(value: u8) -> u8 {
+    clamp_u8((((value.to_i32() - 16) * 76309) + 32768) >> 16)
+}
+
+// ---------------------------------------------------------------------------
+// Forward raw sums (before `>> 16`):
+// Full range: Y coeffs sum to 65536, offset = 0; chroma centered at
+// `8_388_608 = 128 << 16`, rounded by `+ 32_768`.
+// Limited range: Y sits on `1_048_576 = 16 << 16`, scaled by 219/255 (luma)
+// and 224/255 (chroma).
+// ---------------------------------------------------------------------------
+
+// BT.601 Full Forward
+@inline(always)
+priv fn bt601_full_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    19595 * r + 38470 * g + 7471 * b + 32768
+}
+@inline(always)
+priv fn bt601_full_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -11058 * r + -21710 * g + 32768 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt601_full_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    32768 * r + -27439 * g + -5329 * b + 8388608 + 32768
+}
+
+// BT.601 Limited Forward
+@inline(always)
+priv fn bt601_limited_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    16829 * r + 33039 * g + 6416 * b + 1048576 + 32768
+}
+@inline(always)
+priv fn bt601_limited_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -9714 * r + -19071 * g + 28784 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt601_limited_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    28784 * r + -24103 * g + -4681 * b + 8388608 + 32768
+}
+
+// BT.709 Full Forward
+@inline(always)
+priv fn bt709_full_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    13933 * r + 46871 * g + 4732 * b + 32768
+}
+@inline(always)
+priv fn bt709_full_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -7509 * r + -25259 * g + 32768 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt709_full_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    32768 * r + -29763 * g + -3005 * b + 8388608 + 32768
+}
+
+// BT.709 Limited Forward
+@inline(always)
+priv fn bt709_limited_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    11966 * r + 40254 * g + 4064 * b + 1048576 + 32768
+}
+@inline(always)
+priv fn bt709_limited_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -6596 * r + -22189 * g + 28784 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt709_limited_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    28784 * r + -26145 * g + -2639 * b + 8388608 + 32768
+}
+
+// BT.2020 Full Forward
+@inline(always)
+priv fn bt2020_full_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    17216 * r + 44433 * g + 3886 * b + 32768
+}
+@inline(always)
+priv fn bt2020_full_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -9151 * r + -23617 * g + 32768 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt2020_full_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    32768 * r + -30133 * g + -2635 * b + 8388608 + 32768
+}
+
+// BT.2020 Limited Forward
+@inline(always)
+priv fn bt2020_limited_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    14786 * r + 38160 * g + 3338 * b + 1048576 + 32768
+}
+@inline(always)
+priv fn bt2020_limited_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -8038 * r + -20746 * g + 28784 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn bt2020_limited_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    28784 * r + -26469 * g + -2315 * b + 8388608 + 32768
+}
+
+// SMPTE 240 Full Forward
+@inline(always)
+priv fn smpte240_full_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    13894 * r + 45941 * g + 5702 * b + 32768
+}
+@inline(always)
+priv fn smpte240_full_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -7609 * r + -25159 * g + 32768 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn smpte240_full_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    32768 * r + -29150 * g + -3618 * b + 8388608 + 32768
+}
+
+// SMPTE 240 Limited Forward
+@inline(always)
+priv fn smpte240_limited_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    11932 * r + 39455 * g + 4897 * b + 1048576 + 32768
+}
+@inline(always)
+priv fn smpte240_limited_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -6684 * r + -22101 * g + 28784 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn smpte240_limited_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    28784 * r + -25606 * g + -3178 * b + 8388608 + 32768
+}
+
+// FCC Full Forward
+@inline(always)
+priv fn fcc_full_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    19661 * r + 38666 * g + 7209 * b + 32768
+}
+@inline(always)
+priv fn fcc_full_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -11045 * r + -21723 * g + 32768 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn fcc_full_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    32768 * r + -27619 * g + -5149 * b + 8388608 + 32768
+}
+
+// FCC Limited Forward
+@inline(always)
+priv fn fcc_limited_y_raw(r: i32, g: i32, b: i32) -> i32 {
+    16885 * r + 33207 * g + 6191 * b + 1048576 + 32768
+}
+@inline(always)
+priv fn fcc_limited_u_raw(r: i32, g: i32, b: i32) -> i32 {
+    -9703 * r + -19082 * g + 28784 * b + 8388608 + 32768
+}
+@inline(always)
+priv fn fcc_limited_v_raw(r: i32, g: i32, b: i32) -> i32 {
+    28784 * r + -24261 * g + -4523 * b + 8388608 + 32768
+}
+
+// ---------------------------------------------------------------------------
+// Inverse raw sums (before `>> 16`):
+// Offsets fold the `-128` chroma recentering (and `-16` luma recentering
+// plus 255/219 and 255/224 scaling for limited range) under the rounded
+// fixed-point coefficients.
+// ---------------------------------------------------------------------------
+
+// BT.601 Full Inverse
+@inline(always)
+priv fn bt601_full_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 0 * u + 91881 * v + -11760768 + 32768
+}
+@inline(always)
+priv fn bt601_full_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + -22553 * u + -46802 * v + 8877440 + 32768
+}
+@inline(always)
+priv fn bt601_full_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 116130 * u + 0 * v + -14864640 + 32768
+}
+
+// BT.601 Limited Inverse
+@inline(always)
+priv fn bt601_limited_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 0 * u + 104597 * v + -14609360 + 32768
+}
+@inline(always)
+priv fn bt601_limited_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + -25675 * u + -53279 * v + 8885168 + 32768
+}
+@inline(always)
+priv fn bt601_limited_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 132201 * u + 0 * v + -18142672 + 32768
+}
+
+// BT.709 Full Inverse
+@inline(always)
+priv fn bt709_full_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 0 * u + 103206 * v + -13210368 + 32768
+}
+@inline(always)
+priv fn bt709_full_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + -12276 * u + -30679 * v + 5498240 + 32768
+}
+@inline(always)
+priv fn bt709_full_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 121609 * u + 0 * v + -15565952 + 32768
+}
+
+// BT.709 Limited Inverse
+@inline(always)
+priv fn bt709_limited_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 0 * u + 117489 * v + -16259536 + 32768
+}
+@inline(always)
+priv fn bt709_limited_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + -13975 * u + -34925 * v + 5038256 + 32768
+}
+@inline(always)
+priv fn bt709_limited_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 138438 * u + 0 * v + -18941008 + 32768
+}
+
+// BT.2020 Full Inverse
+@inline(always)
+priv fn bt2020_full_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 0 * u + 96639 * v + -12369792 + 32768
+}
+@inline(always)
+priv fn bt2020_full_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + -10784 * u + -37444 * v + 6173184 + 32768
+}
+@inline(always)
+priv fn bt2020_full_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 123299 * u + 0 * v + -15782272 + 32768
+}
+
+// BT.2020 Limited Inverse
+@inline(always)
+priv fn bt2020_limited_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 0 * u + 110014 * v + -15302736 + 32768
+}
+@inline(always)
+priv fn bt2020_limited_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + -12277 * u + -42626 * v + 5806640 + 32768
+}
+@inline(always)
+priv fn bt2020_limited_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 140363 * u + 0 * v + -19187408 + 32768
+}
+
+// SMPTE 240 Full Inverse
+@inline(always)
+priv fn smpte240_full_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 0 * u + 103285 * v + -13220480 + 32768
+}
+@inline(always)
+priv fn smpte240_full_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + -14852 * u + -31236 * v + 5899264 + 32768
+}
+@inline(always)
+priv fn smpte240_full_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 119669 * u + 0 * v + -15317632 + 32768
+}
+
+// SMPTE 240 Limited Inverse
+@inline(always)
+priv fn smpte240_limited_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 0 * u + 117579 * v + -16271056 + 32768
+}
+@inline(always)
+priv fn smpte240_limited_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + -16907 * u + -35559 * v + 5494704 + 32768
+}
+@inline(always)
+priv fn smpte240_limited_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 136230 * u + 0 * v + -18658384 + 32768
+}
+
+// FCC Full Inverse
+@inline(always)
+priv fn fcc_full_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 0 * u + 91750 * v + -11744000 + 32768
+}
+@inline(always)
+priv fn fcc_full_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + -21749 * u + -46653 * v + 8755456 + 32768
+}
+@inline(always)
+priv fn fcc_full_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    65536 * y + 116654 * u + 0 * v + -14931712 + 32768
+}
+
+// FCC Limited Inverse
+@inline(always)
+priv fn fcc_limited_r_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 0 * u + 104448 * v + -14590288 + 32768
+}
+@inline(always)
+priv fn fcc_limited_g_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + -24759 * u + -53109 * v + 8746160 + 32768
+}
+@inline(always)
+priv fn fcc_limited_b_raw(y: i32, u: i32, v: i32) -> i32 {
+    76309 * y + 132798 * u + 0 * v + -18219088 + 32768
+}

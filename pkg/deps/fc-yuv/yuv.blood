@@ -1,0 +1,574 @@
+namespace fc.yuv
+
+// Pure Blood YUV colour conversion (zero-copy borrowed slices, Axis B).
+//
+// Blood does not store mutable slices inside structs, so plane slices and
+// strides are passed directly instead of Rust `fc-yuv`'s `BufferStoreMut<'a>`
+// wrapper structs. Zero dimensions fail `ZeroDimension`; overflowed size or
+// row-length math (including `u32.MAX` inputs) fails `SizeOverflow`; strides
+// shorter than the row fail `InvalidStride`; buffers shorter than
+// `(rows - 1) * stride + row_len` fail `BufferTooShort`.
+//
+// Odd dimensions are PRESERVED with edge replication (`ceil(w/2) x ceil(h/2)`
+// chroma replicating the rightmost column and bottom row), matching Rust
+// `crates/deps/fc-yuv` and downstream still/AVIF/WebP decoders bit-for-bit.
+// Even-dimension rejection for video encoders lives in
+// `fastconv.domain.Dimensions.even_from_wh`.
+//
+// All validation runs completely before any output byte is written.
+
+priv fn dispatch_forward420(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_planar_forward(
+        y_plane.len(), y_stride, u_plane.len(), u_stride, v_plane.len(), v_stride,
+        src.len(), src_stride, width, height, bpp, true,
+    )?
+    match (range, matrix) {
+        (.Full, .Bt601) => fwd420_bt601_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt601) => fwd420_bt601_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Bt709) => fwd420_bt709_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt709) => fwd420_bt709_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Bt2020) => fwd420_bt2020_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt2020) => fwd420_bt2020_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Smpte240) => fwd420_smpte240_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Smpte240) => fwd420_smpte240_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Fcc) => fwd420_fcc_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Fcc) => fwd420_fcc_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+    }
+}
+
+priv fn dispatch_forward444(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_planar_forward(
+        y_plane.len(), y_stride, u_plane.len(), u_stride, v_plane.len(), v_stride,
+        src.len(), src_stride, width, height, bpp, false,
+    )?
+    match (range, matrix) {
+        (.Full, .Bt601) => fwd444_bt601_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt601) => fwd444_bt601_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Bt709) => fwd444_bt709_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt709) => fwd444_bt709_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Bt2020) => fwd444_bt2020_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Bt2020) => fwd444_bt2020_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Smpte240) => fwd444_smpte240_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Smpte240) => fwd444_smpte240_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Full, .Fcc) => fwd444_fcc_full(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+        (.Limited, .Fcc) => fwd444_fcc_limited(mut y_plane, mut u_plane, mut v_plane, src, geom, bpp),
+    }
+}
+
+priv fn dispatch_forward_nv12(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut uv_plane: [u8],
+    uv_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_biplanar_forward(
+        y_plane.len(), y_stride, uv_plane.len(), uv_stride,
+        src.len(), src_stride, width, height, bpp,
+    )?
+    match (range, matrix) {
+        (.Full, .Bt601) => fwd_nv12_bt601_full(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Limited, .Bt601) => fwd_nv12_bt601_limited(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Full, .Bt709) => fwd_nv12_bt709_full(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Limited, .Bt709) => fwd_nv12_bt709_limited(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Full, .Bt2020) => fwd_nv12_bt2020_full(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Limited, .Bt2020) => fwd_nv12_bt2020_limited(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Full, .Smpte240) => fwd_nv12_smpte240_full(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Limited, .Smpte240) => fwd_nv12_smpte240_limited(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Full, .Fcc) => fwd_nv12_fcc_full(mut y_plane, mut uv_plane, src, geom, bpp),
+        (.Limited, .Fcc) => fwd_nv12_fcc_limited(mut y_plane, mut uv_plane, src, geom, bpp),
+    }
+}
+
+priv fn dispatch_inverse_planar(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    layout: ChromaLayout,
+    x_shift: u64,
+    y_shift: u64,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_planar_inverse(
+        y_plane.len(), y_stride, u_plane.len(), u_stride, v_plane.len(), v_stride,
+        dst.len(), dst_stride, width, height, bpp, layout,
+    )?
+    match (range, matrix) {
+        (.Full, .Bt601) => inv_planar_bt601_full(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Limited, .Bt601) => inv_planar_bt601_limited(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Full, .Bt709) => inv_planar_bt709_full(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Limited, .Bt709) => inv_planar_bt709_limited(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Full, .Bt2020) => inv_planar_bt2020_full(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Limited, .Bt2020) => inv_planar_bt2020_limited(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Full, .Smpte240) => inv_planar_smpte240_full(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Limited, .Smpte240) => inv_planar_smpte240_limited(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Full, .Fcc) => inv_planar_fcc_full(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+        (.Limited, .Fcc) => inv_planar_fcc_limited(y_plane, u_plane, v_plane, mut dst, geom, bpp, x_shift, y_shift),
+    }
+}
+
+priv fn dispatch_inverse_nv12(
+    y_plane: [u8],
+    y_stride: u32,
+    uv_plane: [u8],
+    uv_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_biplanar_inverse(
+        y_plane.len(), y_stride, uv_plane.len(), uv_stride,
+        dst.len(), dst_stride, width, height, bpp,
+    )?
+    match (range, matrix) {
+        (.Full, .Bt601) => inv_nv12_bt601_full(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Limited, .Bt601) => inv_nv12_bt601_limited(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Full, .Bt709) => inv_nv12_bt709_full(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Limited, .Bt709) => inv_nv12_bt709_limited(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Full, .Bt2020) => inv_nv12_bt2020_full(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Limited, .Bt2020) => inv_nv12_bt2020_limited(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Full, .Smpte240) => inv_nv12_smpte240_full(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Limited, .Smpte240) => inv_nv12_smpte240_limited(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Full, .Fcc) => inv_nv12_fcc_full(y_plane, uv_plane, mut dst, geom, bpp),
+        (.Limited, .Fcc) => inv_nv12_fcc_limited(y_plane, uv_plane, mut dst, geom, bpp),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward conversions (RGB/RGBA -> YUV). Alpha is ignored.
+// ---------------------------------------------------------------------------
+
+/// Packed RGB8 -> planar YUV 4:2:0 (`ceil(w/2) x ceil(h/2)` edge-replicated chroma).
+pub fn rgb_to_yuv420(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward420(
+        mut y_plane, y_stride, mut u_plane, u_stride, mut v_plane, v_stride,
+        src, src_stride, width, height, 3, range, matrix,
+    )?
+}
+
+/// Packed RGBA8 -> planar YUV 4:2:0 (alpha ignored, edge-replicated odd dimensions).
+pub fn rgba_to_yuv420(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward420(
+        mut y_plane, y_stride, mut u_plane, u_stride, mut v_plane, v_stride,
+        src, src_stride, width, height, 4, range, matrix,
+    )?
+}
+
+/// Packed RGB8 -> planar YUV 4:4:4.
+pub fn rgb_to_yuv444(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward444(
+        mut y_plane, y_stride, mut u_plane, u_stride, mut v_plane, v_stride,
+        src, src_stride, width, height, 3, range, matrix,
+    )?
+}
+
+/// Packed RGBA8 -> planar YUV 4:4:4 (alpha ignored).
+pub fn rgba_to_yuv444(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut u_plane: [u8],
+    u_stride: u32,
+    mut v_plane: [u8],
+    v_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward444(
+        mut y_plane, y_stride, mut u_plane, u_stride, mut v_plane, v_stride,
+        src, src_stride, width, height, 4, range, matrix,
+    )?
+}
+
+/// Packed RGB8 -> NV12 (biplanar 4:2:0, U then V interleaved, edge-replicated odd dimensions).
+pub fn rgb_to_yuv_nv12(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut uv_plane: [u8],
+    uv_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward_nv12(
+        mut y_plane, y_stride, mut uv_plane, uv_stride,
+        src, src_stride, width, height, 3, range, matrix,
+    )?
+}
+
+/// Packed RGBA8 -> NV12 (alpha ignored, edge-replicated odd dimensions).
+pub fn rgba_to_yuv_nv12(
+    mut y_plane: [u8],
+    y_stride: u32,
+    mut uv_plane: [u8],
+    uv_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_forward_nv12(
+        mut y_plane, y_stride, mut uv_plane, uv_stride,
+        src, src_stride, width, height, 4, range, matrix,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Inverse conversions (YUV / GBR -> packed RGB/RGBA). Alpha out is 255.
+// ---------------------------------------------------------------------------
+
+/// Planar YUV 4:2:0 -> packed RGB8 (nearest chroma at `(x / 2, y / 2)`).
+pub fn yuv420_to_rgb(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 3, .Subsampled420, 1, 1, range, matrix,
+    )?
+}
+
+/// Planar YUV 4:2:0 -> packed RGBA8 (nearest chroma, alpha 255).
+pub fn yuv420_to_rgba(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 4, .Subsampled420, 1, 1, range, matrix,
+    )?
+}
+
+/// Planar YUV 4:2:2 -> packed RGB8 (nearest chroma at `(x / 2, y)`).
+pub fn yuv422_to_rgb(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 3, .Subsampled422, 1, 0, range, matrix,
+    )?
+}
+
+/// Planar YUV 4:2:2 -> packed RGBA8 (nearest chroma, alpha 255).
+pub fn yuv422_to_rgba(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 4, .Subsampled422, 1, 0, range, matrix,
+    )?
+}
+
+/// Planar YUV 4:4:4 -> packed RGB8.
+pub fn yuv444_to_rgb(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 3, .Full, 0, 0, range, matrix,
+    )?
+}
+
+/// Planar YUV 4:4:4 -> packed RGBA8 (alpha 255).
+pub fn yuv444_to_rgba(
+    y_plane: [u8],
+    y_stride: u32,
+    u_plane: [u8],
+    u_stride: u32,
+    v_plane: [u8],
+    v_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+) fails { Error } {
+    dispatch_inverse_planar(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride,
+        mut dst, dst_stride, width, height, 4, .Full, 0, 0, range, matrix,
+    )?
+}
+
+/// Grayscale 4:0:0 -> packed RGB8 (`R = G = B` = range-expanded luma).
+/// Matrix is accepted for signature symmetry with Rust `fc-yuv` and ignored.
+pub fn yuv400_to_rgb(
+    y_plane: [u8],
+    y_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    _matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_gray_inverse(y_plane.len(), y_stride, dst.len(), dst_stride, width, height, 3)?
+    gray_loop(y_plane, mut dst, geom, 3, range)
+}
+
+/// Grayscale 4:0:0 -> packed RGBA8 (alpha 255).
+/// Matrix is accepted for signature symmetry with Rust `fc-yuv` and ignored.
+pub fn yuv400_to_rgba(
+    y_plane: [u8],
+    y_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    _matrix: StandardMatrix,
+) fails { Error } {
+    let geom = validate_gray_inverse(y_plane.len(), y_stride, dst.len(), dst_stride, width, height, 4)?
+    gray_loop(y_plane, mut dst, geom, 4, range)
+}
+
+/// NV12 -> packed RGB8 (nearest chroma at `(x / 2, y / 2)`).
+pub fn yuv_nv12_to_rgb(
+    y_plane: [u8],
+    y_stride: u32,
+    uv_plane: [u8],
+    uv_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+    matrix: StandardMatrix,
+    _mode: ConversionMode,
+) fails { Error } {
+    dispatch_inverse_nv12(
+        y_plane, y_stride, uv_plane, uv_stride,
+        mut dst, dst_stride, width, height, 3, range, matrix,
+    )?
+}
+
+/// GBR planes (plane 0 = G, plane 1 = B, plane 2 = R) -> packed RGB8.
+/// Only range expansion applies; there is no colour matrix.
+pub fn gbr_to_rgb(
+    g_plane: [u8],
+    g_stride: u32,
+    b_plane: [u8],
+    b_stride: u32,
+    r_plane: [u8],
+    r_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+) fails { Error } {
+    let geom = validate_gbr(
+        g_plane.len(), g_stride, b_plane.len(), b_stride, r_plane.len(), r_stride,
+        dst.len(), dst_stride, width, height, 3,
+    )?
+    gbr_loop(g_plane, b_plane, r_plane, mut dst, geom, 3, range)
+}
+
+/// GBR planes (plane 0 = G, plane 1 = B, plane 2 = R) -> packed RGBA8 (alpha 255).
+/// Only range expansion applies; there is no colour matrix.
+pub fn gbr_to_rgba(
+    g_plane: [u8],
+    g_stride: u32,
+    b_plane: [u8],
+    b_stride: u32,
+    r_plane: [u8],
+    r_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    range: Range,
+) fails { Error } {
+    let geom = validate_gbr(
+        g_plane.len(), g_stride, b_plane.len(), b_stride, r_plane.len(), r_stride,
+        dst.len(), dst_stride, width, height, 4,
+    )?
+    gbr_loop(g_plane, b_plane, r_plane, mut dst, geom, 4, range)
+}
+
+// ---------------------------------------------------------------------------
+// Channel swizzles (disjoint `src` and `dst` slices enforced by `mut` borrow).
+// ---------------------------------------------------------------------------
+
+/// Packed RGB8 -> packed BGR8, honouring both strides.
+///
+/// Requires disjoint `src` and `dst` slices (enforced by Blood's exclusive `mut` borrow).
+pub fn rgb_to_bgr(
+    src: [u8],
+    src_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+) fails { Error } {
+    let geom = validate_swizzle(src.len(), src_stride, dst.len(), dst_stride, width, height, 3)?
+    swizzle_loop(src, mut dst, geom, 3)
+}
+
+/// Packed RGBA8 -> packed BGRA8 (alpha preserved), honouring both strides.
+///
+/// Requires disjoint `src` and `dst` slices (enforced by Blood's exclusive `mut` borrow).
+pub fn rgba_to_bgra(
+    src: [u8],
+    src_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+) fails { Error } {
+    let geom = validate_swizzle(src.len(), src_stride, dst.len(), dst_stride, width, height, 4)?
+    swizzle_loop(src, mut dst, geom, 4)
+}

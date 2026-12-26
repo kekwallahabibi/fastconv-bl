@@ -1,0 +1,121 @@
+namespace fc.yuv
+
+/// Signal range of the YUV samples (mirrors Rust `fc-yuv` `YuvRange`).
+@derive(Copy, Eq, Hash)
+pub enum Range {
+    /// Studio range: luma `16..=235`, chroma `16..=240`.
+    Limited,
+    /// Full `0..=255` range on every plane.
+    Full,
+}
+
+/// Colour matrix coefficients following H.273 `Kr`/`Kb`
+/// (mirrors Rust `fc-yuv` `YuvStandardMatrix`).
+///
+/// Values: BT.601 `.299/.114`, BT.709 `.2126/.0722`, BT.2020 `.2627/.0593`,
+/// SMPTE 240 `.212/.087`, FCC `.30/.11`.
+@derive(Copy, Eq, Hash)
+pub enum StandardMatrix {
+    /// BT.601.
+    Bt601,
+    /// BT.709.
+    Bt709,
+    /// BT.2020 (non-constant luminance).
+    Bt2020,
+    /// SMPTE 240M.
+    Smpte240,
+    /// FCC Title 47.
+    Fcc,
+}
+
+/// Conversion tuning knob (mirrors Rust `fc-yuv` `YuvConversionMode`).
+///
+/// Only `Balanced` exists today; it is accepted for API symmetry and selects
+/// the exact `>>16` integer kernels.
+@derive(Copy, Eq, Hash)
+pub enum ConversionMode {
+    /// Balanced speed/accuracy integer conversion.
+    Balanced,
+}
+
+/// Plane or packed buffer identifier carried by validation errors.
+@derive(Copy, Eq, Hash)
+pub enum Plane {
+    /// Packed source RGB/RGBA/BGR/BGRA buffer.
+    Source,
+    /// Packed destination RGB/RGBA/BGR/BGRA buffer.
+    Destination,
+    /// Luma (Y) plane.
+    Luma,
+    /// U (Cb) chroma plane.
+    U,
+    /// V (Cr) chroma plane.
+    V,
+    /// Interleaved U/V chroma plane (NV12).
+    InterleavedChroma,
+    /// Green plane (GBR planar input).
+    Green,
+    /// Blue plane (GBR planar input).
+    Blue,
+    /// Red plane (GBR planar input).
+    Red,
+}
+
+/// Human-readable plane or buffer label matching Rust `fc-yuv` diagnostics.
+pub fn plane_label(plane: Plane) -> str {
+    match plane {
+        .Source => "source",
+        .Destination => "destination",
+        .Luma => "luma plane",
+        .U => "U plane",
+        .V => "V plane",
+        .InterleavedChroma => "interleaved chroma plane",
+        .Green => "green plane",
+        .Blue => "blue plane",
+        .Red => "red plane",
+    }
+}
+
+/// Input validation failures for YUV conversions and channel swizzles
+/// (mirrors Rust `fc-yuv` `YuvError`; narrow `Copy` enum `<= 64 B`).
+@derive(Copy, Eq)
+pub enum Error {
+    /// Width or height was zero.
+    ZeroDimension,
+    /// A checked row or plane size computation overflowed `u32` row length or `i64.MAX` byte index.
+    SizeOverflow,
+    /// A stride was smaller than the row it must carry.
+    InvalidStride {
+        /// Plane or buffer carrying the stride.
+        plane: Plane,
+        /// Stride supplied by the caller.
+        stride: u32,
+        /// Minimum stride required for the row.
+        required: u32,
+    },
+    /// A buffer was shorter than its rows require.
+    BufferTooShort {
+        /// Plane or buffer that was too short.
+        plane: Plane,
+        /// Buffer length supplied by the caller.
+        len: u64,
+        /// Minimum length required for `(rows - 1) * stride + row_len`.
+        required: u64,
+    },
+}
+
+/// Format an `Error` into a human-readable diagnostic matching Rust `Display`.
+pub fn format(err: Error) -> str {
+    match err {
+        .ZeroDimension => "image width and height must be non-zero",
+        .SizeOverflow => "image size computation overflowed",
+        .InvalidStride { plane, stride, required } => {
+            let label = plane_label(plane)
+            "$label stride $stride is below the required $required"
+        },
+        .BufferTooShort { plane, len, required } => {
+            let label = plane_label(plane)
+            "$label buffer length $len is below the required $required"
+        },
+    }
+}
