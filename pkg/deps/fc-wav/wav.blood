@@ -1,0 +1,594 @@
+namespace fc.wav
+
+/// Upper bound (2 MiB) for the `I16Writer` scratch buffer so a huge hint
+/// cannot request an unbounded allocation.
+pub const MAX_I16_BUFFER: u64 = 2_097_152
+
+/// Maximum number of override table entries accepted in an RF64 `ds64` chunk.
+pub const MAX_DS64_ENTRIES: u64 = 1024
+
+/// Length in bytes of the RIFF/RF64 + size + WAVE container header.
+pub const RIFF_HEADER_BYTES: u64 = 12
+
+/// Length in bytes of a standard chunk header (4-byte ID + u32 LE size).
+pub const CHUNK_HEADER_BYTES: u64 = 8
+
+/// Minimum length in bytes of the core `fmt ` chunk payload.
+pub const FMT_CORE_BYTES: u64 = 16
+
+/// Length in bytes of the `WAVE_FORMAT_EXTENSIBLE` extension after the core `fmt `.
+pub const FMT_EXTENSIBLE_BYTES: u64 = 24
+
+/// Minimum length in bytes of an RF64 `ds64` chunk payload.
+pub const DS64_MIN_BYTES: u64 = 28
+
+/// Length in bytes of one `(chunk_id[4], chunk_size: u64 LE)` entry in `ds64`.
+pub const DS64_ENTRY_BYTES: u64 = 12
+
+/// Offset of the 32-bit RIFF size field in a RIFF/WAVE header.
+pub const RIFF_SIZE_OFFSET: u64 = 4
+
+/// Offset of the 32-bit `data` size field for a 16-byte RIFF `fmt ` header (44 bytes total).
+pub const PCM_DATA_SIZE_OFFSET: u64 = 40
+
+/// Offset of the 32-bit `data` size field for a 40-byte RIFF extensible header (68 bytes total).
+pub const EXTENSIBLE_DATA_SIZE_OFFSET: u64 = 64
+
+/// Offset of the `ds64` payload in an RF64 header (`riff_size` 20..28, `data_size` 28..36,
+/// `sample_count` 36..44, `table_length` 44..48).
+pub const RF64_DS64_PAYLOAD_OFFSET: u64 = 20
+
+/// Offset of the placeholder `data` size field for a plain RF64 header (80 bytes total).
+pub const RF64_PCM_DATA_SIZE_OFFSET: u64 = 76
+
+/// Offset of the placeholder `data` size field for an extensible RF64 header (104 bytes total).
+pub const RF64_EXTENSIBLE_DATA_SIZE_OFFSET: u64 = 100
+
+/// `WAVE_FORMAT_PCM` format tag.
+pub const WAVE_FORMAT_PCM: u16 = 1
+
+/// `WAVE_FORMAT_IEEE_FLOAT` format tag.
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 3
+
+/// `WAVE_FORMAT_EXTENSIBLE` format tag.
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE
+
+/// 32-bit sentinel value used in RF64 headers and oversized chunk headers.
+pub const RF64_SIZE_SENTINEL: u32 = 0xFFFF_FFFF
+
+/// Container framing format for a WAV stream.
+@derive(Copy, Eq)
+pub enum ContainerFormat {
+    /// Standard 32-bit RIFF/WAVE container.
+    Riff,
+    /// 64-bit RF64/WAVE container (EBU Tech 3306) with leading `ds64` chunk.
+    Rf64,
+}
+
+/// How audio samples are represented in a WAV stream.
+@derive(Copy, Eq)
+pub enum SampleFormat {
+    /// Signed integer PCM (8-bit stored unsigned with 0x80 bias on disk).
+    Int,
+    /// IEEE 754 floating-point samples (32-bit).
+    Float,
+}
+
+/// Layout of a WAV stream.
+@derive(Copy, Eq)
+pub struct WavSpec {
+    /// Number of interleaved channels (must be > 0).
+    pub channels: u16
+    /// Sample frames per second (must be > 0).
+    pub sample_rate: u32
+    /// Valid bits per sample of one channel (Int: 8, 16, 24, 32; Float: 32).
+    pub bits_per_sample: u16
+    /// Whether samples are integer PCM or IEEE floating point.
+    pub sample_format: SampleFormat
+}
+
+/// Construct and validate a `WavSpec`.
+pub fn WavSpec.new(
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    sample_format: SampleFormat,
+) -> WavSpec fails { Error } {
+    let spec = WavSpec {
+        channels: channels,
+        sample_rate: sample_rate,
+        bits_per_sample: bits_per_sample,
+        sample_format: sample_format,
+    }
+    WavSpec.validate(spec)?
+    spec
+}
+
+/// Validate that a `WavSpec` has legal channels, sample rate, format, and bit depth.
+pub fn WavSpec.validate(spec: WavSpec) -> () fails { Error } {
+    if spec.channels == 0 {
+        fail .InvalidHeader("file contains zero channels")
+    }
+    if spec.sample_rate == 0 {
+        fail .InvalidHeader("file contains zero sample rate")
+    }
+    match spec.sample_format {
+        .Int => {
+            if spec.bits_per_sample != 8 &&
+               spec.bits_per_sample != 16 &&
+               spec.bits_per_sample != 24 &&
+               spec.bits_per_sample != 32 {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+        .Float => {
+            if spec.bits_per_sample != 32 {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+    }
+}
+
+/// Bytes occupied by one valid sample of one channel (without extra container padding).
+pub fn WavSpec.bytes_per_sample(spec: WavSpec) -> u16 {
+    spec.bits_per_sample / 8
+}
+
+/// Parsed stream header metadata returned once the `data` chunk header is reached.
+@derive(Copy, Eq)
+pub struct StreamInfo {
+    /// Validated sample layout from the `fmt ` chunk.
+    pub spec: WavSpec
+    /// Detected container framing (RIFF or RF64).
+    pub container: ContainerFormat
+    /// On-disk container width in bytes per sample (`block_align / channels`).
+    pub bytes_per_sample: u16
+    /// Bytes per interleaved frame (`bytes_per_sample * channels`).
+    pub block_align: u16
+    /// Effective byte length of the `data` chunk payload (excluding any pad byte).
+    pub data_len: u64
+    /// Byte offset of the first sample byte inside the stream.
+    pub data_offset: u64
+    /// Total number of interleaved sample frames (`data_len / block_align`).
+    pub sample_count: u64
+}
+
+/// Read a little-endian `u16` from two bytes.
+priv fn read_u16_le(b0: u8, b1: u8) -> u16 {
+    (b0.to_u32() | (b1.to_u32() << 8)).to_u16()
+}
+
+/// Read a little-endian `i16` from two bytes without shift-overflow traps.
+priv fn read_i16_le(b0: u8, b1: u8) -> i16 {
+    let raw: u32 = b0.to_u32() | (b1.to_u32() << 8)
+    let signed: i32 = if raw >= 0x8000 { raw.to_i32() - 0x10000 } else { raw.to_i32() }
+    signed.to_i16()
+}
+
+/// Read a little-endian `u32` from four bytes.
+priv fn read_u32_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16) | (b3.to_u32() << 24)
+}
+
+/// Read a little-endian `u64` from eight bytes.
+priv fn read_u64_le(
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8,
+) -> u64 {
+    b0.to_u64() |
+    (b1.to_u64() << 8) |
+    (b2.to_u64() << 16) |
+    (b3.to_u64() << 24) |
+    (b4.to_u64() << 32) |
+    (b5.to_u64() << 40) |
+    (b6.to_u64() << 48) |
+    (b7.to_u64() << 56)
+}
+
+/// Write a little-endian `u16` into `dst` starting at `at`.
+priv fn write_u16_le(mut dst: [u8], at: u64, v: u16) {
+    let x = v.to_u32()
+    dst[at] = (x & 0xFF).to_u8()
+    dst[at + 1] = ((x >> 8) & 0xFF).to_u8()
+}
+
+/// Write a little-endian `u32` into `dst` starting at `at`.
+priv fn write_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFF).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+/// Write a little-endian `u64` into `dst` starting at `at`.
+priv fn write_u64_le(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = (v & 0xFF).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xFF).to_u8()
+    dst[at + 4] = ((v >> 32) & 0xFF).to_u8()
+    dst[at + 5] = ((v >> 40) & 0xFF).to_u8()
+    dst[at + 6] = ((v >> 48) & 0xFF).to_u8()
+    dst[at + 7] = ((v >> 56) & 0xFF).to_u8()
+}
+
+/// Sign-extend the low 24 bits of `raw` to `i32`, ignoring the top byte.
+priv fn sign_extend_24(raw: u32) -> i32 {
+    let low = raw & 0x00FF_FFFF
+    if (low & 0x0080_0000) != 0 {
+        low.to_i32() - 0x0100_0000
+    } else {
+        low.to_i32()
+    }
+}
+
+/// Decode an integer PCM sample from its container bytes (1..=4 bytes) down to `bits` valid bits.
+priv fn decode_int_sample(bytes: [u8], bits: u16) -> i32 fails { Error } {
+    let n = bytes.len()
+    if n > 4 {
+        fail .TooWide
+    }
+    if n == 1 && bits == 8 {
+        // 8-bit PCM is unsigned on disk with a 128 bias: 0 -> -128, 128 -> 0, 255 -> 127.
+        return bytes[0].to_i32() - 128
+    }
+    if n == 2 && bits == 16 {
+        return read_i16_le(bytes[0], bytes[1]).to_i32()
+    }
+    if n == 3 && bits == 24 {
+        let raw = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16)
+        return sign_extend_24(raw)
+    }
+    if n == 4 && bits == 24 {
+        let raw = read_u32_le(bytes[0], bytes[1], bytes[2], bytes[3])
+        return sign_extend_24(raw)
+    }
+    if n == 4 && bits == 32 {
+        return read_u32_le(bytes[0], bytes[1], bytes[2], bytes[3]).cast_signed()
+    }
+    fail .UnsupportedBits(bits)
+}
+
+/// Decode one 8-bit PCM sample as its raw unsigned on-disk value (with 0x80 bias).
+/// Returns `.InvalidSampleFormat` for Float streams and `.TooWide` for wider containers.
+pub fn decode_u8(bytes: [u8], spec: WavSpec) -> u8 fails { Error } {
+    match spec.sample_format {
+        .Int => {
+            let n = bytes.len()
+            if n == 1 && spec.bits_per_sample == 8 {
+                bytes[0]
+            } else if n > 1 {
+                fail .TooWide
+            } else {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Decode one 8-bit PCM sample as signed `i8` (applying the 0x80 bias: 0 -> -128, 255 -> 127).
+pub fn decode_i8(bytes: [u8], spec: WavSpec) -> i8 fails { Error } {
+    match spec.sample_format {
+        .Int => {
+            let n = bytes.len()
+            if n == 1 && spec.bits_per_sample == 8 {
+                decode_int_sample(bytes, 8)?.to_i8()
+            } else if n > 1 {
+                fail .TooWide
+            } else {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Decode one 8-bit or 16-bit integer PCM sample widened to `i16`.
+/// Fails with `.TooWide` if the sample container is wider than 2 bytes.
+pub fn decode_i16(bytes: [u8], spec: WavSpec) -> i16 fails { Error } {
+    match spec.sample_format {
+        .Int => {
+            let n = bytes.len()
+            if (n == 1 && spec.bits_per_sample == 8) || (n == 2 && spec.bits_per_sample == 16) {
+                decode_int_sample(bytes, spec.bits_per_sample)?.to_i16()
+            } else if n > 2 {
+                fail .TooWide
+            } else {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Decode one 8-, 16-, 24-, or 32-bit integer PCM sample sign-extended to `i32`.
+/// For 24-bit samples inside a 4-byte container, the top padding byte is ignored.
+pub fn decode_i32(bytes: [u8], spec: WavSpec) -> i32 fails { Error } {
+    match spec.sample_format {
+        .Int => decode_int_sample(bytes, spec.bits_per_sample)?,
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Decode one 32-bit IEEE 754 float sample bit-exactly (preserving `-0.0`, subnormals, etc.).
+pub fn decode_f32(bytes: [u8], spec: WavSpec) -> f32 fails { Error } {
+    match spec.sample_format {
+        .Float => {
+            let n = bytes.len()
+            if n == 4 && spec.bits_per_sample == 32 {
+                std.f32.from_bits(read_u32_le(bytes[0], bytes[1], bytes[2], bytes[3]))
+            } else if n > 4 {
+                fail .TooWide
+            } else {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+        },
+        .Int => fail .InvalidSampleFormat,
+    }
+}
+
+/// Encode one integer PCM sample into `out`, range-checking against `bits`.
+/// Returns the number of bytes written (1, 2, 3, or 4).
+priv fn encode_int_bytes(value: i64, bits: u16, mut out: [u8]) -> u64 fails { Error } {
+    let half: i64 = match bits {
+        8 => 128,
+        16 => 32_768,
+        24 => 8_388_608,
+        32 => 2_147_483_648,
+        other => fail .UnsupportedBits(other),
+    }
+    if value < -half || value >= half {
+        fail .TooWide
+    }
+    let width = (bits / 8).to_u64()
+    if out.len() < width {
+        fail .BufferLimitExceeded
+    }
+    if bits == 8 {
+        // 8-bit PCM is stored unsigned with a 128 bias: -128 -> 0, 0 -> 128, 127 -> 255.
+        out[0] = (value + 128).to_u8()
+        return 1
+    }
+    if bits == 16 {
+        let bits16 = value.to_i16().to_u16()
+        write_u16_le(mut out, 0, bits16)
+        return 2
+    }
+    if bits == 24 {
+        let raw = value.to_i32().cast_unsigned()
+        out[0] = (raw & 0xFF).to_u8()
+        out[1] = ((raw >> 8) & 0xFF).to_u8()
+        out[2] = ((raw >> 16) & 0xFF).to_u8()
+        return 3
+    }
+    let raw32 = value.to_i32().cast_unsigned()
+    write_u32_le(mut out, 0, raw32)
+    4
+}
+
+/// Encode one raw unsigned 8-bit PCM byte directly into `out` (caller handles the 0x80 bias).
+/// Returns `1` on success.
+pub fn encode_u8(sample: u8, spec: WavSpec, mut out: [u8]) -> u64 fails { Error } {
+    match spec.sample_format {
+        .Int => {
+            if spec.bits_per_sample != 8 {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+            if out.len() < 1 {
+                fail .BufferLimitExceeded
+            }
+            out[0] = sample
+            1
+        },
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Encode one signed `i8` sample into `out` according to `spec` (applies 0x80 bias for 8-bit PCM).
+/// Returns the number of bytes written.
+pub fn encode_i8(sample: i8, spec: WavSpec, mut out: [u8]) -> u64 fails { Error } {
+    match spec.sample_format {
+        .Int => encode_int_bytes(sample.to_i64(), spec.bits_per_sample, mut out)?,
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Encode one signed `i16` sample into `out` according to `spec`, range-checking for 8-bit PCM.
+/// Returns the number of bytes written.
+pub fn encode_i16(sample: i16, spec: WavSpec, mut out: [u8]) -> u64 fails { Error } {
+    match spec.sample_format {
+        .Int => encode_int_bytes(sample.to_i64(), spec.bits_per_sample, mut out)?,
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Encode one signed `i32` sample into `out` according to `spec`, range-checking for 8/16/24-bit PCM.
+/// Returns the number of bytes written.
+pub fn encode_i32(sample: i32, spec: WavSpec, mut out: [u8]) -> u64 fails { Error } {
+    match spec.sample_format {
+        .Int => encode_int_bytes(sample.to_i64(), spec.bits_per_sample, mut out)?,
+        .Float => fail .InvalidSampleFormat,
+    }
+}
+
+/// Encode one 32-bit IEEE 754 float sample bit-exactly into `out` as 4 little-endian bytes.
+/// Returns `4` on success.
+pub fn encode_f32(sample: f32, spec: WavSpec, mut out: [u8]) -> u64 fails { Error } {
+    match spec.sample_format {
+        .Float => {
+            if spec.bits_per_sample != 32 {
+                fail .UnsupportedBits(spec.bits_per_sample)
+            }
+            if out.len() < 4 {
+                fail .BufferLimitExceeded
+            }
+            write_u32_le(mut out, 0, std.f32.to_bits(sample))
+            4
+        },
+        .Int => fail .InvalidSampleFormat,
+    }
+}
+
+/// Return true if `buf` matches `KSDATAFORMAT_SUBTYPE_PCM`.
+priv fn is_subtype_pcm(buf: [u8], at: u64) -> bool {
+    buf[at] == 0x01 &&
+    buf[at + 1] == 0x00 &&
+    buf[at + 2] == 0x00 &&
+    buf[at + 3] == 0x00 &&
+    buf[at + 4] == 0x00 &&
+    buf[at + 5] == 0x00 &&
+    buf[at + 6] == 0x10 &&
+    buf[at + 7] == 0x00 &&
+    buf[at + 8] == 0x80 &&
+    buf[at + 9] == 0x00 &&
+    buf[at + 10] == 0x00 &&
+    buf[at + 11] == 0xAA &&
+    buf[at + 12] == 0x00 &&
+    buf[at + 13] == 0x38 &&
+    buf[at + 14] == 0x9B &&
+    buf[at + 15] == 0x71
+}
+
+/// Return true if `buf` matches `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
+priv fn is_subtype_float(buf: [u8], at: u64) -> bool {
+    buf[at] == 0x03 &&
+    buf[at + 1] == 0x00 &&
+    buf[at + 2] == 0x00 &&
+    buf[at + 3] == 0x00 &&
+    buf[at + 4] == 0x00 &&
+    buf[at + 5] == 0x00 &&
+    buf[at + 6] == 0x10 &&
+    buf[at + 7] == 0x00 &&
+    buf[at + 8] == 0x80 &&
+    buf[at + 9] == 0x00 &&
+    buf[at + 10] == 0x00 &&
+    buf[at + 11] == 0xAA &&
+    buf[at + 12] == 0x00 &&
+    buf[at + 13] == 0x38 &&
+    buf[at + 14] == 0x9B &&
+    buf[at + 15] == 0x71
+}
+
+/// Append the 16-byte `KSDATAFORMAT_SUBTYPE_*` GUID matching `format`.
+priv fn push_subformat_guid(mut dst: std.bytes.Bytes, format: SampleFormat) {
+    let first: u8 = match format {
+        .Int => 0x01,
+        .Float => 0x03,
+    }
+    dst.push_byte(first)
+    dst.push_byte(0x00)
+    dst.push_byte(0x00)
+    dst.push_byte(0x00)
+    dst.push_byte(0x00)
+    dst.push_byte(0x00)
+    dst.push_byte(0x10)
+    dst.push_byte(0x00)
+    dst.push_byte(0x80)
+    dst.push_byte(0x00)
+    dst.push_byte(0x00)
+    dst.push_byte(0xAA)
+    dst.push_byte(0x00)
+    dst.push_byte(0x38)
+    dst.push_byte(0x9B)
+    dst.push_byte(0x71)
+}
+
+/// Default speaker assignment: one bit per channel, clamped to the 18 bits
+/// reserved by `WAVE_FORMAT_EXTENSIBLE`.
+priv fn channel_mask(channels: u16) -> u32 {
+    let n = if channels < 18 { channels.to_u32() } else { 18 }
+    let mask: u32 = 0
+    let bit: u32 = 0
+    while (bit < n) {
+        mask = mask | (1 << bit)
+        bit += 1
+    }
+    mask
+}
+
+/// Build the initial RIFF or RF64 header bytes along with the offset of the `data` size field.
+priv fn build_header(spec: WavSpec, container: ContainerFormat) -> (Vec<u8>, u64) fails { Error } {
+    WavSpec.validate(spec)?
+    let bytes_per_sample = WavSpec.bytes_per_sample(spec)
+    let block_align_u32 = spec.channels.to_u32() * bytes_per_sample.to_u32()
+    if block_align_u32 > std.u16.MAX.to_u32() {
+        fail .TooLarge
+    }
+    let block_align = block_align_u32.to_u16()
+    let byte_rate_u64 = spec.sample_rate.to_u64() * block_align.to_u64()
+    if byte_rate_u64 > std.u32.MAX_U64 {
+        fail .TooLarge
+    }
+    let byte_rate = byte_rate_u64.to_u32()
+    // Plain 16-byte PCMWAVEFORMAT is valid only for <= 2 channels and <= 16 bits.
+    let extensible = spec.channels > 2 || spec.bits_per_sample > 16
+    let cap: u64 = match container {
+        .Riff => if extensible { 68 } else { 44 },
+        .Rf64 => if extensible { 104 } else { 80 },
+    }
+    let header = std.bytes.Bytes.with_capacity(cap)
+    match container {
+        .Riff => {
+            header.push_str("RIFF")
+            header.push_u32_le(0)
+            header.push_str("WAVE")
+        },
+        .Rf64 => {
+            header.push_str("RF64")
+            header.push_u32_le(RF64_SIZE_SENTINEL)
+            header.push_str("WAVE")
+            header.push_str("ds64")
+            header.push_u32_le(28)
+            // Placeholder riff_size, data_size, sample_count, and table_length = 0.
+            header.push_u64_le(0)
+            header.push_u64_le(0)
+            header.push_u64_le(0)
+            header.push_u32_le(0)
+        },
+    }
+    header.push_str("fmt ")
+    if extensible {
+        header.push_u32_le(40)
+        header.push_u16_le(WAVE_FORMAT_EXTENSIBLE)
+        header.push_u16_le(spec.channels)
+        header.push_u32_le(spec.sample_rate)
+        header.push_u32_le(byte_rate)
+        header.push_u16_le(block_align)
+        header.push_u16_le(bytes_per_sample * 8)
+        header.push_u16_le(22)
+        header.push_u16_le(spec.bits_per_sample)
+        header.push_u32_le(channel_mask(spec.channels))
+        push_subformat_guid(mut header, spec.sample_format)
+    } else {
+        header.push_u32_le(16)
+        let format_tag: u16 = match spec.sample_format {
+            .Int => WAVE_FORMAT_PCM,
+            .Float => WAVE_FORMAT_IEEE_FLOAT,
+        }
+        header.push_u16_le(format_tag)
+        header.push_u16_le(spec.channels)
+        header.push_u32_le(spec.sample_rate)
+        header.push_u32_le(byte_rate)
+        header.push_u16_le(block_align)
+        header.push_u16_le(spec.bits_per_sample)
+    }
+    header.push_str("data")
+    let data_size_offset: u64 = match container {
+        .Riff => {
+            header.push_u32_le(0)
+            if extensible { EXTENSIBLE_DATA_SIZE_OFFSET } else { PCM_DATA_SIZE_OFFSET }
+        },
+        .Rf64 => {
+            header.push_u32_le(RF64_SIZE_SENTINEL)
+            if extensible { RF64_EXTENSIBLE_DATA_SIZE_OFFSET } else { RF64_PCM_DATA_SIZE_OFFSET }
+        },
+    }
+    (std.bytes.Bytes.into_vec(move header), data_size_offset)
+}

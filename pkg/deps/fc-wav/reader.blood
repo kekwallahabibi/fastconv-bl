@@ -1,0 +1,157 @@
+namespace fc.wav
+
+/// Zero-copy slice-backed WAV reader layered over `HeaderParser`.
+///
+/// Copies only header metadata and borrows the caller's byte slice; sample
+/// accessors yield one sample at a time or decode the full `data` chunk.
+pub struct WavReader {
+    priv bytes: [u8]
+    priv info: StreamInfo
+    priv pos: u64
+    priv remaining: u64
+}
+
+/// Parse a WAV or RF64 header from an in-memory byte slice and position at the first sample.
+pub fn WavReader.from_bytes(bytes: [u8]) -> WavReader fails { Error } {
+    let parser = HeaderParser.with_stream_len(bytes.len())
+    let info = match parser.feed(bytes)? {
+        .Ready { info, consumed } => {
+            let _ = consumed
+            info
+        },
+        .NeedMore => parser.finish()?,
+    }
+    WavReader {
+        bytes: bytes,
+        info: info,
+        pos: info.data_offset,
+        remaining: info.data_len,
+    }
+}
+
+/// Return the parsed stream layout.
+pub fn WavReader.spec(r: WavReader) -> WavSpec {
+    r.info.spec
+}
+
+/// Return the full parsed stream metadata.
+pub fn WavReader.info(r: WavReader) -> StreamInfo {
+    r.info
+}
+
+/// Return the remaining unread `data` bytes.
+pub fn WavReader.remaining(r: WavReader) -> u64 {
+    r.remaining
+}
+
+/// Advance the cursor by one sample width and return the sample slice, or `.None` at EOF.
+priv fn next_sample_slice(mut r: WavReader) -> Option<[u8]> fails { Error } {
+    if r.remaining == 0 {
+        return .None
+    }
+    let bps = r.info.bytes_per_sample.to_u64()
+    if bps > r.remaining || bps > (r.bytes.len() - r.pos) {
+        r.remaining = 0
+        fail .UnexpectedEof
+    }
+    let start = r.pos
+    r.pos += bps
+    r.remaining -= bps
+    .Some(r.bytes[start..(start + bps)])
+}
+
+/// Read the next sample as raw unsigned 8-bit PCM (with 0x80 bias), or `.None` at EOF.
+pub fn WavReader.next_u8(mut r: WavReader) -> Option<u8> fails { Error } {
+    match next_sample_slice(mut r)? {
+        .Some(s) => .Some(decode_u8(s, r.info.spec)?),
+        .None => .None,
+    }
+}
+
+/// Read the next sample as signed `i8` (8-bit PCM shifted by -128), or `.None` at EOF.
+pub fn WavReader.next_i8(mut r: WavReader) -> Option<i8> fails { Error } {
+    match next_sample_slice(mut r)? {
+        .Some(s) => .Some(decode_i8(s, r.info.spec)?),
+        .None => .None,
+    }
+}
+
+/// Read the next sample as `i16` (8-bit or 16-bit PCM), or `.None` at EOF.
+pub fn WavReader.next_i16(mut r: WavReader) -> Option<i16> fails { Error } {
+    match next_sample_slice(mut r)? {
+        .Some(s) => .Some(decode_i16(s, r.info.spec)?),
+        .None => .None,
+    }
+}
+
+/// Read the next sample as `i32` (8/16/24/32-bit PCM), or `.None` at EOF.
+pub fn WavReader.next_i32(mut r: WavReader) -> Option<i32> fails { Error } {
+    match next_sample_slice(mut r)? {
+        .Some(s) => .Some(decode_i32(s, r.info.spec)?),
+        .None => .None,
+    }
+}
+
+/// Read the next sample as `f32` (32-bit IEEE float), or `.None` at EOF.
+pub fn WavReader.next_f32(mut r: WavReader) -> Option<f32> fails { Error } {
+    match next_sample_slice(mut r)? {
+        .Some(s) => .Some(decode_f32(s, r.info.spec)?),
+        .None => .None,
+    }
+}
+
+/// Decode all remaining samples as signed `i8`.
+pub fn WavReader.read_all_i8(mut r: WavReader) -> Vec<i8> fails { Error } {
+    let bps = r.info.bytes_per_sample.to_u64()
+    let count = if bps > 0 { r.remaining / bps } else { 0 }
+    let out = Vec.with_capacity<i8>(count)
+    while (r.remaining > 0) {
+        match r.next_i8()? {
+            .Some(v) => out.push(v),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Decode all remaining samples as `i16`.
+pub fn WavReader.read_all_i16(mut r: WavReader) -> Vec<i16> fails { Error } {
+    let bps = r.info.bytes_per_sample.to_u64()
+    let count = if bps > 0 { r.remaining / bps } else { 0 }
+    let out = Vec.with_capacity<i16>(count)
+    while (r.remaining > 0) {
+        match r.next_i16()? {
+            .Some(v) => out.push(v),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Decode all remaining samples as `i32`.
+pub fn WavReader.read_all_i32(mut r: WavReader) -> Vec<i32> fails { Error } {
+    let bps = r.info.bytes_per_sample.to_u64()
+    let count = if bps > 0 { r.remaining / bps } else { 0 }
+    let out = Vec.with_capacity<i32>(count)
+    while (r.remaining > 0) {
+        match r.next_i32()? {
+            .Some(v) => out.push(v),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Decode all remaining samples as `f32`.
+pub fn WavReader.read_all_f32(mut r: WavReader) -> Vec<f32> fails { Error } {
+    let bps = r.info.bytes_per_sample.to_u64()
+    let count = if bps > 0 { r.remaining / bps } else { 0 }
+    let out = Vec.with_capacity<f32>(count)
+    while (r.remaining > 0) {
+        match r.next_f32()? {
+            .Some(v) => out.push(v),
+            .None => break,
+        }
+    }
+    out
+}
