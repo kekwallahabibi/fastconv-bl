@@ -1,0 +1,203 @@
+namespace fc.lzw
+
+// Bit packing and unpacking for the two LZW bit orders.
+//
+// GIF packs codes least-significant-bit first inside every byte; TIFF packs
+// them most-significant-bit first. Both writers zero-pad the final partial
+// byte and both readers treat a code that is not fully present as absent.
+
+/// Packs LZW codes of width 3..=12 bits into a `std.bytes.Bytes` buffer.
+@derive(Copy)
+pub struct BitWriter {
+    priv acc: u32
+    priv nbits: u8
+    priv msb_first: bool
+}
+
+/// Create a bit writer for either MSB-first (TIFF) or LSB-first (GIF) packing.
+pub fn BitWriter.new(msb_first: bool) -> BitWriter {
+    BitWriter { acc: 0, nbits: 0, msb_first }
+}
+
+/// Append the low `width` bits of `code`, emitting complete bytes to `out`.
+pub fn BitWriter.write(mut w: BitWriter, code: u16, width: u8, mut out: std.bytes.Bytes) {
+    let cw: u32 = width.to_u32()
+    let one: u32 = 1
+    let c: u32 = code.to_u32() & ((one << cw) - 1)
+    if w.msb_first {
+        w.acc = (w.acc << cw) | c
+        w.nbits = w.nbits + width
+        while (w.nbits >= 8) {
+            let shift: u32 = (w.nbits - 8).to_u32()
+            let byte: u8 = ((w.acc >> shift) & 0xFF).to_u8()
+            out.push_byte(byte)
+            let mask: u32 = (one << shift) - 1
+            w.acc = w.acc & mask
+            w.nbits = w.nbits - 8
+        }
+    } else {
+        let nb: u32 = w.nbits.to_u32()
+        w.acc = w.acc | (c << nb)
+        w.nbits = w.nbits + width
+        while (w.nbits >= 8) {
+            let byte: u8 = (w.acc & 0xFF).to_u8()
+            out.push_byte(byte)
+            w.acc = w.acc >> 8
+            w.nbits = w.nbits - 8
+        }
+    }
+}
+
+/// Zero-pad and append the final partial byte, if any, then reset accumulator state.
+pub fn BitWriter.finish(mut w: BitWriter, mut out: std.bytes.Bytes) {
+    if w.nbits > 0 {
+        if w.msb_first {
+            let shift: u32 = (8 - w.nbits).to_u32()
+            let byte: u8 = ((w.acc << shift) & 0xFF).to_u8()
+            out.push_byte(byte)
+        } else {
+            let byte: u8 = (w.acc & 0xFF).to_u8()
+            out.push_byte(byte)
+        }
+    }
+    w.acc = 0
+    w.nbits = 0
+}
+
+/// Reads LZW codes of width 3..=12 bits directly from a borrowed byte slice.
+@derive(Copy)
+pub struct SliceBits {
+    priv data: [u8]
+    priv pos: u64
+    priv acc: u32
+    priv nbits: u8
+    priv msb_first: bool
+}
+
+/// Create a slice bit reader for MSB-first (TIFF) or LSB-first (GIF) streams.
+pub fn SliceBits.new(data: [u8], msb_first: bool) -> SliceBits {
+    SliceBits { data, pos: 0, acc: 0, nbits: 0, msb_first }
+}
+
+/// Return the next `width`-bit code, or `.None` if fewer than `width` bits remain.
+pub fn SliceBits.read(mut r: SliceBits, width: u8) -> Option<u16> {
+    while (r.nbits < width) {
+        if r.pos >= r.data.len() {
+            return .None
+        }
+        let byte: u32 = r.data[r.pos].to_u32()
+        r.pos += 1
+        if r.msb_first {
+            r.acc = (r.acc << 8) | byte
+        } else {
+            let nb: u32 = r.nbits.to_u32()
+            r.acc = r.acc | (byte << nb)
+        }
+        r.nbits = r.nbits + 8
+    }
+    let cw: u32 = width.to_u32()
+    let raw: u32 = if r.msb_first {
+        let shift: u32 = (r.nbits - width).to_u32()
+        r.acc >> shift
+    } else {
+        r.acc
+    }
+    let one: u32 = 1
+    let value: u32 = raw & ((one << cw) - 1)
+    r.nbits = r.nbits - width
+    if r.msb_first {
+        let rem: u32 = r.nbits.to_u32()
+        r.acc = r.acc & ((one << rem) - 1)
+    } else {
+        r.acc = r.acc >> cw
+    }
+    .Some(value.to_u16())
+}
+
+/// Fixed-capacity buffered bit reader over a pull-based byte source closure.
+pub struct StreamBits {
+    priv buf: [u8; 512]
+    priv pos: u64
+    priv len: u64
+    priv acc: u32
+    priv nbits: u8
+    priv msb_first: bool
+}
+
+priv const STREAM_BITS_BUF_CAP: u64 = 512
+
+/// Create a buffered streaming bit reader with a fixed 512-byte reusable buffer.
+pub fn StreamBits.new(msb_first: bool) -> StreamBits {
+    StreamBits {
+        buf: [0; 512],
+        pos: 0,
+        len: 0,
+        acc: 0,
+        nbits: 0,
+        msb_first,
+    }
+}
+
+priv fn StreamBits.next_byte(
+    mut r: StreamBits,
+    read_src: (mut [u8]) -> Result<u64, Error>,
+) -> Option<u8> fails { Error } {
+    if r.pos >= r.len {
+        let got: u64 = match read_src(mut r.buf) {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+        if got == 0 {
+            return .None
+        }
+        if got > STREAM_BITS_BUF_CAP {
+            fail .Io("source returned more bytes than buffer length")
+        }
+        r.len = got
+        r.pos = 0
+    }
+    let byte: u8 = r.buf[r.pos]
+    r.pos += 1
+    .Some(byte)
+}
+
+/// Return the next `width`-bit code from `read_src`, or `.None` on clean EOF mid-code.
+///
+/// Propagates source failures immediately without modifying `pos`/`len` or losing
+/// already-accumulated bits so the caller can retry safely after a transient error.
+pub fn StreamBits.read(
+    mut r: StreamBits,
+    width: u8,
+    read_src: (mut [u8]) -> Result<u64, Error>,
+) -> Option<u16> fails { Error } {
+    while (r.nbits < width) {
+        let .Some(byte_u8) = r.next_byte(read_src)? else {
+            return .None
+        }
+        let byte: u32 = byte_u8.to_u32()
+        if r.msb_first {
+            r.acc = (r.acc << 8) | byte
+        } else {
+            let nb: u32 = r.nbits.to_u32()
+            r.acc = r.acc | (byte << nb)
+        }
+        r.nbits = r.nbits + 8
+    }
+    let cw: u32 = width.to_u32()
+    let raw: u32 = if r.msb_first {
+        let shift: u32 = (r.nbits - width).to_u32()
+        r.acc >> shift
+    } else {
+        r.acc
+    }
+    let one: u32 = 1
+    let value: u32 = raw & ((one << cw) - 1)
+    r.nbits = r.nbits - width
+    if r.msb_first {
+        let rem: u32 = r.nbits.to_u32()
+        r.acc = r.acc & ((one << rem) - 1)
+    } else {
+        r.acc = r.acc >> cw
+    }
+    .Some(value.to_u16())
+}

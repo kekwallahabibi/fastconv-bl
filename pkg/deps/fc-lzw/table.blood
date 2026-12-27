@@ -1,0 +1,117 @@
+namespace fc.lzw
+
+// Fixed-size decoder dictionary for 12-bit LZW codes (4096 entries).
+//
+// Every entry stores its `prefix` code, appended `suffix` byte, and decoded byte
+// `length`. Because all tables are fixed at 4096 entries, untrusted streams can
+// never trigger dictionary heap growth.
+
+/// Total number of codes addressable by a 12-bit LZW code.
+pub const MAX_CODES: u64 = 4096
+
+/// Prefix/suffix/length decoder dictionary shared by slice and streaming decoders.
+pub struct CodeTable {
+    priv prefix: [u16; 4096]
+    priv suffix: [u8; 4096]
+    priv length: [u16; 4096]
+    priv next_free: u16
+    priv width: u8
+    priv min: u8
+    priv early_change: bool
+}
+
+/// Construct a dictionary initialized with root entries `0..(1 << min)`.
+///
+/// `min` must already be validated to `2..=8`.
+pub fn CodeTable.new(min: u8, early_change: bool) -> CodeTable {
+    let one: u16 = 1
+    let clear: u16 = one << min.to_u16()
+    let mut_length: [u16; 4096] = [0; 4096]
+    let i: u64 = 0
+    let root_count: u64 = clear.to_u64()
+    while (i < root_count) {
+        mut_length[i] = 1
+        i += 1
+    }
+    CodeTable {
+        prefix: [0; 4096],
+        suffix: [0; 4096],
+        length: mut_length,
+        next_free: clear + 2,
+        width: min + 1,
+        min,
+        early_change,
+    }
+}
+
+/// Restore the state established by a Clear code.
+pub fn CodeTable.reset(mut t: CodeTable) {
+    t.next_free = t.clear() + 2
+    t.width = t.min + 1
+}
+
+/// Return the Clear code for this table.
+pub fn CodeTable.clear(t: CodeTable) -> u16 {
+    let one: u16 = 1
+    one << t.min.to_u16()
+}
+
+/// Return the End-of-Information (EOI) code for this table.
+pub fn CodeTable.eoi(t: CodeTable) -> u16 {
+    t.clear() + 1
+}
+
+/// Return the current bit width (3..=12).
+pub fn CodeTable.width(t: CodeTable) -> u8 {
+    t.width
+}
+
+/// Return the next assignable dictionary code (up to 4096 when full).
+pub fn CodeTable.next_free(t: CodeTable) -> u16 {
+    t.next_free
+}
+
+/// Return true if `code` is a single-byte root symbol below Clear.
+pub fn CodeTable.is_root(t: CodeTable, code: u16) -> bool {
+    code < t.clear()
+}
+
+/// Return the prefix code for `code` (valid for non-root codes < 4096).
+pub fn CodeTable.prefix(t: CodeTable, code: u16) -> u16 {
+    t.prefix[code.to_u64()]
+}
+
+/// Return the trailing suffix byte for `code` (valid for non-root codes < 4096).
+pub fn CodeTable.suffix(t: CodeTable, code: u16) -> u8 {
+    t.suffix[code.to_u64()]
+}
+
+/// Return the decoded byte length for `code` (valid for codes < 4096).
+pub fn CodeTable.length(t: CodeTable, code: u16) -> u16 {
+    t.length[code.to_u64()]
+}
+
+/// Append `prefix` extended by `suffix` if the 4096-entry table still has room.
+pub fn CodeTable.add(mut t: CodeTable, prefix: u16, suffix: u8) {
+    let entry: u64 = t.next_free.to_u64()
+    let p_idx: u64 = prefix.to_u64()
+    if entry < MAX_CODES && p_idx < MAX_CODES {
+        t.prefix[entry] = prefix
+        t.suffix[entry] = suffix
+        t.length[entry] = t.length[p_idx] + 1
+        t.next_free = t.next_free + 1
+    }
+}
+
+/// Apply the dialect's width growth rule after adding an entry.
+pub fn CodeTable.grow(mut t: CodeTable) {
+    if t.width >= MAX_CODE_SIZE {
+        return
+    }
+    let one: u16 = 1
+    let base: u16 = one << t.width.to_u16()
+    let limit: u16 = if t.early_change { base - 1 } else { base }
+    if t.next_free == limit {
+        t.width = t.width + 1
+    }
+}

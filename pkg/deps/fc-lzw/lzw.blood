@@ -1,0 +1,814 @@
+namespace fc.lzw
+
+// Dependency-free pure Blood LZW compression and decompression for GIF and TIFF streams.
+//
+// - `Flavor.Gif` follows GIF89a Appendix F: LSB-first code packing, root alphabet
+//   size `1 << min_code_size`, and decoder width growth at `1 << width`.
+// - `Flavor.Tiff` follows TIFF 6.0 section 13: MSB-first code packing and early
+//   decoder width growth at `(1 << width) - 1`.
+//
+// Both dialects share Clear = `1 << min_code_size`, EOI = `Clear + 1`, first
+// assignable code = `EOI + 1`, and maximum code width `MAX_CODE_SIZE` (12 bits).
+
+/// Largest LZW code width in bits; the dictionary holds `1 << 12` = 4096 codes.
+pub const MAX_CODE_SIZE: u8 = 12
+
+/// Default output cap for `decode` callers: 64 MiB.
+pub const DEFAULT_MAX_OUTPUT: u64 = 64 * 1024 * 1024
+
+priv const STREAM_FLUSH_THRESHOLD: u64 = 4096
+
+/// Supported LZW dialects.
+@derive(Copy, Eq, Hash)
+pub enum Flavor {
+    /// GIF89a Appendix F: LSB-first codes, width grows at `1 << width`.
+    Gif,
+    /// TIFF 6.0 section 13: MSB-first codes, early width change at `(1 << width) - 1`.
+    Tiff,
+}
+
+priv fn Flavor.msb_first(flavor: Flavor) -> bool {
+    match flavor {
+        .Gif => false,
+        .Tiff => true,
+    }
+}
+
+priv fn Flavor.early_change(flavor: Flavor) -> bool {
+    match flavor {
+        .Gif => false,
+        .Tiff => true,
+    }
+}
+
+/// Errors produced by LZW encoding and decoding.
+@derive(Eq)
+pub enum Error {
+    /// `min_code_size` is outside the supported `2..=8` range.
+    InvalidMinCodeSize(u8),
+    /// A code or input symbol does not fit the dictionary or root alphabet.
+    InvalidCode(u16),
+    /// The stream ended before its EOI code.
+    Truncated,
+    /// Decoded output would exceed the caller's configured `max_output` cap.
+    OutputTooLarge,
+    /// Underlying byte source or sink failure carrying the root cause message.
+    Io(str),
+}
+
+/// Format an `Error` as a human-readable message preserving any I/O cause.
+pub fn describe(err: Error) -> str {
+    match err {
+        .InvalidMinCodeSize(size) => "invalid LZW minimum code size $size: expected 2..=8",
+        .InvalidCode(code) => "invalid LZW code $code",
+        .Truncated => "truncated LZW stream",
+        .OutputTooLarge => "decoded output exceeds the configured limit",
+        .Io(msg) => "I/O error: $msg",
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(describe(x))
+    }
+}
+
+/// Return the Clear code for `min_code_size`: `1 << min_code_size`.
+///
+/// `min_code_size` must be in `2..=8`.
+pub fn clear_code(min_code_size: u8) -> u16 {
+    let one: u16 = 1
+    one << min_code_size.to_u16()
+}
+
+/// Return the EOI code for `min_code_size`: `(1 << min_code_size) + 1`.
+///
+/// `min_code_size` must be in `2..=8`.
+pub fn eoi_code(min_code_size: u8) -> u16 {
+    clear_code(min_code_size) + 1
+}
+
+priv fn validate_min_code_size(min_code_size: u8) -> () fails { Error } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail .InvalidMinCodeSize(min_code_size)
+    }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn saturating_mul(a: u64, b: u64) -> u64 {
+    if b == 0 || a <= std.u64.MAX / b { a * b } else { std.u64.MAX }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn check_output_limit(max_output: u64, produced: u64, needed: u64) -> () fails { Error } {
+    if produced > max_output || needed > max_output - produced {
+        fail .OutputTooLarge
+    }
+}
+
+/// Grow `output` to hold at least `needed` more bytes, strictly capping capacity at `max_output`.
+///
+/// Allocates via `Bytes.with_capacity(next_cap)` so capacity never doubles past `max_output`.
+priv fn grow_output(mut output: std.bytes.Bytes, max_output: u64, needed: u64) {
+    let len: u64 = output.len()
+    let target: u64 = saturating_add(len, needed)
+    let cur_cap: u64 = output.cap()
+    if target <= cur_cap {
+        return
+    }
+    let doubled: u64 = saturating_mul(cur_cap, 2)
+    let next_cap: u64 = min_u64(max_u64(doubled, target), max_output)
+    let grown: std.bytes.Bytes = std.bytes.Bytes.with_capacity(next_cap)
+    if len > 0 {
+        grown.push_bytes(output.view_of())
+    }
+    output = move grown
+}
+
+/// Expand dictionary entry `code` backward into `out[start..start + needed]`.
+priv fn expand_into_bytes(
+    table: CodeTable,
+    code: u16,
+    mut out: std.bytes.Bytes,
+    start: u64,
+    needed: u64,
+) -> () fails { Error } {
+    let pos: u64 = needed
+    let current: u16 = code
+    while (!table.is_root(current)) {
+        if pos == 0 || current.to_u64() >= MAX_CODES {
+            fail .InvalidCode(code)
+        }
+        pos -= 1
+        out.set(start + pos, table.suffix(current))
+        current = table.prefix(current)
+    }
+    if pos != 1 || current >= 256 {
+        fail .InvalidCode(code)
+    }
+    out.set(start, current.to_u8())
+}
+
+/// Expand dictionary entry `code` backward into the fixed 4096-byte `pending` array.
+priv fn expand_into_array(
+    table: CodeTable,
+    code: u16,
+    mut dst: [u8; 4096],
+    needed: u64,
+) -> () fails { Error } {
+    let pos: u64 = needed
+    let current: u16 = code
+    while (!table.is_root(current)) {
+        if pos == 0 || current.to_u64() >= MAX_CODES {
+            fail .InvalidCode(code)
+        }
+        pos -= 1
+        dst[pos] = table.suffix(current)
+        current = table.prefix(current)
+    }
+    if pos != 1 || current >= 256 {
+        fail .InvalidCode(code)
+    }
+    dst[0] = current.to_u8()
+}
+
+/// Compress `input` into a fresh byte vector.
+pub fn encode(input: [u8], min_code_size: u8, flavor: Flavor) -> Vec<u8> fails { Error } {
+    let cap: u64 = saturating_add(input.len() / 2, 64)
+    encode_with_capacity(input, min_code_size, flavor, cap)?
+}
+
+/// Compress `input` into a fresh byte vector, preallocating `capacity` bytes up front.
+pub fn encode_with_capacity(
+    input: [u8],
+    min_code_size: u8,
+    flavor: Flavor,
+    capacity: u64,
+) -> Vec<u8> fails { Error } {
+    let enc: Encoder = Encoder.with_capacity(min_code_size, flavor, capacity)?
+    match try { enc.write_chunk(input)? } {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+}
+
+/// Strictly decompress one complete LZW stream into a fresh byte vector.
+///
+/// Requires an EOI code (otherwise fails `.Truncated`). Bits and bytes after EOI are
+/// ignored. Enforces `max_output` strictly before growing the output buffer.
+pub fn decode(
+    input: [u8],
+    min_code_size: u8,
+    flavor: Flavor,
+    max_output: u64,
+) -> Vec<u8> fails { Error } {
+    validate_min_code_size(min_code_size)?
+    let table: CodeTable = CodeTable.new(min_code_size, flavor.early_change())
+    let bits: SliceBits = SliceBits.new(input, flavor.msb_first())
+    let initial: u64 = max_u64(saturating_mul(input.len(), 4), 64)
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(min_u64(max_output, initial))
+    let previous: Option<u16> = .None
+    let clear: u16 = table.clear()
+    let eoi: u16 = table.eoi()
+    loop {
+        let .Some(code) = bits.read(table.width()) else {
+            fail .Truncated
+        }
+        if code == clear {
+            table.reset()
+            previous = .None
+            continue
+        }
+        if code == eoi {
+            return std.bytes.Bytes.into_vec(move output)
+        }
+        let start: u64 = output.len()
+        if code < table.next_free() {
+            let needed: u64 = table.length(code).to_u64()
+            check_output_limit(max_output, start, needed)?
+            grow_output(mut output, max_output, needed)
+            output.resize(start + needed, 0)
+            expand_into_bytes(table, code, mut output, start, needed)?
+            match previous {
+                .Some(prev) => {
+                    table.add(prev, output.byte(start))
+                    table.grow()
+                },
+                .None => (),
+            }
+            previous = .Some(code)
+        } else if code == table.next_free() && code.to_u64() < MAX_CODES {
+            let .Some(prev) = previous else {
+                fail .InvalidCode(code)
+            }
+            let prev_len: u64 = table.length(prev).to_u64()
+            let needed: u64 = prev_len + 1
+            check_output_limit(max_output, start, needed)?
+            grow_output(mut output, max_output, needed)
+            output.resize(start + needed, 0)
+            expand_into_bytes(table, prev, mut output, start, prev_len)?
+            let first_byte: u8 = output.byte(start)
+            output.set(start + prev_len, first_byte)
+            table.add(prev, first_byte)
+            table.grow()
+            previous = .Some(code)
+        } else {
+            fail .InvalidCode(code)
+        }
+    }
+}
+
+/// Linear streaming LZW encoder.
+///
+/// Must be explicitly consumed via `Encoder.finish(move e)`, `Encoder.finish_to(move e, sink)`,
+/// or `Encoder.abort(move e)`. Produces output byte-for-byte identical to `encode` regardless
+/// of chunk boundaries. On any sink failure, the unconfirmed buffer is dropped and the failure
+/// is permanently latched so bytes are never replayed.
+pub linear struct Encoder {
+    priv bits: BitWriter
+    priv buffer: std.bytes.Bytes
+    // Trie over dictionary codes linked via `first_child` / `next_sibling`.
+    priv first_child: [u16; 4096]
+    priv next_sibling: [u16; 4096]
+    priv suffix: [u8; 4096]
+    priv next_free: u16
+    priv width: u8
+    priv min: u8
+    priv early_change: bool
+    priv prefix: Option<u16>
+    priv started: bool
+    priv failure: Option<Error>
+}
+
+/// Create a streaming encoder with default buffer capacity.
+pub fn Encoder.new(min_code_size: u8, flavor: Flavor) -> Encoder fails { Error } {
+    Encoder.with_capacity(min_code_size, flavor, 0)?
+}
+
+/// Create a streaming encoder preallocating `capacity` bytes in its internal buffer.
+pub fn Encoder.with_capacity(
+    min_code_size: u8,
+    flavor: Flavor,
+    capacity: u64,
+) -> Encoder fails { Error } {
+    validate_min_code_size(min_code_size)?
+    Encoder {
+        bits: BitWriter.new(flavor.msb_first()),
+        buffer: std.bytes.Bytes.with_capacity(capacity),
+        first_child: [0; 4096],
+        next_sibling: [0; 4096],
+        suffix: [0; 4096],
+        next_free: clear_code(min_code_size) + 2,
+        width: min_code_size + 1,
+        min: min_code_size,
+        early_change: flavor.early_change(),
+        prefix: .None,
+        started: false,
+        failure: .None,
+    }
+}
+
+/// Consume and discard an encoder without emitting EOI or writing further bytes.
+pub fn Encoder.abort(move e: Encoder) {
+    match e {
+        Encoder { .. } => (),
+    }
+}
+
+/// Compress `data` into the encoder's internal `Bytes` buffer.
+///
+/// Validates that every byte fits the root alphabet before mutating any state.
+pub fn Encoder.write_chunk(mut e: Encoder, data: [u8]) -> () fails { Error } {
+    match e.failure {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    e.validate_alphabet(data)?
+    e.write_clear_once_buffered()
+    e.encode_bytes_buffered(data)
+}
+
+/// Compress `data` and flush completed chunks to `sink`.
+///
+/// Validates the entire chunk against the root alphabet before mutating state or calling `sink`.
+/// If `sink` fails, the unconfirmed buffer is cleared and the error is permanently latched.
+pub fn Encoder.write_chunk_to(
+    mut e: Encoder,
+    data: [u8],
+    sink: |[u8]| -> Result<(), Error>,
+) -> () fails { Error } {
+    match e.failure {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    e.validate_alphabet(data)?
+    if !e.started {
+        e.started = true
+        e.write_code_to(clear_code(e.min), sink)?
+    }
+    for byte in data {
+        let symbol: u16 = byte.to_u16()
+        match e.prefix {
+            .None => e.prefix = .Some(symbol),
+            .Some(prefix) => {
+                match e.lookup(prefix, byte) {
+                    .Some(child) => e.prefix = .Some(child),
+                    .None => {
+                        e.write_code_to(prefix, sink)?
+                        if e.next_free.to_u64() < MAX_CODES {
+                            e.insert(prefix, byte)
+                            e.next_free = e.next_free + 1
+                            e.grow_width()
+                            // TIFF 6.0 section 13 emits Clear immediately after using entry 4094
+                            // so decoders never advance past 12 bits before seeing Clear.
+                            if e.early_change && e.next_free.to_u64() == MAX_CODES - 1 {
+                                e.write_code_to(clear_code(e.min), sink)?
+                                e.reset_trie()
+                            }
+                        } else {
+                            e.write_code_to(clear_code(e.min), sink)?
+                            e.reset_trie()
+                        }
+                        e.prefix = .Some(symbol)
+                    },
+                }
+            },
+        }
+    }
+    e.flush_bytes_to(sink)?
+}
+
+/// Flush pending prefix, emit EOI, zero-pad the final byte, and return all compressed bytes.
+pub fn Encoder.finish(move e: Encoder) -> Vec<u8> fails { Error } {
+    match e.failure {
+        .Some(err) => {
+            let out_err: Error = err.clone()
+            Encoder.abort(move e)
+            fail out_err
+        },
+        .None => (),
+    }
+    e.write_clear_once_buffered()
+    match e.prefix {
+        .Some(prefix) => {
+            e.bits.write(prefix, e.width, mut e.buffer)
+            e.prefix = .None
+            e.grow_before_eoi()
+        },
+        .None => (),
+    }
+    e.bits.write(eoi_code(e.min), e.width, mut e.buffer)
+    e.bits.finish(mut e.buffer)
+    match e {
+        Encoder { buffer, .. } => std.bytes.Bytes.into_vec(move buffer),
+    }
+}
+
+/// Flush pending prefix, emit EOI, zero-pad the final byte, and flush all bytes to `sink`.
+///
+/// Always consumes `e`; if a prior failure was latched, returns it without calling `sink`.
+pub fn Encoder.finish_to(
+    move e: Encoder,
+    sink: |[u8]| -> Result<(), Error>,
+) -> () fails { Error } {
+    match e.failure {
+        .Some(err) => {
+            let out_err: Error = err.clone()
+            Encoder.abort(move e)
+            fail out_err
+        },
+        .None => (),
+    }
+    let res = try {
+        if !e.started {
+            e.started = true
+            e.write_code_to(clear_code(e.min), sink)?
+        }
+        match e.prefix {
+            .Some(prefix) => {
+                e.write_code_to(prefix, sink)?
+                e.prefix = .None
+                e.grow_before_eoi()
+            },
+            .None => (),
+        }
+        e.write_code_to(eoi_code(e.min), sink)?
+        e.bits.finish(mut e.buffer)
+        e.flush_bytes_to(sink)?
+    }
+    Encoder.abort(move e)
+    match res {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn Encoder.validate_alphabet(e: Encoder, data: [u8]) -> () fails { Error } {
+    let one: u16 = 1
+    let alphabet: u16 = one << e.min.to_u16()
+    for byte in data {
+        let sym: u16 = byte.to_u16()
+        if sym >= alphabet {
+            fail .InvalidCode(sym)
+        }
+    }
+}
+
+priv fn Encoder.write_clear_once_buffered(mut e: Encoder) {
+    if !e.started {
+        e.started = true
+        e.bits.write(clear_code(e.min), e.width, mut e.buffer)
+    }
+}
+
+priv fn Encoder.encode_bytes_buffered(mut e: Encoder, data: [u8]) {
+    for byte in data {
+        let symbol: u16 = byte.to_u16()
+        match e.prefix {
+            .None => e.prefix = .Some(symbol),
+            .Some(prefix) => {
+                match e.lookup(prefix, byte) {
+                    .Some(child) => e.prefix = .Some(child),
+                    .None => {
+                        e.bits.write(prefix, e.width, mut e.buffer)
+                        if e.next_free.to_u64() < MAX_CODES {
+                            e.insert(prefix, byte)
+                            e.next_free = e.next_free + 1
+                            e.grow_width()
+                            // TIFF 6.0 section 13 emits Clear immediately after using entry 4094
+                            // so decoders never advance past 12 bits before seeing Clear.
+                            if e.early_change && e.next_free.to_u64() == MAX_CODES - 1 {
+                                e.bits.write(clear_code(e.min), e.width, mut e.buffer)
+                                e.reset_trie()
+                            }
+                        } else {
+                            e.bits.write(clear_code(e.min), e.width, mut e.buffer)
+                            e.reset_trie()
+                        }
+                        e.prefix = .Some(symbol)
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn Encoder.write_code_to(
+    mut e: Encoder,
+    code: u16,
+    sink: |[u8]| -> Result<(), Error>,
+) -> () fails { Error } {
+    e.bits.write(code, e.width, mut e.buffer)
+    if e.buffer.len() >= STREAM_FLUSH_THRESHOLD {
+        e.flush_bytes_to(sink)?
+    }
+}
+
+priv fn Encoder.flush_bytes_to(
+    mut e: Encoder,
+    sink: |[u8]| -> Result<(), Error>,
+) -> () fails { Error } {
+    match e.failure {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    if e.buffer.len() > 0 {
+        let res: Result<(), Error> = sink(e.buffer.view_of())
+        match res {
+            .Ok(()) => e.buffer.clear(),
+            .Err(err) => {
+                // The sink may have accepted a prefix of the buffer, so any retry
+                // could duplicate bytes: drop it and latch the failure permanently.
+                e.buffer.clear()
+                e.failure = .Some(err.clone())
+                fail err
+            },
+        }
+    }
+}
+
+priv fn Encoder.reset_trie(mut e: Encoder) {
+    let i: u64 = 0
+    while (i < MAX_CODES) {
+        e.first_child[i] = 0
+        i += 1
+    }
+    e.next_free = clear_code(e.min) + 2
+    e.width = e.min + 1
+}
+
+priv fn Encoder.lookup(e: Encoder, prefix: u16, byte: u8) -> Option<u16> {
+    let child: u16 = e.first_child[prefix.to_u64()]
+    while (child != 0) {
+        let idx: u64 = child.to_u64()
+        if e.suffix[idx] == byte {
+            return .Some(child)
+        }
+        child = e.next_sibling[idx]
+    }
+    .None
+}
+
+priv fn Encoder.insert(mut e: Encoder, prefix: u16, byte: u8) {
+    let entry: u16 = e.next_free
+    let idx: u64 = entry.to_u64()
+    let p_idx: u64 = prefix.to_u64()
+    e.suffix[idx] = byte
+    e.next_sibling[idx] = e.first_child[p_idx]
+    e.first_child[p_idx] = entry
+}
+
+priv fn Encoder.grow_width(mut e: Encoder) {
+    if e.width >= MAX_CODE_SIZE {
+        return
+    }
+    let one: u16 = 1
+    let base: u16 = one << e.width.to_u16()
+    // Encoder is one code ahead of decoder: GIF grows at 1<<width + 1, TIFF at 1<<width.
+    let limit: u16 = if e.early_change { base } else { base + 1 }
+    if e.next_free == limit {
+        e.width = e.width + 1
+    }
+}
+
+/// Grow the code width before EOI when the decoder's table reaches its limit on the last code.
+priv fn Encoder.grow_before_eoi(mut e: Encoder) {
+    if e.width >= MAX_CODE_SIZE {
+        return
+    }
+    let one: u16 = 1
+    let base: u16 = one << e.width.to_u16()
+    let limit: u16 = if e.early_change { base - 1 } else { base }
+    if e.next_free == limit {
+        e.width = e.width + 1
+    }
+}
+
+/// Pull-based streaming LZW decoder.
+///
+/// Yields output byte-for-byte identical to `decode`, independent of caller buffer size.
+/// Terminal codec errors (`InvalidMinCodeSize`, `InvalidCode`, `Truncated`, `OutputTooLarge`)
+/// are permanent once pending decoded bytes have drained. Transient source `.Io` errors are
+/// surfaced once on an empty read while preserving codec state for retry.
+pub struct Decoder {
+    priv bits: StreamBits
+    priv table: CodeTable
+    priv max_output: u64
+    priv produced: u64
+    priv previous: Option<u16>
+    // Fixed 4096-byte spill buffer for phrases larger than the caller's read request.
+    priv pending: [u8; 4096]
+    priv pending_start: u64
+    priv pending_len: u64
+    priv done: bool
+    priv failure: Option<Error>
+    priv source_failure: Option<Error>
+}
+
+priv enum StepOutcome {
+    Ok,
+    FormatError(Error),
+    SourceError(Error),
+}
+
+/// Create a streaming decoder.
+///
+/// If `min_code_size` is outside `2..=8`, `.InvalidMinCodeSize(min_code_size)` is permanently
+/// latched and returned on the first read (matching the Rust `fc-lzw` contract).
+pub fn Decoder.new(min_code_size: u8, flavor: Flavor, max_output: u64) -> Decoder {
+    let valid: bool = min_code_size >= 2 && min_code_size <= 8
+    // Fallback `min = 8` is never consulted when `!valid` because `failure` is latched.
+    let min: u8 = if valid { min_code_size } else { 8 }
+    let failure: Option<Error> = if valid {
+        .None
+    } else {
+        .Some(.InvalidMinCodeSize(min_code_size))
+    }
+    Decoder {
+        bits: StreamBits.new(flavor.msb_first()),
+        table: CodeTable.new(min, flavor.early_change()),
+        max_output,
+        produced: 0,
+        previous: .None,
+        pending: [0; 4096],
+        pending_start: 0,
+        pending_len: 0,
+        done: false,
+        failure,
+        source_failure: .None,
+    }
+}
+
+priv fn Decoder.check_limit(d: Decoder, needed: u64) -> () fails { Error } {
+    check_output_limit(d.max_output, d.produced, needed)?
+}
+
+priv fn Decoder.fill_pending(mut d: Decoder, code: u16, needed: u64) -> () fails { Error } {
+    if needed > MAX_CODES {
+        fail .InvalidCode(code)
+    }
+    expand_into_array(d.table, code, mut d.pending, needed)?
+    d.pending_start = 0
+    d.pending_len = needed
+    d.produced = d.produced + needed
+}
+
+priv fn Decoder.step(
+    mut d: Decoder,
+    read_src: (mut [u8]) -> Result<u64, Error>,
+) -> StepOutcome {
+    let code_opt: Option<u16> = match try { d.bits.read(d.table.width(), read_src)? } {
+        .Ok(c) => c,
+        .Err(err) => return .SourceError(err),
+    }
+    let .Some(code) = code_opt else {
+        return .FormatError(.Truncated)
+    }
+    if code == d.table.clear() {
+        d.table.reset()
+        d.previous = .None
+        return .Ok
+    }
+    if code == d.table.eoi() {
+        d.done = true
+        return .Ok
+    }
+    match d.previous {
+        .None => {
+            if code >= d.table.next_free() {
+                return .FormatError(.InvalidCode(code))
+            }
+            let needed: u64 = d.table.length(code).to_u64()
+            match try { d.check_limit(needed)? } {
+                .Ok(()) => (),
+                .Err(err) => return .FormatError(err),
+            }
+            match try { d.fill_pending(code, needed)? } {
+                .Ok(()) => (),
+                .Err(err) => return .FormatError(err),
+            }
+            d.previous = .Some(code)
+            .Ok
+        },
+        .Some(prev) => {
+            if code < d.table.next_free() {
+                let needed: u64 = d.table.length(code).to_u64()
+                match try { d.check_limit(needed)? } {
+                    .Ok(()) => (),
+                    .Err(err) => return .FormatError(err),
+                }
+                match try { d.fill_pending(code, needed)? } {
+                    .Ok(()) => (),
+                    .Err(err) => return .FormatError(err),
+                }
+                d.table.add(prev, d.pending[0])
+                d.table.grow()
+                d.previous = .Some(code)
+                .Ok
+            } else if code == d.table.next_free() && code.to_u64() < MAX_CODES {
+                let prev_len: u64 = d.table.length(prev).to_u64()
+                let needed: u64 = prev_len + 1
+                match try { d.check_limit(needed)? } {
+                    .Ok(()) => (),
+                    .Err(err) => return .FormatError(err),
+                }
+                match try { d.fill_pending(prev, prev_len)? } {
+                    .Ok(()) => (),
+                    .Err(err) => return .FormatError(err),
+                }
+                d.pending[prev_len] = d.pending[0]
+                d.pending_len = needed
+                d.produced = d.produced + 1
+                d.table.add(prev, d.pending[0])
+                d.table.grow()
+                d.previous = .Some(code)
+                .Ok
+            } else {
+                .FormatError(.InvalidCode(code))
+            }
+        },
+    }
+}
+
+/// Read up to `max_bytes` decoded bytes into `out`, pulling compressed bytes from `read_src`.
+///
+/// Returns the number of bytes appended to `out`, or `0` on clean EOF after EOI.
+/// Any already-decoded pending bytes are delivered before surfacing either a terminal
+/// format/limit error or a retryable source error.
+pub fn Decoder.read(
+    mut d: Decoder,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    read_src: (mut [u8]) -> Result<u64, Error>,
+) -> u64 fails { Error } {
+    if max_bytes == 0 {
+        return 0
+    }
+    let written: u64 = 0
+    loop {
+        if d.pending_start < d.pending_len {
+            let avail: u64 = d.pending_len - d.pending_start
+            let room: u64 = max_bytes - written
+            let take: u64 = min_u64(avail, room)
+            let k: u64 = 0
+            while (k < take) {
+                out.push_byte(d.pending[d.pending_start + k])
+                k += 1
+            }
+            d.pending_start = d.pending_start + take
+            written += take
+            if written == max_bytes {
+                return written
+            }
+        }
+        match d.failure {
+            .Some(err) => {
+                if written > 0 {
+                    return written
+                }
+                fail err.clone()
+            },
+            .None => (),
+        }
+        match d.source_failure {
+            .Some(err) => {
+                if written > 0 {
+                    return written
+                }
+                let out_err: Error = err.clone()
+                d.source_failure = .None
+                fail out_err
+            },
+            .None => (),
+        }
+        if d.done {
+            return written
+        }
+        match d.step(read_src) {
+            .Ok => (),
+            .FormatError(err) => {
+                d.failure = .Some(err)
+            },
+            .SourceError(err) => {
+                if written > 0 {
+                    d.source_failure = .Some(err)
+                    return written
+                }
+                fail err
+            },
+        }
+    }
+}
