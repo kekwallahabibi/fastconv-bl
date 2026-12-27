@@ -137,3 +137,37 @@ test "zlib header flevel matches compression level" {
     assert z_def[0] == 0x78 && z_def[1] == 0x9C
     assert z_best[0] == 0x78 && (z_best[1] >> 6) == 3
 }
+
+test "streaming zlib encoder roundtrips across block boundaries and drains mid-stream" {
+    let levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    let sizes: [u64; 3] = [0, BLOCK_INPUT, BLOCK_INPUT * 2 + 1234]
+    for size in sizes {
+        let data = test_patterned(size)
+        let dv = data.view_of()
+        for level in levels {
+            let enc = ZlibEncoder.new(level)
+            let out = std.bytes.Bytes.new()
+            let pos: u64 = 0
+            let saw_mid_drain = false
+            while (pos < dv.len()) {
+                let end = std.num.min(pos + 17000, dv.len())
+                ZlibEncoder.push(mut enc, dv[pos..end])
+                let part = ZlibEncoder.take_bytes(mut enc)
+                if part.len() > 0 {
+                    if pos > 0 {
+                        saw_mid_drain = true
+                    }
+                    out.push_bytes(part.view_of())
+                }
+                pos = end
+            }
+            let tail = ZlibEncoder.finish(move enc)
+            out.push_bytes(tail.view_of())
+            if size > BLOCK_INPUT {
+                assert saw_mid_drain
+            }
+            let dec = zlib_decompress(out.view_of(), DEFAULT_MAX_OUTPUT)?
+            assert_bytes_eq(dec.view_of(), dv)
+        }
+    }
+}
