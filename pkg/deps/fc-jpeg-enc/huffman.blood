@@ -41,6 +41,12 @@ priv const AC_CHROMA_SYMBOLS: [u8; 162] = [
     0xF9, 0xFA,
 ]
 
+/// Inline array storage per `HuffTable` (`bits[16]`, `codes[256]`, `lens[256]`).
+priv const HUFF_TABLE_INLINE_BYTES: u64 = 16 + 1024 + 256
+
+/// Minimum storage for the four standard Annex K Huffman tables before allocation.
+priv const STANDARD_TABLES_MIN_BYTES: u64 = 4 * HUFF_TABLE_INLINE_BYTES + 12 + 12 + 162 + 162
+
 /// Canonical baseline Huffman table ready for DHT emission and code lookup.
 priv struct HuffTable {
     priv bits: [u8; 16]
@@ -55,6 +61,15 @@ priv struct HuffTables {
     priv dc1: HuffTable
     priv ac0: HuffTable
     priv ac1: HuffTable
+}
+
+/// Total inline plus retained `Vec` symbol capacity for all four Huffman tables.
+priv fn huff_tables_bytes(tables: HuffTables) -> u64 {
+    4 * HUFF_TABLE_INLINE_BYTES
+        + tables.dc0.symbols.cap()
+        + tables.dc1.symbols.cap()
+        + tables.ac0.symbols.cap()
+        + tables.ac1.symbols.cap()
 }
 
 /// DC and AC symbol frequency histograms accumulated over an image scan.

@@ -79,13 +79,13 @@ priv fn check_prepare_peak(
     width: u64,
     height: u64,
     count: u64,
+    plane_caps: [u64; 4],
     sh: [u8; 4],
     sv: [u8; 4],
     h_max: u64,
     v_max: u64,
     max_memory: u64,
 ) -> u64 fails { Error } {
-    let pixels = checked_mul_u64(width, height)?
     let sub_bytes: [u64; 4] = [0; 4]
     let final_bytes: u64 = 0
     for i in 0..count {
@@ -97,7 +97,10 @@ priv fn check_prepare_peak(
         sub_bytes[i] = bytes
         final_bytes = checked_add_u64(final_bytes, bytes)?
     }
-    let live: u64 = checked_mul_u64(pixels, count)?
+    let live: u64 = 0
+    for i in 0..count {
+        live = checked_add_u64(live, plane_caps[i])?
+    }
     check_memory_budget(live, max_memory)?
     for i in 0..count {
         let step_x = h_max / sh[i].to_u64()
@@ -105,7 +108,7 @@ priv fn check_prepare_peak(
         if step_x != 1 || step_y != 1 {
             let coexisting = checked_add_u64(live, sub_bytes[i])?
             check_memory_budget(coexisting, max_memory)?
-            live = live - pixels + sub_bytes[i]
+            live = live - plane_caps[i] + sub_bytes[i]
         }
     }
     final_bytes
@@ -123,7 +126,8 @@ priv fn prepare_frame(
     let count = scan_components(kind)
     let factor = effective_sampling_factor(enc)
     let (sh, sv, h_max, v_max) = compute_samplings(kind, factor)
-    let _ = check_prepare_peak(w, h, count, sh, sv, h_max, v_max, enc.max_memory_bytes)?
+    let plane_caps = plane_set_caps(full_planes)
+    let _ = check_prepare_peak(w, h, count, plane_caps, sh, sv, h_max, v_max, enc.max_memory_bytes)?
 
     let comp_id: [u8; 4] = [0; 4]
     let comp_q: [u64; 4] = [0; 4]
@@ -592,12 +596,16 @@ priv fn build_optimized_or_standard(
     enc: JpegEncoder,
     prep: Prepared,
     live_planes: u64,
-) -> (HuffTables, Vec<i16>, u64) fails { Error } {
+) -> (HuffTables, Vec<i16>, u64, u64) fails { Error } {
+    check_memory_budget(checked_add_u64(live_planes, STANDARD_TABLES_MIN_BYTES)?, enc.max_memory_bytes)?
     let std_tbl = standard_tables()
+    let std_bytes = huff_tables_bytes(std_tbl)
+    let std_live = checked_add_u64(live_planes, std_bytes)?
+    check_memory_budget(std_live, enc.max_memory_bytes)?
     if !enc.optimized_huffman {
-        return (std_tbl, [], 0)
+        return (std_tbl, [], 0, std_bytes)
     }
-    let (coeffs, coeff_bytes) = collect_flat_coeffs(prep, live_planes, enc.max_memory_bytes)?
+    let (coeffs, coeff_bytes) = collect_flat_coeffs(prep, std_live, enc.max_memory_bytes)?
     let freqs = count_frequencies(coeffs.view_of(), prep, enc.restart_interval)
     let tables = HuffTables {
         dc0: optimized_table(freqs.dc0, std_tbl.dc0),
@@ -605,7 +613,7 @@ priv fn build_optimized_or_standard(
         ac0: optimized_table(freqs.ac0, std_tbl.ac0),
         ac1: optimized_table(freqs.ac1, std_tbl.ac1),
     }
-    (tables, coeffs, coeff_bytes)
+    (tables, coeffs, coeff_bytes, huff_tables_bytes(tables))
 }
 
 priv fn initial_owned_cap(enc: JpegEncoder, prep: Prepared, fixed_working: u64) -> u64 {
@@ -645,9 +653,10 @@ priv fn run_encode_stream(
 }
 
 priv fn encode_prepared_owned(enc: JpegEncoder, prep: Prepared) -> Vec<u8> fails { Error } {
-    let live_planes = plane_set_total_bytes(prep.planes)
-    let (tables, coeffs, coeff_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
-    let fixed_working = checked_add_u64(live_planes, coeff_bytes)?
+    let live_planes = plane_set_total_cap(prep.planes)
+    let (tables, coeffs, coeff_bytes, table_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
+    let fixed_working = checked_add_u64(checked_add_u64(live_planes, coeff_bytes)?, table_bytes)?
+    check_memory_budget(fixed_working, enc.max_memory_bytes)?
     let init_cap = initial_owned_cap(enc, prep, fixed_working)
     let bw = bw_for_owned(init_cap, enc.max_output_bytes, enc.max_memory_bytes, fixed_working)
     let empty: [u8; 0] = []
@@ -660,9 +669,10 @@ priv fn encode_prepared_into(
     prep: Prepared,
     mut dst: [u8],
 ) -> u64 fails { Error } {
-    let live_planes = plane_set_total_bytes(prep.planes)
-    let (tables, coeffs, coeff_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
-    let fixed_working = checked_add_u64(live_planes, coeff_bytes)?
+    let live_planes = plane_set_total_cap(prep.planes)
+    let (tables, coeffs, coeff_bytes, table_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
+    let fixed_working = checked_add_u64(checked_add_u64(live_planes, coeff_bytes)?, table_bytes)?
+    check_memory_budget(fixed_working, enc.max_memory_bytes)?
     let bw = bw_for_slice(enc.max_output_bytes, enc.max_memory_bytes, fixed_working)
     run_encode_stream(mut bw, enc, prep, tables, coeffs.view_of(), mut dst)
     bw_finish_slice(bw)?

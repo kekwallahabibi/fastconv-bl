@@ -169,15 +169,18 @@ priv fn collect_planar_rows(
         clear_row_buffers(mut rows)
         fill_row(y.to_u16(), mut rows)
 
-        if rows.p0.len() < row_len { fail .InvalidBufferLength }
-        if ncomp > 1 && rows.p1.len() < row_len { fail .InvalidBufferLength }
-        if ncomp > 2 && rows.p2.len() < row_len { fail .InvalidBufferLength }
-        if ncomp > 3 && rows.p3.len() < row_len { fail .InvalidBufferLength }
-
         let staging_cap = checked_add_u64(
             checked_add_u64(rows.p0.cap(), rows.p1.cap())?,
             checked_add_u64(rows.p2.cap(), rows.p3.cap())?,
         )?
+        // Charge row staging before length checks so oversized callback buffers fail MemoryLimitExceeded.
+        check_memory_budget(checked_add_u64(plane_set_total_cap(planes), staging_cap)?, max_memory)?
+
+        if rows.p0.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 1 && rows.p1.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 2 && rows.p2.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 3 && rows.p3.len() != row_len { fail .InvalidBufferLength }
+
         let pred_cap0 = predict_vec_reserve_cap(planes.p0.cap(), checked_add_u64(planes.p0.len(), row_len)?)?
         let pred_cap1: u64 = if ncomp > 1 {
             predict_vec_reserve_cap(planes.p1.cap(), checked_add_u64(planes.p1.len(), row_len)?)?

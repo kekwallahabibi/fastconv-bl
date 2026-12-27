@@ -362,13 +362,13 @@ priv fn plane_set_new(count: u64) -> PlaneSet {
     }
 }
 
-priv fn plane_set_total_bytes(planes: PlaneSet) -> u64 {
-    let total: u64 = 0
-    if planes.count > 0 { total += planes.p0.len() }
-    if planes.count > 1 { total += planes.p1.len() }
-    if planes.count > 2 { total += planes.p2.len() }
-    if planes.count > 3 { total += planes.p3.len() }
-    total
+priv fn plane_set_caps(planes: PlaneSet) -> [u64; 4] {
+    [
+        if planes.count > 0 { planes.p0.cap() } else { 0 },
+        if planes.count > 1 { planes.p1.cap() } else { 0 },
+        if planes.count > 2 { planes.p2.cap() } else { 0 },
+        if planes.count > 3 { planes.p3.cap() } else { 0 },
+    ]
 }
 
 priv fn plane_set_total_cap(planes: PlaneSet) -> u64 {

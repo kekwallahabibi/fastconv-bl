@@ -867,6 +867,20 @@ test "dimension and buffer length validation errors" {
         empty_fb.clone()
     } }
     assert e_row3
+
+    // Overlong row on y == 2 fails InvalidBufferLength instead of truncating extra samples.
+    let e_overlong = false
+    let _ = enc.encode_planar(8, 8, .Luma, { row, mut bufs => {
+        let len: u64 = if row == 2 { 9 } else { 8 }
+        for _ in 0..len {
+            bufs.p0.push(100)
+        }
+    } }) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_overlong = true
+        empty_fb.clone()
+    } }
+    assert e_overlong
 }
 
 test "encode_into max_output_bytes and max_memory_bytes caps" {
@@ -985,7 +999,7 @@ test "encode_image zero double-live copy and slack cap enforcement" {
         color: .Luma, width: w, height: h,
         p0: ref_luma.clone(), p1: [], p2: [], p3: [],
     }
-    let luma_budget = npix + ref_luma_jpg.len() + 256
+    let luma_budget = npix + STANDARD_TABLES_MIN_BYTES + ref_luma_jpg.len() + 512
     assert luma_budget < npix * 2
     let h_before_l = std.perf.heap_bytes()
     let got_l = JpegEncoder.new(85).set_max_memory_bytes(luma_budget).encode_image(move img_l)?
@@ -1009,6 +1023,83 @@ test "encode_image zero double-live copy and slack cap enforcement" {
         empty_fb.clone()
     } }
     assert got_slack_err
+
+    // Retained plane capacity is charged through owned output and optimized slice encoding.
+    let slack_owned_p0 = Vec.with_capacity<u8>(100000)
+    for _ in 0..npix {
+        slack_owned_p0.push(128)
+    }
+    let img_slack_owned = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: slack_owned_p0, p1: [], p2: [], p3: [],
+    }
+    let got_slack_owned = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(100000).encode_image(move img_slack_owned) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_slack_owned = true
+        empty_fb.clone()
+    } }
+    assert got_slack_owned
+
+    let slack_opt_p0 = Vec.with_capacity<u8>(100000)
+    for _ in 0..npix {
+        slack_opt_p0.push(128)
+    }
+    let img_slack_opt = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: slack_opt_p0, p1: [], p2: [], p3: [],
+    }
+    let opt_dst = Vec.zeroed_u8(ref_luma_jpg.len() + 2048)
+    let got_slack_opt = false
+    let zero_u64: u64 = 0
+    let _ = JpegEncoder.new(85)
+        .set_optimized_huffman_tables(true)
+        .set_max_memory_bytes(200000)
+        .encode_image_into(move img_slack_opt, mut opt_dst.view_of_mut()) catch { e => {
+            assert_error_is(e, .MemoryLimitExceeded)
+            got_slack_opt = true
+            zero_u64
+        } }
+    assert got_slack_opt
+
+    // Subsampling preflight uses actual plane capacities rather than pixels * count.
+    let slack_sub_p0 = Vec.with_capacity<u8>(100000)
+    for _ in 0..npix {
+        slack_sub_p0.push(128)
+    }
+    let img_slack_sub = ImageBuffer {
+        color: .Ycbcr, width: w, height: h,
+        p0: slack_sub_p0,
+        p1: Vec.filled<u8>(npix, 128),
+        p2: Vec.filled<u8>(npix, 128),
+        p3: [],
+    }
+    let got_slack_sub = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(240000).encode_image(move img_slack_sub) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_slack_sub = true
+        empty_fb.clone()
+    } }
+    assert got_slack_sub
+
+    // 1x1 Luma encode_into rejects when standard Huffman tables exceed max_memory_bytes.
+    let one_px: [u8; 1] = [128]
+    let one_dst = Vec.zeroed_u8(1024)
+    let got_huff_mem = false
+    let _ = JpegEncoder.new(85)
+        .set_max_memory_bytes(1)
+        .encode_into(one_px, 1, 1, .Luma, mut one_dst.view_of_mut()) catch { e => {
+            assert_error_is(e, .MemoryLimitExceeded)
+            got_huff_mem = true
+            zero_u64
+        } }
+    assert got_huff_mem
+
+    // 1x1 Luma encode_into succeeds once plane + standard Huffman table storage fits.
+    let one_written = JpegEncoder.new(85)
+        .set_max_memory_bytes(8192)
+        .encode_into(one_px, 1, 1, .Luma, mut one_dst.view_of_mut())?
+    assert one_written > 0
 
     // 256x256 YCbCr (196608 B): double-live copy (393216 B) would exceed 250000 B.
     let y_p = Vec.zeroed_u8(npix)
