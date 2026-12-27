@@ -1420,7 +1420,15 @@ priv fn probe_pam_header(
             }
             tuple_alpha
         },
-        .None => d == 2 || d == 4,
+        .None => {
+            if d == 2 || d == 4 {
+                fail .InvalidImage {
+                    path: path.clone(),
+                    reason: "PAM header with DEPTH $d requires TUPLTYPE to determine alpha",
+                }
+            }
+            false
+        },
     }
     let dims = pnm_checked_dims(path, w, h)?
     let sample_bytes: u64 = if mv > 255 { 2 } else { 1 }

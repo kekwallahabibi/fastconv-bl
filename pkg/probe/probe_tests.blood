@@ -1140,6 +1140,20 @@ test "coderabbit round-1 regressions: host ids, dot target, jpeg/bmp/pam/cur/rf6
         "ga.pam",
     )?
     assert pam_ga.has_alpha
+    let pam_no_tupl_d2 = try {
+        probe_pnm_bytes(
+            std.bytes.of_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nENDHDR\n12").view_of(),
+            "notupl2.pam",
+        )?
+    }
+    assert pam_no_tupl_d2 is .Err(.InvalidImage { .. })
+    let pam_no_tupl_d4 = try {
+        probe_pnm_bytes(
+            std.bytes.of_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nENDHDR\n1234").view_of(),
+            "notupl4.pam",
+        )?
+    }
+    assert pam_no_tupl_d4 is .Err(.InvalidImage { .. })
 
     // 6. Strict CUR validation keeps the first equal-area entry (does not use hotspot_y as bpp).
     // Entry 0's embedded PNG has an invalid CRC (0), so preflight passes while fc.ico strict validate rejects entry 0.
