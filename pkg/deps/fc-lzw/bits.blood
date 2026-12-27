@@ -22,7 +22,8 @@ pub fn BitWriter.new(msb_first: bool) -> BitWriter {
 /// Append the low `width` bits of `code`, emitting complete bytes to `out`.
 pub fn BitWriter.write(mut w: BitWriter, code: u16, width: u8, mut out: std.bytes.Bytes) {
     let cw: u32 = width.to_u32()
-    let c: u32 = code.to_u32()
+    let one: u32 = 1
+    let c: u32 = code.to_u32() & ((one << cw) - 1)
     if w.msb_first {
         w.acc = (w.acc << cw) | c
         w.nbits = w.nbits + width
@@ -30,7 +31,6 @@ pub fn BitWriter.write(mut w: BitWriter, code: u16, width: u8, mut out: std.byte
             let shift: u32 = (w.nbits - 8).to_u32()
             let byte: u8 = ((w.acc >> shift) & 0xFF).to_u8()
             out.push_byte(byte)
-            let one: u32 = 1
             let mask: u32 = (one << shift) - 1
             w.acc = w.acc & mask
             w.nbits = w.nbits - 8

@@ -372,6 +372,12 @@ pub fn Encoder.write_chunk_to(
                             e.insert(prefix, byte)
                             e.next_free = e.next_free + 1
                             e.grow_width()
+                            // TIFF 6.0 section 13 emits Clear immediately after using entry 4094
+                            // so decoders never advance past 12 bits before seeing Clear.
+                            if e.early_change && e.next_free.to_u64() == MAX_CODES - 1 {
+                                e.write_code_to(clear_code(e.min), sink)?
+                                e.reset_trie()
+                            }
                         } else {
                             e.write_code_to(clear_code(e.min), sink)?
                             e.reset_trie()
@@ -482,6 +488,12 @@ priv fn Encoder.encode_bytes_buffered(mut e: Encoder, data: [u8]) {
                             e.insert(prefix, byte)
                             e.next_free = e.next_free + 1
                             e.grow_width()
+                            // TIFF 6.0 section 13 emits Clear immediately after using entry 4094
+                            // so decoders never advance past 12 bits before seeing Clear.
+                            if e.early_change && e.next_free.to_u64() == MAX_CODES - 1 {
+                                e.bits.write(clear_code(e.min), e.width, mut e.buffer)
+                                e.reset_trie()
+                            }
                         } else {
                             e.bits.write(clear_code(e.min), e.width, mut e.buffer)
                             e.reset_trie()

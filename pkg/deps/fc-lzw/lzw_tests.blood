@@ -619,6 +619,7 @@ test "streaming_decoder_failures_are_terminal" {
     let dec2: Decoder = Decoder.new(8, .Tiff, 16)
     let src_pos: u64 = 0
     let failed: bool = false
+    let fail_count: u64 = 0
     let step: u64 = 0
     while (step < 10) {
         chunk.clear()
@@ -633,11 +634,16 @@ test "streaming_decoder_failures_are_terminal" {
                 break
             },
             .Ok(_) => assert !failed,
-            .Err(_) => failed = true,
+            .Err(.OutputTooLarge) => {
+                failed = true
+                fail_count += 1
+            },
+            .Err(_) => assert false,
         }
         step += 1
     }
     assert failed
+    assert fail_count >= 2
 }
 
 test "seeded_roundtrip" (seed: u64) {
@@ -726,4 +732,101 @@ test "decode_max_output_capacity_is_tight" {
         assert decoded.view_of() == data.view_of()
         assert decoded.cap() <= max_out
     }
+}
+
+test "bitwriter_masks_oversized_code" {
+    let lsb_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lsb: BitWriter = BitWriter.new(false)
+    lsb.write(15, 3, mut lsb_out)
+    lsb.write(0, 3, mut lsb_out)
+    lsb.finish(mut lsb_out)
+    let want_lsb: [u8; 1] = [0x07]
+    assert lsb_out.view_of() == want_lsb
+    let lr: SliceBits = SliceBits.new(lsb_out.view_of(), false)
+    assert lr.read(3) == .Some(7)
+    assert lr.read(3) == .Some(0)
+
+    let msb_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msb: BitWriter = BitWriter.new(true)
+    msb.write(15, 3, mut msb_out)
+    msb.write(0, 3, mut msb_out)
+    msb.finish(mut msb_out)
+    let want_msb: [u8; 1] = [0xE0]
+    assert msb_out.view_of() == want_msb
+    let mr: SliceBits = SliceBits.new(msb_out.view_of(), true)
+    assert mr.read(3) == .Some(7)
+    assert mr.read(3) == .Some(0)
+}
+
+test "tiff_encoder_emits_clear_at_entry_4094" {
+    let noise: Vec<u8> = xorshift_bytes(1234, 300 * 1024)
+    let encoded: Vec<u8> = encode(noise.view_of(), 8, .Tiff)?
+
+    // Simulate a strict TIFF 6.0 decoder and verify mid-stream Clear always fires at
+    // decoder next_free == 4094 (12-bit width) and never lets next_free reach 4095.
+    let bits: SliceBits = SliceBits.new(encoded.view_of(), true)
+    let table: CodeTable = CodeTable.new(8, true)
+    let clear: u16 = table.clear()
+    let eoi: u16 = table.eoi()
+    let prev: Option<u16> = .None
+    let mid_clears: u64 = 0
+    let seen_initial: bool = false
+    loop {
+        let .Some(code) = bits.read(table.width()) else {
+            assert false
+            break
+        }
+        if code == clear {
+            if seen_initial {
+                assert table.width() == 12
+                assert table.next_free() == 4094
+                mid_clears += 1
+            } else {
+                seen_initial = true
+            }
+            table.reset()
+            prev = .None
+            continue
+        }
+        if code == eoi {
+            break
+        }
+        match prev {
+            .Some(p) => {
+                table.add(p, 0)
+                table.grow()
+                assert table.next_free() < 4095
+            },
+            .None => (),
+        }
+        prev = .Some(code)
+    }
+    assert mid_clears > 0
+
+    // Verify streaming Encoder.write_chunk_to matches buffered encode byte-for-byte.
+    let enc: Encoder = Encoder.new(8, .Tiff)?
+    let streamed: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wr = try {
+        enc.write_chunk_to(noise.view_of()) { bytes =>
+            streamed.push_bytes(bytes)
+            .Ok(())
+        }?
+    }
+    match wr {
+        .Ok(()) => {
+            Encoder.finish_to(move enc) { bytes =>
+                streamed.push_bytes(bytes)
+                .Ok(())
+            }?
+        },
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+    assert streamed.view_of() == encoded.view_of()
+
+    // Confirm decoded bytes match the original noise.
+    let decoded: Vec<u8> = decode(encoded.view_of(), 8, .Tiff, DEFAULT_MAX_OUTPUT)?
+    assert decoded.view_of() == noise.view_of()
 }
