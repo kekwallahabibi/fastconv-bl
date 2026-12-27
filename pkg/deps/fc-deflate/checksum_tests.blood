@@ -1,0 +1,77 @@
+namespace fc.deflate
+
+test "checksum known vectors" {
+    assert crc32(b"") == 0u32
+    assert crc32(b"123456789") == 0xCBF4_3926u32
+    assert crc32(b"abc") == 0x3524_41C2u32
+    let ff = Vec.filled(32, 0xFFu8)
+    assert crc32(ff.view_of()) == 0xFF6C_AB0Bu32
+
+    assert adler32(b"") == 1u32
+    assert adler32(b"123456789") == 0x091E_01DEu32
+    assert adler32(b"abc") == 0x024D_0127u32
+    assert adler32(ff.view_of()) == 0x0E2E_1FE1u32
+}
+
+test "checksum chaining at every split" {
+    let data = test_english()
+    let rnd = test_random_block()
+    data.append_copy(rnd)
+    let view = data.view_of()
+    let whole_crc = crc32(view)
+    let whole_adler = adler32(view)
+    for split in 0u64..=view.len() {
+        let left = view[0..split]
+        let right = view[split..view.len()]
+        assert crc32_update(crc32(left), right) == whole_crc
+        assert adler32_update(adler32(left), right) == whole_adler
+    }
+    assert crc32_update(0u32, view) == whole_crc
+    assert adler32_update(1u32, view) == whole_adler
+}
+
+test "checksum chunked update crosses adler modulo chunk" {
+    let data = test_xorshift(0xDEAD_BEEF, 1024 * 1024)
+    let view = data.view_of()
+    let whole_crc = crc32(view)
+    let whole_adler = adler32(view)
+    let crc: u32 = 0
+    let adler: u32 = 1
+    let pos: u64 = 0
+    while (pos < view.len()) {
+        let end = std.num.min(pos + 777, view.len())
+        let chunk = view[pos..end]
+        crc = crc32_update(crc, chunk)
+        adler = adler32_update(adler, chunk)
+        pos = end
+    }
+    assert crc == whole_crc
+    assert adler == whole_adler
+    // Differential cross-oracle against Blood std.
+    assert whole_crc == std.hash.crc32(view)
+    assert whole_adler == std.compress.deflate.adler32(view)
+}
+
+test "adler32 handles unreduced caller seed and worst-case 0xFF 5552/5553" {
+    let data = test_patterned(6000)
+    let view = data.view_of()
+    let unreduced: u32 = 0xFFFF_FFFF
+    let reduced = ((unreduced & 0xFFFF) % 65521u32) | (((unreduced >> 16) % 65521u32) << 16)
+    assert adler32_update(unreduced, view) == adler32_update(reduced, view)
+    let ff5552 = Vec.filled(5552, 0xFFu8)
+    let ff5553 = Vec.filled(5553, 0xFFu8)
+    assert adler32(ff5552.view_of()) == std.compress.deflate.adler32(ff5552.view_of())
+    assert adler32(ff5553.view_of()) == std.compress.deflate.adler32(ff5553.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_checksums(data: [u8]) -> (u32, u32) {
+    (crc32(data), adler32(data))
+}
+
+test "checksums perform zero heap allocations" {
+    let data = test_patterned(16384)
+    let (c, a) = check_zero_alloc_checksums(data.view_of())
+    assert c == std.hash.crc32(data.view_of())
+    assert a == std.compress.deflate.adler32(data.view_of())
+}

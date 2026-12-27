@@ -1,0 +1,97 @@
+namespace fc.deflate
+
+priv fn check_roundtrip_len(data: [u8], level: Compression) -> u64 fails { Error } {
+    let raw = deflate(data, level)
+    let out = inflate(raw.view_of(), DEFAULT_MAX_OUTPUT)?
+    assert_bytes_eq(out.view_of(), data)
+    raw.len()
+}
+
+test "match at exact window distance 32768" {
+    let base = test_xorshift(0x0BAD_CAFE, 32768)
+    let data = base.clone()
+    let bv = base.view_of()
+    for i in 0u64..300 {
+        data.push(bv[i])
+    }
+    let levels: [Compression; 2] = [.Default, .Best]
+    for level in levels {
+        let compressed = check_roundtrip_len(data.view_of(), level)?
+        assert compressed < data.len()
+    }
+}
+
+test "match beyond window 32769 is not emitted" {
+    let base = test_xorshift(0x0BAD_CAFE, 32768)
+    let exact = base.clone()
+    let beyond = base.clone()
+    beyond.push(0x5Au8)
+    let bv = base.view_of()
+    for i in 0u64..300 {
+        exact.push(bv[i])
+        beyond.push(bv[i])
+    }
+    let exact_len = check_roundtrip_len(exact.view_of(), .Best)?
+    let beyond_len = check_roundtrip_len(beyond.view_of(), .Best)?
+    assert beyond_len > exact_len
+}
+
+test "overlapping run of one byte" {
+    let data = Vec.filled(4000, 0xAAu8)
+    let levels: [Compression; 2] = [.Default, .Best]
+    for level in levels {
+        let compressed = check_roundtrip_len(data.view_of(), level)?
+        assert compressed < data.len() / 4
+    }
+}
+
+test "maximum length boundaries 257 and 258" {
+    let base = test_xorshift(0xFEED_FACE, 400)
+    let lengths: [u64; 2] = [257, 258]
+    let levels: [Compression; 2] = [.Default, .Best]
+    for length in lengths {
+        let data = base.clone()
+        let bv = base.view_of()
+        for i in 0u64..length {
+            data.push(bv[i])
+        }
+        for level in levels {
+            let compressed = check_roundtrip_len(data.view_of(), level)?
+            assert compressed + length / 2 < data.len()
+        }
+    }
+}
+
+test "minimum match roundtrips" {
+    let levels: [Compression; 3] = [.Fast, .Default, .Best]
+    for level in levels {
+        let _ = check_roundtrip_len(b"aaaa", level)?
+        let _ = check_roundtrip_len(b"ababab", level)?
+    }
+}
+
+@budget(max_heap_allocs: 16)
+priv fn check_inflate_reuse_budget(raw: [u8], expected_len: u64, mut scratch: InflateScratch) fails { Error } {
+    let (out, _consumed) = inflate_with_scratch(raw, DEFAULT_MAX_OUTPUT, mut scratch)?
+    assert out.len() == expected_len
+}
+
+@budget(max_heap_allocs: 32)
+priv fn check_deflate_multiblock_budget(data: [u8]) -> u64 {
+    let raw = deflate(data, .Default)
+    raw.len()
+}
+
+test "scratch reuse keeps multi-block heap allocations bounded" {
+    // 512 KiB = 4 blocks of 128 KiB: scratch is allocated once and reused across all 4 blocks.
+    let data = test_patterned(512 * 1024)
+    let clen = check_deflate_multiblock_budget(data.view_of())
+    assert clen < data.len()
+
+    let raw = deflate(data.view_of(), .Default)
+    let scratch = inflate_scratch_new()
+    // Warm up once so lazy fixed/secondary capacities settle.
+    let (_warm, _c) = inflate_with_scratch(raw.view_of(), DEFAULT_MAX_OUTPUT, mut scratch)?
+    // Steady-state multi-block inflate allocates only the single output Bytes buffer.
+    check_inflate_reuse_budget(raw.view_of(), data.len(), mut scratch)?
+}

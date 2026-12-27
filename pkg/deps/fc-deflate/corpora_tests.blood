@@ -1,0 +1,159 @@
+namespace fc.deflate
+
+/// Decode one lowercase hex nibble for frozen test vectors.
+priv fn test_nibble(ascii: u8) -> u8 {
+    if ascii >= '0' && ascii <= '9' {
+        ascii - '0'
+    } else if ascii >= 'a' && ascii <= 'f' {
+        ascii - 'a' + 10
+    } else {
+        0
+    }
+}
+
+/// Parse lowercase hex bytes from a test literal or oracle vector line.
+priv fn test_hex(text: str) -> Vec<u8> {
+    let n = text.len() / 2
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let hi = test_nibble(text.byte(i * 2))
+        let lo = test_nibble(text.byte(i * 2 + 1))
+        out.push_byte((hi << 4) | lo)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Advance a 32-bit xorshift state (isolated wrapping math for test corpora).
+@overflow(wrap)
+priv fn test_xorshift_step(state: u32) -> u32 {
+    let s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 17)
+    s = s ^ (s << 5)
+    s
+}
+
+/// Generate `len` pseudo-random bytes via deterministic xorshift32.
+priv fn test_xorshift(seed: u32, len: u64) -> Vec<u8> {
+    let state = seed
+    let out = std.bytes.Bytes.with_capacity(len)
+    while (out.len() < len) {
+        state = test_xorshift_step(state)
+        out.push_u32_le(state)
+    }
+    out.truncate(len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// English-like prose paragraph repeated 4 times (mirrors Rust tests/common/mod.rs).
+priv fn test_english() -> Vec<u8> {
+    let p = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! Sphinx of black quartz, judge my vow. The five boxing wizards jump quickly, and the public was amazed by their agility. Compression loves repetition: the the the and and and of of of to to to in in in. "
+    let out = std.bytes.Bytes.with_capacity(p.len() * 4)
+    for _ in 0u64..4 {
+        out.push_str(p)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `"abc"` repeated 1000 times.
+priv fn test_abc_repeat() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3000)
+    for _ in 0u64..1000 {
+        out.push_str("abc")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Varied English-like synthetic text (~32 KiB) matching Rust tests/common/mod.rs.
+priv fn test_word_text() -> Vec<u8> {
+    let onsets: [str; 16] = [
+        "b", "c", "d", "f", "g", "h", "j", "k", "l", "m", "n", "p", "r", "s", "t", "v",
+    ]
+    let vowels: [str; 5] = ["a", "e", "i", "o", "u"]
+    let codas: [str; 16] = [
+        "", "ck", "d", "g", "l", "m", "n", "p", "r", "s", "t", "x", "ng", "st", "sh", "th",
+    ]
+    let seps: [str; 5] = [" ", " ", " ", ", ", ".\n"]
+    let vocab: u64 = 16 * 5 * 16
+    let state: u32 = 0x1234_5678
+    let out = std.bytes.Bytes.with_capacity(32 * 1024 + 32)
+    while (out.len() < 32 * 1024) {
+        state = test_xorshift_step(state)
+        let idx = state.to_u64() % vocab
+        out.push_str(onsets[(idx / 80) % 16])
+        out.push_str(vowels[(idx / 16) % 5])
+        out.push_str(codas[idx % 16])
+        state = test_xorshift_step(state)
+        out.push_str(seps[state.to_u64() % 5])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Repeating 8 KiB pseudo-random base sliced to any length.
+priv fn test_patterned(len: u64) -> Vec<u8> {
+    let base = test_xorshift(0x5EED_1234, 8192)
+    let out = std.bytes.Bytes.with_capacity(len)
+    let base_view = base.view_of()
+    let pos: u64 = 0
+    while (pos < len) {
+        let take = std.num.min(8192u64, len - pos)
+        out.push_bytes(base_view[0..take])
+        pos += take
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// PNG-like filtered scanlines: alternating Sub/Up filter bytes over a smooth RGBA gradient.
+@overflow(wrap)
+priv fn test_png_like() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 * (1 + 64 * 4))
+    for y in 0u8..64 {
+        let f: u8 = if (y % 2) == 0 { 1 } else { 2 }
+        out.push_byte(f)
+        for x in 0u8..64 {
+            out.push_byte(x * 3 + y)
+            out.push_byte(x + y * 2)
+            out.push_byte(x * y)
+            out.push_byte(255)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 4 KiB pseudo-random bytes.
+priv fn test_random_block() -> Vec<u8> {
+    test_xorshift(0x1234_5678, 4096)
+}
+
+/// Assert byte-slice equality element by element.
+priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    for i in 0u64..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+/// Read frozen oracle vectors from repo-relative or package-relative path.
+priv fn test_load_oracle() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("pkg/deps/fc-deflate/vectors/oracle.txt")? {
+        return std.sys.Fs.read_text("pkg/deps/fc-deflate/vectors/oracle.txt")?
+    }
+    std.sys.Fs.read_text("vectors/oracle.txt")?
+}
+
+/// Find the raw payload byte size for `(corpus, level, default, raw)` in `oracle.txt`.
+priv fn test_oracle_size(source: str, corpus_name: str, level: str) -> Option<u64> {
+    let prefix = "${corpus_name} ${level} default raw "
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while (at < bytes.len()) {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line: view str = source[start..end]
+        if line.starts_with(prefix) {
+            let hex_part: view str = line[prefix.len()..line.len()]
+            return .Some(hex_part.len() / 2)
+        }
+    }
+    .None
+}

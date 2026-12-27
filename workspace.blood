@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "pkg/domain",
+        "pkg/deps/fc-deflate",
         "pkg/cli",
         "pkg/deps/fc-wav",
         "pkg/deps/fc-yuv",

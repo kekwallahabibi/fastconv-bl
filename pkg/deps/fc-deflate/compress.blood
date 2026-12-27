@@ -1,0 +1,719 @@
+namespace fc.deflate
+
+/// Maximum LZ77 back-reference distance (RFC 1951 32 KiB sliding window).
+priv const WINDOW: u64 = 32768
+
+/// Sliding previous-position ring mask.
+priv const WINDOW_MASK: u64 = WINDOW - 1
+
+/// Shortest LZ77 match length.
+priv const MIN_MATCH: u64 = 3
+
+/// Longest LZ77 match length (symbol 285).
+priv const MAX_MATCH: u64 = 258
+
+/// Bit width of the 3-byte open-addressing hash table.
+priv const HASH_BITS: u32 = 15
+
+/// Open-addressing hash table slot count.
+priv const HASH_SIZE: u64 = 1u64 << 15
+
+/// Hash slot mask.
+priv const HASH_MASK: u64 = HASH_SIZE - 1
+
+/// Probe limit before recycling a clustered home slot.
+priv const MAX_PROBES: u64 = 64
+
+/// Input bytes gathered per token block.
+priv const BLOCK_INPUT: u64 = 128 * 1024
+
+/// Maximum payload bytes in a single stored block.
+priv const MAX_STORED: u64 = 65535
+
+/// High bit marking a packed match token (`(1 << 31) | ((len - 3) << 16) | (dist - 1)`).
+priv const TOKEN_MATCH_BIT: u32 = 0x8000_0000
+
+/// Search effort parameters for one Compression level.
+@derive(Copy)
+priv struct SearchParams {
+    priv max_chain: u64
+    priv nice: u64
+    priv lazy: bool
+}
+
+/// Level-specific LZ77 search parameters.
+priv fn search_params(level: Compression) -> SearchParams {
+    match level {
+        .Stored => SearchParams { max_chain: 16, nice: 32, lazy: false },
+        .Fast => SearchParams { max_chain: 16, nice: 32, lazy: false },
+        .Default => SearchParams { max_chain: 128, nice: 128, lazy: true },
+        .Best => SearchParams { max_chain: 1024, nice: MAX_MATCH, lazy: true },
+    }
+}
+
+/// Pack a literal byte into a 32-bit token.
+priv fn token_lit(b: u8) -> u32 {
+    b.to_u32()
+}
+
+/// Pack a match (`len` in 3..=258, `dist` in 1..=32768) into a 32-bit token.
+priv fn token_match(len: u64, dist: u64) -> u32 {
+    TOKEN_MATCH_BIT | ((len - 3).to_u32() << 16) | (dist - 1).to_u32()
+}
+
+/// 3-byte multiplicative hash (wrapping arithmetic strictly isolated here).
+@overflow(wrap)
+priv fn hash3(data: [u8], pos: u64) -> u64 {
+    let val: u32 = data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+    ((val * 0x9E37_79B1u32) >> (32 - HASH_BITS)).to_u64()
+}
+
+/// Common prefix length starting at `a` and `b`, using 8-byte LE loads and tzcnt.
+priv fn match_len(data: [u8], a: u64, b: u64, max_len: u64) -> u64 {
+    let len: u64 = 0
+    while (len + 8 <= max_len) {
+        let wa = std.bytes.load_u64_le(data, a + len)
+        let wb = std.bytes.load_u64_le(data, b + len)
+        if wa != wb {
+            return len + (std.u64.trailing_zeros(wa ^ wb) >> 3)
+        }
+        len += 8
+    }
+    while (len < max_len && data[a + len] == data[b + len]) {
+        len += 1
+    }
+    len
+}
+
+/// Map a match length (3..=258) to `(symbol, extra_bits, extra_value)`.
+priv fn length_symbol(len: u64) -> (u64, u32, u32) {
+    let idx: u64 = 0
+    for cand in 0u64..29 {
+        if LENGTH_BASE[cand].to_u64() > len {
+            break
+        }
+        idx = cand
+    }
+    (257 + idx, LENGTH_EXTRA[idx].to_u32(), (len - LENGTH_BASE[idx].to_u64()).to_u32())
+}
+
+/// Map a match distance (1..=32768) to `(symbol, extra_bits, extra_value)`.
+priv fn distance_symbol(dist: u64) -> (u64, u32, u32) {
+    let idx: u64 = 0
+    for cand in 0u64..30 {
+        if DIST_BASE[cand].to_u64() > dist {
+            break
+        }
+        idx = cand
+    }
+    (idx, DIST_EXTRA[idx].to_u32(), (dist - DIST_BASE[idx].to_u64()).to_u32())
+}
+
+/// Reusable encoder scratch buffers eliminating per-block allocations across multi-block inputs.
+priv struct DeflateScratch {
+    priv head: Vec<u64>
+    priv prev: Vec<u64>
+    priv tokens: Vec<u32>
+    priv litlen_freq: Vec<u32>
+    priv dist_freq: Vec<u32>
+    priv cl_freq: Vec<u32>
+    priv litlen_lens: Vec<u8>
+    priv dist_lens: Vec<u8>
+    priv cl_lens: Vec<u8>
+    priv litlen_codes: Vec<u16>
+    priv dist_codes: Vec<u16>
+    priv cl_codes: Vec<u16>
+    priv counts: Vec<u16>
+    priv next_code: Vec<u16>
+    priv all_lengths: Vec<u8>
+    priv rle_syms: Vec<u8>
+    priv rle_extras: Vec<u8>
+    priv fixed_litlen_lens: Vec<u8>
+    priv fixed_litlen_codes: Vec<u16>
+    priv fixed_dist_lens: Vec<u8>
+    priv fixed_dist_codes: Vec<u16>
+    priv pm: PmArena
+    priv hlit: u64
+    priv hdist: u64
+    priv hclen: u64
+    priv header_bits: u64
+    priv token_bits: u64
+}
+
+/// Allocate reusable encoder scratch buffers and precompute fixed Huffman tables once.
+priv fn deflate_scratch_new(token_cap: u64) -> DeflateScratch {
+    let counts = Vec.filled(16, 0u16)
+    let next_code = Vec.filled(16, 0u16)
+    let fixed_litlen_lens = Vec.filled(288, 8u8)
+    for i in 144u64..256 {
+        fixed_litlen_lens[i] = 9u8
+    }
+    for i in 256u64..280 {
+        fixed_litlen_lens[i] = 7u8
+    }
+    let fixed_litlen_codes = Vec.with_capacity(288)
+    canonical_codes_into(fixed_litlen_lens.view_of(), mut fixed_litlen_codes, mut counts, mut next_code)
+    let fixed_dist_lens = Vec.filled(32, 5u8)
+    let fixed_dist_codes = Vec.with_capacity(32)
+    canonical_codes_into(fixed_dist_lens.view_of(), mut fixed_dist_codes, mut counts, mut next_code)
+    DeflateScratch {
+        head: Vec.filled(HASH_SIZE, 0u64),
+        prev: Vec.filled(WINDOW, 0u64),
+        tokens: Vec.with_capacity(token_cap),
+        litlen_freq: Vec.filled(MAX_LITLEN_SYMS, 0u32),
+        dist_freq: Vec.filled(30, 0u32),
+        cl_freq: Vec.filled(19, 0u32),
+        litlen_lens: Vec.with_capacity(MAX_LITLEN_SYMS),
+        dist_lens: Vec.with_capacity(30),
+        cl_lens: Vec.with_capacity(19),
+        litlen_codes: Vec.with_capacity(MAX_LITLEN_SYMS),
+        dist_codes: Vec.with_capacity(30),
+        cl_codes: Vec.with_capacity(19),
+        counts: counts,
+        next_code: next_code,
+        all_lengths: Vec.with_capacity(MAX_LITLEN_SYMS + MAX_DIST_HEADER),
+        rle_syms: Vec.with_capacity(MAX_LITLEN_SYMS + MAX_DIST_HEADER),
+        rle_extras: Vec.with_capacity(MAX_LITLEN_SYMS + MAX_DIST_HEADER),
+        fixed_litlen_lens: fixed_litlen_lens,
+        fixed_litlen_codes: fixed_litlen_codes,
+        fixed_dist_lens: fixed_dist_lens,
+        fixed_dist_codes: fixed_dist_codes,
+        pm: pm_arena_new(),
+        hlit: 257,
+        hdist: 1,
+        hclen: 4,
+        header_bits: 0,
+        token_bits: 0,
+    }
+}
+
+/// Probe for the newest in-window position sharing the 3-byte hash at `pos`.
+priv fn matcher_find(s: DeflateScratch, data: [u8], pos: u64) -> Option<u64> {
+    if data.len() - pos < MIN_MATCH {
+        return .None
+    }
+    let h = hash3(data, pos)
+    let slot = h
+    for _ in 0u64..MAX_PROBES {
+        let value = s.head[slot]
+        if value == 0 {
+            return .None
+        }
+        let cand = value - 1
+        if cand + WINDOW >= pos && hash3(data, cand) == h {
+            return .Some(cand)
+        }
+        slot = (slot + 1) & HASH_MASK
+    }
+    .None
+}
+
+/// Insert `pos` into the open-addressing hash table and chain any previous match.
+priv fn matcher_insert(mut s: DeflateScratch, data: [u8], pos: u64) {
+    if data.len() - pos < MIN_MATCH {
+        return
+    }
+    let h = hash3(data, pos)
+    let slot = h
+    for _ in 0u64..MAX_PROBES {
+        let value = s.head[slot]
+        if value == 0 || (value - 1) + WINDOW < pos {
+            s.head[slot] = pos + 1
+            s.prev[pos & WINDOW_MASK] = 0
+            return
+        }
+        let cand = value - 1
+        if hash3(data, cand) == h {
+            s.prev[pos & WINDOW_MASK] = value
+            s.head[slot] = pos + 1
+            return
+        }
+        slot = (slot + 1) & HASH_MASK
+    }
+    s.head[h] = pos + 1
+    s.prev[pos & WINDOW_MASK] = 0
+}
+
+/// Find the longest match at `pos` ending strictly before `limit`, returning `(len, dist)`.
+priv fn matcher_find_match(
+    s: DeflateScratch,
+    data: [u8],
+    pos: u64,
+    limit: u64,
+    params: SearchParams,
+) -> (u64, u64) {
+    if limit - pos < MIN_MATCH {
+        return (0, 0)
+    }
+    let .Some(cand_init) = matcher_find(s, data, pos) else {
+        return (0, 0)
+    }
+    let cand = cand_init
+    let max_len = std.num.min(MAX_MATCH, limit - pos)
+    let best_len: u64 = MIN_MATCH - 1
+    let best_dist: u64 = 0
+    for _ in 0u64..params.max_chain {
+        let dist = pos - cand
+        if dist > WINDOW {
+            break
+        }
+        if data[cand + best_len] == data[pos + best_len] {
+            let len = match_len(data, cand, pos, max_len)
+            if len > best_len {
+                best_len = len
+                best_dist = dist
+                if len >= params.nice || len == max_len {
+                    break
+                }
+            }
+        }
+        let previous = s.prev[cand & WINDOW_MASK]
+        if previous == 0 {
+            break
+        }
+        cand = previous - 1
+    }
+    if best_len >= MIN_MATCH {
+        (best_len, best_dist)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Tokenize `data[start..end]` into `s.tokens`, preserving hash history across blocks.
+priv fn tokenize_block(
+    mut s: DeflateScratch,
+    data: [u8],
+    start: u64,
+    end: u64,
+    params: SearchParams,
+) {
+    s.tokens.clear()
+    let pos = start
+    while (pos < end) {
+        let (len, dist) = matcher_find_match(s, data, pos, end, params)
+        if len < MIN_MATCH {
+            matcher_insert(mut s, data, pos)
+            s.tokens.push(token_lit(data[pos]))
+            pos += 1
+        } else if params.lazy && pos + 1 < end {
+            matcher_insert(mut s, data, pos)
+            let (next_len, _next_dist) = matcher_find_match(s, data, pos + 1, end, params)
+            if next_len > len {
+                s.tokens.push(token_lit(data[pos]))
+                pos += 1
+            } else {
+                s.tokens.push(token_match(len, dist))
+                for covered in (pos + 1)..(pos + len) {
+                    matcher_insert(mut s, data, covered)
+                }
+                pos += len
+            }
+        } else {
+            s.tokens.push(token_match(len, dist))
+            for covered in pos..(pos + len) {
+                matcher_insert(mut s, data, covered)
+            }
+            pos += len
+        }
+    }
+}
+
+/// Write one canonical Huffman symbol MSB-first into the LSB-first BitWriter.
+priv fn write_huff_sym(mut w: BitWriter, codes: [u16], lens: [u8], sym: u64) {
+    let len = lens[sym]
+    let rev = reverse_bits(codes[sym], len)
+    bw_write(mut w, rev.to_u32(), len.to_u32())
+}
+
+/// Index one past the last non-zero code length, at least `minimum`.
+priv fn trimmed_len(lengths: [u8], minimum: u64) -> u64 {
+    let last = minimum
+    for i in 0u64..lengths.len() {
+        if lengths[i] > 0 && i + 1 > last {
+            last = i + 1
+        }
+    }
+    std.num.min(last, lengths.len())
+}
+
+/// Run-length encode combined litlen+dist code lengths using symbols 16/17/18 into `s.rle_*`.
+priv fn rle_lengths_into(mut s: DeflateScratch) {
+    s.rle_syms.clear()
+    s.rle_extras.clear()
+    let total = s.all_lengths.len()
+    let idx: u64 = 0
+    while (idx < total) {
+        let value = s.all_lengths[idx]
+        let run: u64 = 1
+        while (idx + run < total && s.all_lengths[idx + run] == value) {
+            run += 1
+        }
+        idx += run
+        if value == 0 {
+            let rem = run
+            while (rem >= 11) {
+                let take = std.num.min(rem, 138)
+                s.rle_syms.push(18u8)
+                s.rle_extras.push((take - 11).to_u8())
+                rem -= take
+            }
+            while (rem >= 3) {
+                let take = std.num.min(rem, 10)
+                s.rle_syms.push(17u8)
+                s.rle_extras.push((take - 3).to_u8())
+                rem -= take
+            }
+            for _ in 0u64..rem {
+                s.rle_syms.push(0u8)
+                s.rle_extras.push(0u8)
+            }
+        } else {
+            s.rle_syms.push(value)
+            s.rle_extras.push(0u8)
+            let rem = run - 1
+            while (rem >= 3) {
+                let take = std.num.min(rem, 6)
+                s.rle_syms.push(16u8)
+                s.rle_extras.push((take - 3).to_u8())
+                rem -= take
+            }
+            for _ in 0u64..rem {
+                s.rle_syms.push(value)
+                s.rle_extras.push(0u8)
+            }
+        }
+    }
+}
+
+/// Bit cost of `tokens` under the provided literal/length and distance code lengths.
+priv fn token_bit_cost(tokens: [u32], litlen_lens: [u8], dist_lens: [u8]) -> u64 {
+    let bits = litlen_lens[256].to_u64()
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        if (tok & TOKEN_MATCH_BIT) == 0 {
+            bits += litlen_lens[(tok & 0xFF).to_u64()].to_u64()
+        } else {
+            let len = ((tok >> 16) & 0xFF).to_u64() + 3
+            let dist = (tok & 0x7FFF).to_u64() + 1
+            let (lsym, lextra, _lval) = length_symbol(len)
+            let (dsym, dextra, _dval) = distance_symbol(dist)
+            bits += litlen_lens[lsym].to_u64()
+                + lextra.to_u64()
+                + dist_lens[dsym].to_u64()
+                + dextra.to_u64()
+        }
+    }
+    bits
+}
+
+/// Compute dynamic Huffman tables, RLE stream, and exact header/token bit costs in `s`.
+priv fn plan_dynamic_into(mut s: DeflateScratch) {
+    for i in 0u64..MAX_LITLEN_SYMS {
+        s.litlen_freq[i] = 0u32
+    }
+    for i in 0u64..30 {
+        s.dist_freq[i] = 0u32
+    }
+    let tlen = s.tokens.len()
+    for i in 0u64..tlen {
+        let tok = s.tokens[i]
+        if (tok & TOKEN_MATCH_BIT) == 0 {
+            let b = (tok & 0xFF).to_u64()
+            s.litlen_freq[b] = s.litlen_freq[b] + 1
+        } else {
+            let len = ((tok >> 16) & 0xFF).to_u64() + 3
+            let dist = (tok & 0x7FFF).to_u64() + 1
+            let (lsym, _lextra, _lval) = length_symbol(len)
+            let (dsym, _dextra, _dval) = distance_symbol(dist)
+            s.litlen_freq[lsym] = s.litlen_freq[lsym] + 1
+            s.dist_freq[dsym] = s.dist_freq[dsym] + 1
+        }
+    }
+    s.litlen_freq[256] = s.litlen_freq[256] + 1
+
+    package_merge_into(s.litlen_freq.view_of(), MAX_CODE_BITS, mut s.litlen_lens, mut s.pm)
+    let used_dist: u64 = 0
+    for i in 0u64..30 {
+        if s.dist_freq[i] > 0 {
+            used_dist += 1
+        }
+    }
+    if used_dist == 0 {
+        // Emit one one-bit distance code so strict external decoders always accept the header.
+        s.dist_lens.clear()
+        s.dist_lens.push(1u8)
+        for _ in 1u64..30 {
+            s.dist_lens.push(0u8)
+        }
+    } else {
+        package_merge_into(s.dist_freq.view_of(), MAX_CODE_BITS, mut s.dist_lens, mut s.pm)
+    }
+
+    s.hlit = trimmed_len(s.litlen_lens.view_of(), 257)
+    s.hdist = trimmed_len(s.dist_lens.view_of(), 1)
+    s.all_lengths.clear()
+    for i in 0u64..s.hlit {
+        s.all_lengths.push(s.litlen_lens[i])
+    }
+    for i in 0u64..s.hdist {
+        s.all_lengths.push(s.dist_lens[i])
+    }
+    rle_lengths_into(mut s)
+
+    for i in 0u64..19 {
+        s.cl_freq[i] = 0u32
+    }
+    for i in 0u64..s.rle_syms.len() {
+        let sym = s.rle_syms[i].to_u64()
+        s.cl_freq[sym] = s.cl_freq[sym] + 1
+    }
+    package_merge_into(s.cl_freq.view_of(), 7u8, mut s.cl_lens, mut s.pm)
+    let used_cl: u64 = 0
+    for i in 0u64..19 {
+        if s.cl_lens[i] > 0 {
+            used_cl += 1
+        }
+    }
+    if used_cl < 2 {
+        // The code-length tree must be Kraft-complete; assign one bit to a second unused symbol.
+        for i in 0u64..19 {
+            if s.cl_lens[i] == 0 {
+                s.cl_lens[i] = 1u8
+                break
+            }
+        }
+    }
+
+    let hclen: u64 = 4
+    for i in 0u64..19 {
+        if s.cl_lens[CODE_LENGTH_ORDER[i]] > 0 && i + 1 > hclen {
+            hclen = i + 1
+        }
+    }
+    s.hclen = hclen
+
+    let header_bits: u64 = 5 + 5 + 4 + 3 * hclen
+    for i in 0u64..s.rle_syms.len() {
+        let sym = s.rle_syms[i].to_u64()
+        header_bits += s.cl_lens[sym].to_u64()
+        if sym == 16 {
+            header_bits += 2
+        } else if sym == 17 {
+            header_bits += 3
+        } else if sym == 18 {
+            header_bits += 7
+        }
+    }
+    s.header_bits = header_bits
+    s.token_bits = token_bit_cost(s.tokens.view_of(), s.litlen_lens.view_of(), s.dist_lens.view_of())
+
+    canonical_codes_into(s.litlen_lens.view_of(), mut s.litlen_codes, mut s.counts, mut s.next_code)
+    canonical_codes_into(s.dist_lens.view_of(), mut s.dist_codes, mut s.counts, mut s.next_code)
+    canonical_codes_into(s.cl_lens.view_of(), mut s.cl_codes, mut s.counts, mut s.next_code)
+}
+
+/// Bit cost of emitting `len` bytes as stored blocks starting at bit offset `start_bits`.
+priv fn stored_cost(start_bits: u64, len: u64) -> u64 {
+    let bits = start_bits
+    let cost: u64 = 0
+    let rem = len
+    loop {
+        let chunk = std.num.min(rem, MAX_STORED)
+        cost += 3
+        bits += 3
+        let pad = (8 - (bits & 7)) & 7
+        let added = pad + 32 + 8 * chunk
+        cost += added
+        bits += added
+        rem -= chunk
+        if rem == 0 {
+            return cost
+        }
+    }
+}
+
+/// Write stored blocks for `data[start..end]`, splitting at 65535-byte boundaries.
+priv fn write_stored(mut w: BitWriter, data: [u8], start: u64, end: u64, is_last: bool) {
+    let pos = start
+    loop {
+        let rem = end - pos
+        let take = std.num.min(rem, MAX_STORED)
+        let final_chunk = is_last && (pos + take == end)
+        let bfinal: u32 = if final_chunk { 1 } else { 0 }
+        bw_write(mut w, bfinal, 1)
+        bw_write(mut w, 0, 2)
+        bw_align_to_byte(mut w)
+        let len16 = take.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        bw_write(mut w, len16.to_u32(), 16)
+        bw_write(mut w, nlen16.to_u32(), 16)
+        if take > 0 {
+            bw_write_aligned_bytes(mut w, data[pos..(pos + take)])
+        }
+        pos += take
+        if pos >= end {
+            return
+        }
+    }
+}
+
+/// Write tokens encoded with the given literal/length and distance canonical tables.
+priv fn write_tokens(
+    mut w: BitWriter,
+    tokens: [u32],
+    ll_codes: [u16],
+    ll_lens: [u8],
+    d_codes: [u16],
+    d_lens: [u8],
+) {
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        if (tok & TOKEN_MATCH_BIT) == 0 {
+            write_huff_sym(mut w, ll_codes, ll_lens, (tok & 0xFF).to_u64())
+        } else {
+            let len = ((tok >> 16) & 0xFF).to_u64() + 3
+            let dist = (tok & 0x7FFF).to_u64() + 1
+            let (lsym, lextra, lval) = length_symbol(len)
+            write_huff_sym(mut w, ll_codes, ll_lens, lsym)
+            bw_write(mut w, lval, lextra)
+            let (dsym, dextra, dval) = distance_symbol(dist)
+            write_huff_sym(mut w, d_codes, d_lens, dsym)
+            bw_write(mut w, dval, dextra)
+        }
+    }
+    write_huff_sym(mut w, ll_codes, ll_lens, 256)
+}
+
+/// Emit one block picking the exact cheapest representation among dynamic, fixed, and stored.
+priv fn emit_block(
+    mut w: BitWriter,
+    data: [u8],
+    start: u64,
+    end: u64,
+    is_last: bool,
+    mut s: DeflateScratch,
+) {
+    let stored = stored_cost(bw_bit_len(w), end - start)
+    plan_dynamic_into(mut s)
+    let dynamic = 3 + s.header_bits + s.token_bits
+    let fixed = 3 + token_bit_cost(s.tokens.view_of(), s.fixed_litlen_lens.view_of(), s.fixed_dist_lens.view_of())
+    if dynamic <= fixed && dynamic <= stored {
+        let bfinal: u32 = if is_last { 1 } else { 0 }
+        bw_write(mut w, bfinal, 1)
+        bw_write(mut w, 2, 2)
+        bw_write(mut w, (s.hlit - 257).to_u32(), 5)
+        bw_write(mut w, (s.hdist - 1).to_u32(), 5)
+        bw_write(mut w, (s.hclen - 4).to_u32(), 4)
+        for i in 0u64..s.hclen {
+            bw_write(mut w, s.cl_lens[CODE_LENGTH_ORDER[i]].to_u32(), 3)
+        }
+        for i in 0u64..s.rle_syms.len() {
+            let sym = s.rle_syms[i].to_u64()
+            write_huff_sym(mut w, s.cl_codes.view_of(), s.cl_lens.view_of(), sym)
+            let extra_bits: u32 = if sym == 16 {
+                2
+            } else if sym == 17 {
+                3
+            } else if sym == 18 {
+                7
+            } else {
+                0
+            }
+            if extra_bits > 0 {
+                bw_write(mut w, s.rle_extras[i].to_u32(), extra_bits)
+            }
+        }
+        write_tokens(
+            mut w,
+            s.tokens.view_of(),
+            s.litlen_codes.view_of(),
+            s.litlen_lens.view_of(),
+            s.dist_codes.view_of(),
+            s.dist_lens.view_of(),
+        )
+    } else if fixed <= stored {
+        let bfinal: u32 = if is_last { 1 } else { 0 }
+        bw_write(mut w, bfinal, 1)
+        bw_write(mut w, 1, 2)
+        write_tokens(
+            mut w,
+            s.tokens.view_of(),
+            s.fixed_litlen_codes.view_of(),
+            s.fixed_litlen_lens.view_of(),
+            s.fixed_dist_codes.view_of(),
+            s.fixed_dist_lens.view_of(),
+        )
+    } else {
+        write_stored(mut w, data, start, end, is_last)
+    }
+}
+
+/// Write a raw RFC 1951 stream directly into `w` using a single reusable scratch state.
+priv fn deflate_into(input: [u8], level: Compression, mut w: BitWriter) {
+    if input.len() == 0 {
+        if level == .Stored {
+            write_stored(mut w, input, 0, 0, true)
+        } else {
+            // Fixed final block containing only end-of-block (7 zero bits).
+            bw_write(mut w, 1, 1)
+            bw_write(mut w, 1, 2)
+            bw_write(mut w, 0, 7)
+        }
+        return
+    }
+    if level == .Stored {
+        write_stored(mut w, input, 0, input.len(), true)
+        return
+    }
+    let params = search_params(level)
+    let token_cap = std.num.min(BLOCK_INPUT, input.len())
+    let scratch = deflate_scratch_new(token_cap)
+    let start: u64 = 0
+    while (start < input.len()) {
+        let end = std.num.min(start + BLOCK_INPUT, input.len())
+        tokenize_block(mut scratch, input, start, end, params)
+        emit_block(mut w, input, start, end, end == input.len(), mut scratch)
+        start = end
+    }
+}
+
+/// Estimate initial output buffer capacity for deflate without overflow.
+priv fn initial_deflate_cap(input_len: u64, level: Compression) -> u64 {
+    if level == .Stored {
+        let blocks = if input_len == 0 { 1 } else { (input_len + MAX_STORED - 1) / MAX_STORED }
+        return std.u64.saturating_add(input_len, std.u64.saturating_add(blocks * 5, 8))
+    }
+    std.u64.saturating_add(input_len / 4, 24)
+}
+
+/// Compress `input` to a raw RFC 1951 DEFLATE stream.
+pub fn deflate(input: [u8], level: Compression) -> Vec<u8> {
+    let w = bw_with_capacity(initial_deflate_cap(input.len(), level))
+    deflate_into(input, level, mut w)
+    std.bytes.Bytes.into_vec(bw_finish_bytes(move w))
+}
+
+/// Compress `input` to an RFC 1950 zlib stream (CMF 0x78, FLEVEL per level, Adler-32 trailer).
+pub fn zlib_compress(input: [u8], level: Compression) -> Vec<u8> {
+    let flevel: u8 = match level {
+        .Stored => 0,
+        .Fast => 0,
+        .Default => 2,
+        .Best => 3,
+    }
+    let cmf: u8 = 0x78
+    let flg: u8 = flevel << 6
+    while (((cmf.to_u16() << 8) | flg.to_u16()) % 31) != 0 {
+        flg += 1
+    }
+    let w = bw_with_capacity(initial_deflate_cap(input.len(), level))
+    bw_write(mut w, cmf.to_u32(), 8)
+    bw_write(mut w, flg.to_u32(), 8)
+    deflate_into(input, level, mut w)
+    let out = bw_finish_bytes(move w)
+    out.push_u32_be(adler32(input))
+    std.bytes.Bytes.into_vec(move out)
+}

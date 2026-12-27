@@ -1,0 +1,443 @@
+namespace fc.deflate
+
+priv fn test_framed_empty(raw_hex: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6 + raw_hex.len() / 2)
+    let hdr = test_hex("7801")
+    out.push_bytes(hdr.view_of())
+    let raw = test_hex(raw_hex)
+    out.push_bytes(raw.view_of())
+    out.push_u32_be(1u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn expect_inflate_err(raw: [u8], max_out: u64, expected: Error) {
+    let r = try { inflate(raw, max_out)? }
+    match r {
+        .Err(e) => assert e == expected,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn expect_zlib_err(framed: [u8], max_out: u64, expected: Error) {
+    let r = try { zlib_decompress(framed, max_out)? }
+    match r {
+        .Err(e) => assert e == expected,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn test_zero_bomb_hex() -> str {
+    let b = std.bytes.Bytes.with_capacity(1640)
+    b.push_str("78daedc13101000000c2a0f54f6d085fa0")
+    for _ in 0u64..797 {
+        b.push_str("00")
+    }
+    b.push_str("3e0300f00001")
+    b.to_str() ?? ""
+}
+
+test "strict rejects reserved block type and stored errors" {
+    let btype3 = test_hex("07")
+    expect_inflate_err(btype3.view_of(), 1024, .InvalidBlockType)
+
+    let bad_nlen = test_hex("010300fdff")
+    expect_inflate_err(bad_nlen.view_of(), 1024, .InvalidStoredLength)
+
+    let dist_far = test_hex("4b0442")
+    expect_inflate_err(dist_far.view_of(), 1024, .InvalidDistanceTooFar)
+
+    let oversub = test_hex("05009204")
+    expect_inflate_err(oversub.view_of(), 1024, .InvalidCode)
+
+    let rep16_first = test_hex("05001200")
+    expect_inflate_err(rep16_first.view_of(), 1024, .InvalidCode)
+}
+
+test "strict accepts repeat16 after zero and 32 distance lengths" {
+    let rep16_zero_hex = "05c005090000000020e2ff6705"
+    let rep16_zero = test_hex(rep16_zero_hex)
+    assert inflate(rep16_zero.view_of(), 1024)?.len() == 0
+    let framed_rep = test_framed_empty(rep16_zero_hex)
+    assert zlib_decompress(framed_rep.view_of(), 1024)?.len() == 0
+
+    let dist32_hex = "05df81000000000090ff6b2b00"
+    let dist32 = test_hex(dist32_hex)
+    assert inflate(dist32.view_of(), 1024)?.len() == 0
+    let framed_dist = test_framed_empty(dist32_hex)
+    assert zlib_decompress(framed_dist.view_of(), 1024)?.len() == 0
+}
+
+test "strict rejects bad zlib headers" {
+    let bad_fcheck = test_hex("7800")
+    expect_zlib_err(bad_fcheck.view_of(), 1024, .InvalidZlibHeader)
+
+    let bad_cinfo = test_hex("881c")
+    expect_zlib_err(bad_cinfo.view_of(), 1024, .InvalidZlibHeader)
+
+    let bad_cm = test_hex("791d")
+    expect_zlib_err(bad_cm.view_of(), 1024, .InvalidZlibHeader)
+
+    let fdict = test_hex("7820")
+    expect_zlib_err(fdict.view_of(), 1024, .UnsupportedZlibHeader)
+
+    expect_zlib_err(b"", 1024, .Truncated)
+    expect_zlib_err(b"x", 1024, .Truncated)
+}
+
+test "strict rejects flipped or missing zlib trailer" {
+    let data = test_english()
+    let framed = zlib_compress(data.view_of(), .Default)
+    let bad = framed.clone()
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 0xFF
+    expect_zlib_err(bad.view_of(), 1024 * 1024, .ChecksumMismatch)
+
+    for cut in 1u64..=4 {
+        let len = framed.len() - cut
+        expect_zlib_err(framed.view_of()[0..len], 1024 * 1024, .Truncated)
+    }
+}
+
+test "strict byte flips stay bounded and deterministic" {
+    let data = test_english()
+    let raw = deflate(data.view_of(), .Default)
+    let flips: [u8; 2] = [0x01, 0x80]
+    for i in 0u64..raw.len() {
+        for flip in flips {
+            let corrupted = raw.clone()
+            corrupted[i] = corrupted[i] ^ flip
+            let r1 = try { inflate(corrupted.view_of(), 1024 * 1024)? }
+            if r1 is .Ok(out1) {
+                assert out1.len() <= 1024 * 1024
+                let out2 = inflate(corrupted.view_of(), 1024 * 1024)?
+                assert out2.len() == out1.len()
+            }
+        }
+    }
+}
+
+test "strict raw and zlib prefixes error or decode exact" {
+    let data = test_abc_repeat()
+    let dv = data.view_of()
+    let raw = deflate(dv, .Default)
+    let rv = raw.view_of()
+    let raw_errors: u64 = 0
+    for cut in 0u64..rv.len() {
+        let r = try { inflate(rv[0..cut], 1024 * 1024)? }
+        match r {
+            .Ok(out) => assert_bytes_eq(out.view_of(), dv),
+            .Err(_) => raw_errors += 1,
+        }
+    }
+    assert raw_errors >= rv.len() - 1
+
+    let framed = zlib_compress(dv, .Default)
+    let fv = framed.view_of()
+    for cut in 0u64..fv.len() {
+        let r = try { zlib_decompress(fv[0..cut], 1024 * 1024)? }
+        assert r.is_err()
+    }
+}
+
+test "strict max_output caps output and defeats bomb" {
+    let data = test_patterned(100000)
+    let dv = data.view_of()
+    let raw = deflate(dv, .Default)
+    expect_inflate_err(raw.view_of(), 99999, .OutputTooLarge)
+    let exact = inflate(raw.view_of(), 100000)?
+    assert_bytes_eq(exact.view_of(), dv)
+
+    let bomb_str = test_zero_bomb_hex()
+    let bomb = test_hex(bomb_str)
+    assert bomb.len() == 820
+    expect_zlib_err(bomb.view_of(), 10, .OutputTooLarge)
+
+    // Zero cap succeeds for empty stream and rejects any non-empty stream.
+    let empty_raw = deflate(b"", .Default)
+    assert inflate(empty_raw.view_of(), 0)?.len() == 0
+    let empty_zlib = zlib_compress(b"", .Default)
+    assert zlib_decompress(empty_zlib.view_of(), 0)?.len() == 0
+    let one_raw = deflate(b"x", .Default)
+    expect_inflate_err(one_raw.view_of(), 0, .OutputTooLarge)
+    // Huge max_output must not overflow initial capacity math.
+    assert inflate(empty_raw.view_of(), std.u64.MAX)?.len() == 0
+    let one_ok = inflate(one_raw.view_of(), std.u64.MAX)?
+    assert_bytes_eq(one_ok.view_of(), b"x")
+    // Speculative initial allocation stays capped at MAX_INITIAL_GUESS (16 MiB).
+    assert initial_inflate_cap(20 * 1024 * 1024, DEFAULT_MAX_OUTPUT) == MAX_INITIAL_GUESS
+    assert initial_inflate_cap(std.u64.MAX, DEFAULT_MAX_OUTPUT) == MAX_INITIAL_GUESS
+    assert initial_inflate_cap(10, 0) == 0
+    assert initial_inflate_cap(10, std.u64.MAX) == 94
+}
+
+test "bit reader and writer roundtrip and truncation" {
+    let w = bw_with_capacity(8)
+    bw_write(mut w, 1u32, 1u32)
+    bw_write(mut w, 5u32, 3u32)
+    bw_write(mut w, 0xFFFFu32, 16u32)
+    bw_write(mut w, 0u32, 5u32)
+    bw_write(mut w, 0x1FFFu32, 13u32)
+    let bytes = std.bytes.Bytes.into_vec(bw_finish_bytes(move w))
+    let r = br_new()
+    let bv = bytes.view_of()
+    assert br_read(mut r, bv, 1u32)? == 1u32
+    assert br_read(mut r, bv, 3u32)? == 5u32
+    assert br_read(mut r, bv, 16u32)? == 0xFFFFu32
+    assert br_read(mut r, bv, 5u32)? == 0u32
+    assert br_read(mut r, bv, 13u32)? == 0x1FFFu32
+
+    let short_buf: [u8; 1] = [0xF0]
+    let r2 = br_new()
+    let res = try { br_read(mut r2, short_buf, 9u32)? }
+    match res {
+        .Err(e) => assert e == .Truncated,
+        .Ok(_) => assert false,
+    }
+    assert br_read(mut r2, short_buf, 4u32)? == 0u32
+}
+
+test "huffman decode table edge cases and package merge" {
+    let scratch = huff_build_scratch_new()
+    let tbl = decode_table_new()
+
+    // Single distance code decodes 0 for bit 0 and rejects bit 1.
+    let single: [u8; 1] = [1]
+    build_decode_table_into(single, 15u8, .AllowSingleOrEmpty, mut tbl, mut scratch)?
+    let zbuf: [u8; 2] = [0x00, 0x00]
+    let obuf: [u8; 2] = [0x01, 0x00]
+    let r0 = br_new()
+    assert decode_symbol(tbl, mut r0, zbuf)? == 0u16
+    let r1 = br_new()
+    let bad1 = try { decode_symbol(tbl, mut r1, obuf)? }
+    match bad1 {
+        .Err(e) => assert e == .InvalidCode,
+        .Ok(_) => assert false,
+    }
+
+    // Empty distance tree is allowed in header but unusable when decoded.
+    let empty_d: [u8; 3] = [0, 0, 0]
+    build_decode_table_into(empty_d, 15u8, .AllowSingleOrEmpty, mut tbl, mut scratch)?
+    let r2 = br_new()
+    let bad2 = try { decode_symbol(tbl, mut r2, zbuf)? }
+    match bad2 {
+        .Err(e) => assert e == .InvalidCode,
+        .Ok(_) => assert false,
+    }
+
+    // Empty litlen tree, oversubscribed tree, and incomplete >1-bit tree are rejected.
+    let bad_empty = try { build_decode_table_into(empty_d, 15u8, .AllowSingle, mut tbl, mut scratch)? }
+    assert bad_empty is .Err(.InvalidCode)
+    let oversub: [u8; 3] = [1, 1, 1]
+    let bad_over = try { build_decode_table_into(oversub, 15u8, .Forbid, mut tbl, mut scratch)? }
+    assert bad_over is .Err(.InvalidCode)
+    let incomp2: [u8; 2] = [2, 2]
+    let bad_inc = try { build_decode_table_into(incomp2, 15u8, .AllowSingle, mut tbl, mut scratch)? }
+    assert bad_inc is .Err(.InvalidCode)
+
+    // Flat-arena package-merge respects max_len=15 and satisfies Kraft equality on Fibonacci weights.
+    let freqs = Vec.with_capacity(286)
+    let a: u32 = 1
+    let b: u32 = 1
+    for _ in 0u64..286 {
+        freqs.push(a)
+        let next = std.u32.saturating_add(a, b)
+        a = b
+        b = next
+    }
+    let pm = pm_arena_new()
+    let lens = Vec.with_capacity(286)
+    package_merge_into(freqs.view_of(), 15u8, mut lens, mut pm)
+    let max_l: u8 = 0
+    for i in 0u64..lens.len() {
+        assert lens[i] <= 15u8
+        if lens[i] > max_l {
+            max_l = lens[i]
+        }
+    }
+    let kraft: u64 = 0
+    for i in 0u64..lens.len() {
+        if lens[i] > 0u8 {
+            kraft += 1u64 << (max_l - lens[i]).to_u64()
+        }
+    }
+    assert kraft == (1u64 << max_l.to_u64())
+
+    // Small cases and canonical fixed codes.
+    let small4: [u32; 4] = [1, 1, 1, 1]
+    package_merge_into(small4, 2u8, mut lens, mut pm)
+    for i in 0u64..4 {
+        assert lens[i] == 2u8
+    }
+    let small3: [u32; 3] = [1, 1, 2]
+    package_merge_into(small3, 15u8, mut lens, mut pm)
+    lens.sort()
+    assert lens[0] == 1u8 && lens[1] == 2u8 && lens[2] == 2u8
+    let fixed_lens = Vec.filled(288, 8u8)
+    for i in 144u64..256 {
+        fixed_lens[i] = 9u8
+    }
+    for i in 256u64..280 {
+        fixed_lens[i] = 7u8
+    }
+    let codes = Vec.with_capacity(288)
+    canonical_codes_into(fixed_lens.view_of(), mut codes, mut scratch.counts, mut scratch.next_code)
+    assert codes[256] == 0u16
+    assert codes[0] == 0x30u16
+    assert codes[280] == 0xC0u16
+}
+
+test "error show messages and default max output match contract" {
+    assert std.text.show(Error.Truncated) == "truncated DEFLATE stream"
+    assert std.text.show(Error.InvalidBlockType) == "invalid DEFLATE block type"
+    assert std.text.show(Error.InvalidStoredLength) == "invalid stored block length"
+    assert std.text.show(Error.InvalidZlibHeader) == "invalid zlib header"
+    assert std.text.show(Error.UnsupportedZlibHeader) == "unsupported zlib header (preset dictionary)"
+    assert std.text.show(Error.InvalidCode) == "invalid Huffman code or symbol"
+    assert std.text.show(Error.InvalidDistanceTooFar) == "match distance beyond produced output"
+    assert std.text.show(Error.OutputTooLarge) == "output exceeds the caller's limit"
+    assert std.text.show(Error.ChecksumMismatch) == "Adler-32 checksum mismatch"
+    assert DEFAULT_MAX_OUTPUT == 64 * 1024 * 1024
+}
+
+test "strict rejects invalid hlit and fixed reserved symbols" {
+    // BFINAL=1, BTYPE=2, HLIT=30 (287 > 286).
+    let w1 = bw_with_capacity(8)
+    bw_write(mut w1, 1u32, 1u32)
+    bw_write(mut w1, 2u32, 2u32)
+    bw_write(mut w1, 30u32, 5u32)
+    bw_write(mut w1, 0u32, 5u32)
+    bw_write(mut w1, 0u32, 4u32)
+    let b1 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w1))
+    expect_inflate_err(b1.view_of(), 1024, .InvalidCode)
+
+    // Fixed block emitting reserved litlen symbol 286 (8-bit code 11000110 MSB-first).
+    let w2 = bw_with_capacity(8)
+    bw_write(mut w2, 1u32, 1u32)
+    bw_write(mut w2, 1u32, 2u32)
+    bw_write(mut w2, reverse_bits(0xC6u16, 8u8).to_u32(), 8u32)
+    let b2 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w2))
+    expect_inflate_err(b2.view_of(), 1024, .InvalidCode)
+
+    // Fixed block: literal 'a', length 3 (sym 257), reserved dist 30 (5-bit code 11110).
+    let w3 = bw_with_capacity(8)
+    bw_write(mut w3, 1u32, 1u32)
+    bw_write(mut w3, 1u32, 2u32)
+    bw_write(mut w3, reverse_bits(0x30u16 + 97u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w3, reverse_bits(1u16, 7u8).to_u32(), 7u32)
+    bw_write(mut w3, reverse_bits(30u16, 5u8).to_u32(), 5u32)
+    let b3 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w3))
+    expect_inflate_err(b3.view_of(), 1024, .InvalidCode)
+}
+
+priv fn write_cl_header_4sym(mut w: BitWriter) {
+    // BFINAL=1, BTYPE=2, HLIT=0 (257), HDIST=0 (1), HCLEN=14 (18 codes covering 16, 17, 18, 1).
+    bw_write(mut w, 1u32, 1u32)
+    bw_write(mut w, 2u32, 2u32)
+    bw_write(mut w, 0u32, 5u32)
+    bw_write(mut w, 0u32, 5u32)
+    bw_write(mut w, 14u32, 4u32)
+    // CODE_LENGTH_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1]
+    for i in 0u64..18 {
+        let len: u32 = if i == 0 || i == 1 || i == 2 || i == 17 { 2u32 } else { 0u32 }
+        bw_write(mut w, len, 3u32)
+    }
+}
+
+test "strict rejects dynamic missing eob and repeat overruns" {
+    // Missing EOB: cl[1]=1 (code 0), cl[18]=1 (code 1); litlen[0]=1, litlen[1..256]=0, dist[0]=0.
+    let w_eob = bw_with_capacity(16)
+    bw_write(mut w_eob, 1u32, 1u32)
+    bw_write(mut w_eob, 2u32, 2u32)
+    bw_write(mut w_eob, 0u32, 5u32)
+    bw_write(mut w_eob, 0u32, 5u32)
+    bw_write(mut w_eob, 14u32, 4u32)
+    for i in 0u64..18 {
+        let len: u32 = if i == 2 || i == 17 { 1u32 } else { 0u32 }
+        bw_write(mut w_eob, len, 3u32)
+    }
+    bw_write(mut w_eob, 0u32, 1u32)
+    bw_write(mut w_eob, 1u32, 1u32)
+    bw_write(mut w_eob, 127u32, 7u32)
+    bw_write(mut w_eob, 1u32, 1u32)
+    bw_write(mut w_eob, 108u32, 7u32)
+    let b_eob = std.bytes.Bytes.into_vec(bw_finish_bytes(move w_eob))
+    expect_inflate_err(b_eob.view_of(), 1024, .InvalidCode)
+
+    // Repeat codes in 4-sym tree: sym 1 -> 00, sym 16 -> 01, sym 17 -> 10, sym 18 -> 11.
+    let c1 = reverse_bits(0u16, 2u8).to_u32()
+    let c16 = reverse_bits(1u16, 2u8).to_u32()
+    let c17 = reverse_bits(2u16, 2u8).to_u32()
+    let c18 = reverse_bits(3u16, 2u8).to_u32()
+
+    // Repeat 16 overrun past total (258).
+    let w16 = bw_with_capacity(16)
+    write_cl_header_4sym(mut w16)
+    bw_write(mut w16, c1, 2u32)
+    bw_write(mut w16, c18, 2u32)
+    bw_write(mut w16, 127u32, 7u32)
+    bw_write(mut w16, c18, 2u32)
+    bw_write(mut w16, 107u32, 7u32)
+    bw_write(mut w16, c16, 2u32)
+    bw_write(mut w16, 0u32, 2u32)
+    let b16 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w16))
+    expect_inflate_err(b16.view_of(), 1024, .InvalidCode)
+
+    // Repeat 17 overrun past total (258).
+    let w17 = bw_with_capacity(16)
+    write_cl_header_4sym(mut w17)
+    bw_write(mut w17, c18, 2u32)
+    bw_write(mut w17, 127u32, 7u32)
+    bw_write(mut w17, c18, 2u32)
+    bw_write(mut w17, 108u32, 7u32)
+    bw_write(mut w17, c17, 2u32)
+    bw_write(mut w17, 0u32, 3u32)
+    let b17 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w17))
+    expect_inflate_err(b17.view_of(), 1024, .InvalidCode)
+
+    // Repeat 18 overrun past total (258).
+    let w18 = bw_with_capacity(16)
+    write_cl_header_4sym(mut w18)
+    bw_write(mut w18, c18, 2u32)
+    bw_write(mut w18, 127u32, 7u32)
+    bw_write(mut w18, c18, 2u32)
+    bw_write(mut w18, 108u32, 7u32)
+    bw_write(mut w18, c18, 2u32)
+    bw_write(mut w18, 0u32, 7u32)
+    let b18 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w18))
+    expect_inflate_err(b18.view_of(), 1024, .InvalidCode)
+}
+
+test "strict stored non-zero padding bits and multi-byte overlapping rle" {
+    // BFINAL=1, BTYPE=0, padding bits 11111 -> 0xF9; LEN=2, NLEN=0xFFFD, "OK".
+    let padded = test_hex("f90200fdff4f4b")
+    let out_pad = inflate(padded.view_of(), 16)?
+    assert_bytes_eq(out_pad.view_of(), b"OK")
+
+    // Fixed block: "ab" + (len=10, dist=2) + EOB -> "abababababab".
+    let w2 = bw_with_capacity(16)
+    bw_write(mut w2, 1u32, 1u32)
+    bw_write(mut w2, 1u32, 2u32)
+    bw_write(mut w2, reverse_bits(0x30u16 + 97u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w2, reverse_bits(0x30u16 + 98u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w2, reverse_bits(8u16, 7u8).to_u32(), 7u32)
+    bw_write(mut w2, reverse_bits(1u16, 5u8).to_u32(), 5u32)
+    bw_write(mut w2, 0u32, 7u32)
+    let b2 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w2))
+    let out2 = inflate(b2.view_of(), 64)?
+    assert_bytes_eq(out2.view_of(), b"abababababab")
+
+    // Fixed block: "xyz" + (len=19, dist=3) + EOB -> 22-byte repeating "xyz".
+    let w3 = bw_with_capacity(16)
+    bw_write(mut w3, 1u32, 1u32)
+    bw_write(mut w3, 1u32, 2u32)
+    bw_write(mut w3, reverse_bits(0x30u16 + 120u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w3, reverse_bits(0x30u16 + 121u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w3, reverse_bits(0x30u16 + 122u16, 8u8).to_u32(), 8u32)
+    bw_write(mut w3, reverse_bits(13u16, 7u8).to_u32(), 7u32)
+    bw_write(mut w3, 0u32, 2u32)
+    bw_write(mut w3, reverse_bits(2u16, 5u8).to_u32(), 5u32)
+    bw_write(mut w3, 0u32, 7u32)
+    let b3 = std.bytes.Bytes.into_vec(bw_finish_bytes(move w3))
+    let out3 = inflate(b3.view_of(), 64)?
+    assert_bytes_eq(out3.view_of(), b"xyzxyzxyzxyzxyzxyzxyzx")
+}

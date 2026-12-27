@@ -1,0 +1,139 @@
+namespace fc.deflate
+
+priv fn check_named_corpus(data: [u8]) fails { Error } {
+    let levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    for level in levels {
+        let raw = deflate(data, level)
+        let dec = inflate(raw.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(dec.view_of(), data)
+        let framed = zlib_compress(data, level)
+        let zdec = zlib_decompress(framed.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(zdec.view_of(), data)
+    }
+}
+
+test "roundtrip named corpora" {
+    check_named_corpus(b"")?
+    check_named_corpus(b"a")?
+    check_named_corpus(b"123456789")?
+    let abc = test_abc_repeat()
+    check_named_corpus(abc.view_of())?
+    let eng = test_english()
+    check_named_corpus(eng.view_of())?
+    let rnd = test_random_block()
+    check_named_corpus(rnd.view_of())?
+    let png = test_png_like()
+    check_named_corpus(png.view_of())?
+}
+
+test "roundtrip size sweep" {
+    let sizes: [u64; 9] = [0, 1, 2, 3, 255, 65535, 65536, 102400, 1048576]
+    let levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    for size in sizes {
+        let data = test_patterned(size)
+        let dv = data.view_of()
+        for level in levels {
+            let raw = deflate(dv, level)
+            let dec = inflate(raw.view_of(), DEFAULT_MAX_OUTPUT)?
+            assert_bytes_eq(dec.view_of(), dv)
+            let framed = zlib_compress(dv, level)
+            let zdec = zlib_decompress(framed.view_of(), DEFAULT_MAX_OUTPUT)?
+            assert_bytes_eq(zdec.view_of(), dv)
+        }
+    }
+}
+
+test "roundtrip incompressible falls back to stored" {
+    let sizes: [u64; 5] = [1, 1000, 65535, 65536, 200000]
+    let levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    for size in sizes {
+        let data = test_xorshift(0xDEAD_BEEF, size)
+        let dv = data.view_of()
+        for level in levels {
+            let raw = deflate(dv, level)
+            let dec = inflate(raw.view_of(), DEFAULT_MAX_OUTPUT)?
+            assert_bytes_eq(dec.view_of(), dv)
+            let max_allowed = size + size / 1000 + 16
+            assert raw.len() <= max_allowed
+        }
+    }
+}
+
+test "stored output length is exact" {
+    let sizes: [u64; 5] = [0, 1, 65535, 65536, 100000]
+    for size in sizes {
+        let data = test_patterned(size)
+        let raw = deflate(data.view_of(), .Stored)
+        let blocks: u64 = if size == 0 { 1 } else { (size + 65534) / 65535 }
+        assert raw.len() == size + 5 * blocks
+    }
+    let e_stored = deflate(b"", .Stored)
+    let expect_stored = test_hex("010000ffff")
+    assert_bytes_eq(e_stored.view_of(), expect_stored.view_of())
+    let levels: [Compression; 3] = [.Fast, .Default, .Best]
+    let expect_fixed = test_hex("0300")
+    for level in levels {
+        let e = deflate(b"", level)
+        assert_bytes_eq(e.view_of(), expect_fixed.view_of())
+    }
+}
+
+priv fn check_ratio_bar(source: str, name: str, data: [u8]) {
+    let fast = deflate(data, .Fast)
+    let def = deflate(data, .Default)
+    let best = deflate(data, .Best)
+    let .Some(py1) = test_oracle_size(source, name, "1") else {
+        assert false
+        return
+    }
+    let .Some(py6) = test_oracle_size(source, name, "6") else {
+        assert false
+        return
+    }
+    let .Some(py9) = test_oracle_size(source, name, "9") else {
+        assert false
+        return
+    }
+    assert fast.len() * 100 <= py1 * 125
+    assert def.len() * 100 <= py6 * 110
+    assert best.len() * 100 <= py9 * 108
+    assert best.len() * 100 <= def.len() * 101
+}
+
+test "ratio bars against python zlib oracle" {
+    provide { std.sys.SystemFs } {
+        let source = test_load_oracle()?
+        let eng = test_english()
+        check_ratio_bar(source, "english", eng.view_of())
+        let abc = test_abc_repeat()
+        check_ratio_bar(source, "abc_repeat", abc.view_of())
+        let png = test_png_like()
+        check_ratio_bar(source, "png_like", png.view_of())
+    }
+}
+
+test "fast ratio regression word_text and patterned_64k" {
+    let words = test_word_text()
+    let fast_words = deflate(words.view_of(), .Fast)
+    let dec_words = inflate(fast_words.view_of(), DEFAULT_MAX_OUTPUT)?
+    assert_bytes_eq(dec_words.view_of(), words.view_of())
+    assert fast_words.len() * 100 <= 16407u64 * 125
+
+    let pat = test_patterned(64 * 1024)
+    let fast_pat = deflate(pat.view_of(), .Fast)
+    let dec_pat = inflate(fast_pat.view_of(), DEFAULT_MAX_OUTPUT)?
+    assert_bytes_eq(dec_pat.view_of(), pat.view_of())
+    assert fast_pat.len() * 100 <= 8953u64 * 125
+}
+
+test "zlib header flevel matches compression level" {
+    let data = test_english()
+    let z_stored = zlib_compress(data.view_of(), .Stored)
+    let z_fast = zlib_compress(data.view_of(), .Fast)
+    let z_def = zlib_compress(data.view_of(), .Default)
+    let z_best = zlib_compress(data.view_of(), .Best)
+    assert z_stored[0] == 0x78 && (z_stored[1] >> 6) == 0
+    assert z_fast[0] == 0x78 && (z_fast[1] >> 6) == 0
+    assert z_def[0] == 0x78 && z_def[1] == 0x9C
+    assert z_best[0] == 0x78 && (z_best[1] >> 6) == 3
+}

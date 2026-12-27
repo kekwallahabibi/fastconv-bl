@@ -1,0 +1,218 @@
+namespace fc.deflate
+
+/// Fail with OutputTooLarge when appending `needed` bytes past `produced` would exceed `max_output`.
+priv fn check_output(max_output: u64, produced: u64, needed: u64) fails { Error } {
+    if produced > max_output || needed > max_output - produced {
+        fail .OutputTooLarge
+    }
+}
+
+/// Cap on the speculative initial output allocation so huge corrupt inputs
+/// never pre-allocate unboundedly before decompression proves the size.
+priv const MAX_INITIAL_GUESS: u64 = 16 * 1024 * 1024
+
+/// Safe initial output pre-allocation for inflate, capped by `MAX_INITIAL_GUESS` and `max_output` without overflow.
+priv fn initial_inflate_cap(input_len: u64, max_output: u64) -> u64 {
+    let scaled = std.u64.saturating_mul(input_len, 3)
+    let guess = std.u64.saturating_add(scaled, 64)
+    let capped_guess = std.num.min(guess, MAX_INITIAL_GUESS)
+    std.num.min(capped_guess, max_output)
+}
+
+/// Low `count` bits mask for `count <= 64`.
+priv fn bit_mask64(count: u32) -> u64 {
+    if count >= 64 {
+        std.u64.MAX
+    } else {
+        (1u64 << count.to_u64()) - 1
+    }
+}
+
+/// LSB-first 64-bit accumulator bit reader with multi-byte little-endian refill.
+@derive(Copy)
+priv struct BitReader {
+    priv pos: u64
+    priv acc: u64
+    priv nbits: u32
+}
+
+/// Construct a fresh BitReader positioned at byte 0.
+priv fn br_new() -> BitReader {
+    BitReader { pos: 0, acc: 0, nbits: 0 }
+}
+
+/// Refill the accumulator using 8-byte and 4-byte LE loads when available, then byte tail.
+priv fn br_refill(mut r: BitReader, data: [u8]) {
+    let rem = data.len() - r.pos
+    if r.nbits == 0 && rem >= 8 {
+        r.acc = std.bytes.load_u64_le(data, r.pos)
+        r.pos += 8
+        r.nbits = 64
+        return
+    }
+    if r.nbits <= 32 && data.len() - r.pos >= 4 {
+        let word = std.bytes.load_u32_le(data, r.pos).to_u64()
+        r.acc = r.acc | (word << r.nbits.to_u64())
+        r.pos += 4
+        r.nbits += 32
+    }
+    while (r.nbits <= 56 && r.pos < data.len()) {
+        let b = data[r.pos].to_u64()
+        r.acc = r.acc | (b << r.nbits.to_u64())
+        r.pos += 1
+        r.nbits += 8
+    }
+}
+
+/// Drop `count` buffered bits (`count <= r.nbits`).
+priv fn br_consume(mut r: BitReader, count: u32) {
+    if count >= 64 {
+        r.acc = 0
+    } else {
+        r.acc = r.acc >> count.to_u64()
+    }
+    r.nbits -= count
+}
+
+/// Peek up to `count` bits (`count <= 32`), returning `(value, available_bits)`.
+priv fn br_peek_upto(mut r: BitReader, data: [u8], count: u32) -> (u32, u32) {
+    if r.nbits < count {
+        br_refill(mut r, data)
+    }
+    let val = (r.acc & bit_mask64(count)).to_u32()
+    let avail = if r.nbits < count { r.nbits } else { count }
+    (val, avail)
+}
+
+/// Read exactly `count` bits (`count <= 32`), or fail with Truncated.
+priv fn br_read(mut r: BitReader, data: [u8], count: u32) -> u32 fails { Error } {
+    if count == 0 {
+        return 0
+    }
+    if r.nbits < count {
+        br_refill(mut r, data)
+        if r.nbits < count {
+            fail .Truncated
+        }
+    }
+    let val = (r.acc & bit_mask64(count)).to_u32()
+    br_consume(mut r, count)
+    val
+}
+
+/// Discard bits up to the next byte boundary.
+priv fn br_align_to_byte(mut r: BitReader) {
+    let drop = r.nbits & 7
+    if drop > 0 {
+        br_consume(mut r, drop)
+    }
+}
+
+/// Number of whole input bytes logically consumed (excluding eagerly buffered whole bytes).
+priv fn br_bytes_consumed(r: BitReader) -> u64 {
+    r.pos - (r.nbits >> 3).to_u64()
+}
+
+/// Copy `len` byte-aligned stored-block bytes into `out`, enforcing `max_output` up front.
+priv fn br_copy_aligned_bytes(
+    mut r: BitReader,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    len: u64,
+    max_output: u64,
+) fails { Error } {
+    check_output(max_output, out.len(), len)?
+    let remaining = len
+    while (remaining > 0 && r.nbits >= 8) {
+        out.push_byte((r.acc & 0xFF).to_u8())
+        br_consume(mut r, 8)
+        remaining -= 1
+    }
+    let avail = data.len() - r.pos
+    let take = std.num.min(remaining, avail)
+    if take > 0 {
+        out.push_bytes(data[r.pos..(r.pos + take)])
+        r.pos += take
+        remaining -= take
+    }
+    if remaining > 0 {
+        fail .Truncated
+    }
+}
+
+/// LSB-first 64-bit accumulator bit writer flushing 32-bit LE words into a single Bytes buffer.
+priv struct BitWriter {
+    priv out: std.bytes.Bytes
+    priv acc: u64
+    priv nbits: u32
+}
+
+/// Construct a BitWriter with pre-reserved backing capacity.
+priv fn bw_with_capacity(capacity: u64) -> BitWriter {
+    BitWriter {
+        out: std.bytes.Bytes.with_capacity(capacity),
+        acc: 0,
+        nbits: 0,
+    }
+}
+
+/// Flush buffered whole 32-bit words so `w.nbits < 32` holds before a 32-bit append.
+priv fn bw_flush_word(mut w: BitWriter) {
+    if w.nbits >= 32 {
+        w.out.push_u32_le((w.acc & 0xFFFF_FFFF).to_u32())
+        w.acc = w.acc >> 32
+        w.nbits -= 32
+    }
+}
+
+/// Append the low `count` bits of `value` (`count <= 32`), LSB first.
+priv fn bw_write(mut w: BitWriter, value: u32, count: u32) {
+    if count == 0 {
+        return
+    }
+    // Keep w.nbits <= 31 so shifting up to 32 new bits never drops high bits in the u64 accumulator.
+    bw_flush_word(mut w)
+    w.acc = w.acc | (value.to_u64() << w.nbits.to_u64())
+    w.nbits += count
+    bw_flush_word(mut w)
+}
+
+/// Flush all whole buffered bytes to the backing Bytes buffer.
+priv fn bw_flush_bytes(mut w: BitWriter) {
+    bw_flush_word(mut w)
+    while (w.nbits >= 8) {
+        w.out.push_byte((w.acc & 0xFF).to_u8())
+        w.acc = w.acc >> 8
+        w.nbits -= 8
+    }
+}
+
+/// Append a byte-aligned slice after flushing buffered bytes.
+priv fn bw_write_aligned_bytes(mut w: BitWriter, bytes: [u8]) {
+    bw_flush_bytes(mut w)
+    if bytes.len() > 0 {
+        w.out.push_bytes(bytes)
+    }
+}
+
+/// Pad with zero bits up to the next byte boundary.
+priv fn bw_align_to_byte(mut w: BitWriter) {
+    let pad = (8 - (w.nbits & 7)) & 7
+    if pad > 0 {
+        bw_write(mut w, 0, pad)
+    }
+}
+
+/// Total number of bits written so far, including pending partial bits.
+priv fn bw_bit_len(w: BitWriter) -> u64 {
+    w.out.len() * 8 + w.nbits.to_u64()
+}
+
+/// Flush any final partial byte (zero-padded) and return the backing Bytes buffer.
+priv fn bw_finish_bytes(move w: BitWriter) -> std.bytes.Bytes {
+    bw_flush_bytes(mut w)
+    if w.nbits > 0 {
+        w.out.push_byte((w.acc & 0xFF).to_u8())
+    }
+    w.out
+}

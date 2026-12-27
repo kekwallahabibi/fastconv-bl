@@ -1,0 +1,94 @@
+namespace fc.deflate
+
+/// Default output cap for decompression callers: 64 MiB.
+pub const DEFAULT_MAX_OUTPUT: u64 = 64 * 1024 * 1024
+
+/// Errors produced by DEFLATE/zlib decompression.
+@derive(Eq, Copy)
+pub enum Error {
+    /// Input ended before the final block, mid-symbol, or before the zlib trailer.
+    Truncated,
+    /// A block header used the reserved block type 3.
+    InvalidBlockType,
+    /// A stored block's LEN/NLEN pair was not one's complement.
+    InvalidStoredLength,
+    /// The zlib header was not CM == 8, CINFO <= 7, or FCHECK valid.
+    InvalidZlibHeader,
+    /// The zlib header set FDICT (preset dictionary is not supported).
+    UnsupportedZlibHeader,
+    /// Oversubscribed or invalid Huffman tree, invalid symbol, invalid repeat, or trailing zlib data.
+    InvalidCode,
+    /// A match distance exceeded the number of bytes produced so far.
+    InvalidDistanceTooFar,
+    /// The output would exceed the caller's max_output cap.
+    OutputTooLarge,
+    /// The zlib Adler-32 trailer did not match the uncompressed data.
+    ChecksumMismatch,
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        let msg = match x {
+            .Truncated => "truncated DEFLATE stream",
+            .InvalidBlockType => "invalid DEFLATE block type",
+            .InvalidStoredLength => "invalid stored block length",
+            .InvalidZlibHeader => "invalid zlib header",
+            .UnsupportedZlibHeader => "unsupported zlib header (preset dictionary)",
+            .InvalidCode => "invalid Huffman code or symbol",
+            .InvalidDistanceTooFar => "match distance beyond produced output",
+            .OutputTooLarge => "output exceeds the caller's limit",
+            .ChecksumMismatch => "Adler-32 checksum mismatch",
+        }
+        s.push(msg)
+    }
+}
+
+/// Compression effort for deflate and zlib_compress.
+@derive(Eq, Show, Copy)
+pub enum Compression {
+    /// Stored (uncompressed) blocks only.
+    Stored,
+    /// Greedy matching with a short hash chain; cheapest of stored, fixed, or dynamic block.
+    Fast,
+    /// Lazy matching with a moderate hash chain; cheapest of stored, fixed, or dynamic block.
+    Default,
+    /// Lazy matching with an exhaustive hash chain; cheapest of stored, fixed, or dynamic block.
+    Best,
+}
+
+/// Maximum code length allowed for literal/length and distance Huffman trees (RFC 1951).
+priv const MAX_CODE_BITS: u8 = 15
+
+/// Largest literal/length alphabet RFC 1951 defines.
+priv const MAX_LITLEN_SYMS: u64 = 286
+
+/// Largest distance alphabet a dynamic header may declare (entries 30 and 31 remain reserved).
+priv const MAX_DIST_HEADER: u64 = 32
+
+/// Base match lengths for literal/length symbols 257..=285 (RFC 1951 section 3.2.5).
+priv const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+]
+
+/// Extra bits for literal/length symbols 257..=285.
+priv const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+
+/// Base match distances for distance symbols 0..=29 (RFC 1951 section 3.2.5).
+priv const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+
+/// Extra bits for distance symbols 0..=29.
+priv const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+]
+
+/// Order in which dynamic-block code-length code lengths are transmitted (RFC 1951 section 3.2.7).
+priv const CODE_LENGTH_ORDER: [u64; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]
