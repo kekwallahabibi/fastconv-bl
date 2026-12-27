@@ -22,27 +22,6 @@ priv fn assert_close_rgb(actual: [u8], base: u64, er: u8, eg: u8, eb: u8, tol: u
     assert abs_diff_u8(actual[base + 2], eb) <= tol
 }
 
-priv fn is_format_err(err: Error) -> bool {
-    match err {
-        .Format(_) => true,
-        _ => false,
-    }
-}
-
-priv fn is_limit_err(err: Error) -> bool {
-    match err {
-        .Limit(_) => true,
-        _ => false,
-    }
-}
-
-priv fn is_unsupported_err(err: Error) -> bool {
-    match err {
-        .Unsupported(_) => true,
-        _ => false,
-    }
-}
-
 priv fn contains_bytes(data: [u8], b0: u8, b1: u8) -> bool {
     if data.len() < 2 {
         return false
@@ -549,7 +528,7 @@ test "huffman 8bit lut and 16bit canonical fallback with stuffing and exact roll
     // Next decode hits marker -> strict rejects truncated.
     let trunc_failed = false
     let _ = huff_decode(table, mut r3, tail_stream.view_of()) catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("truncated entropy data")
         trunc_failed = true
         0u8
     } }
@@ -560,7 +539,7 @@ test "huffman 8bit lut and 16bit canonical fallback with stuffing and exact roll
     let r_strict = new_bit_reader(0, true)
     let bad_failed = false
     let _ = huff_decode(table, mut r_strict, bad_stream.view_of()) catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("invalid Huffman code")
         bad_failed = true
         0u8
     } }
@@ -623,7 +602,7 @@ test "progressive restart rejects wrong rst marker in strict mode" {
     let failed = false
     let empty_px: Vec<u8> = []
     let _ = dec.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("restart marker out of sequence")
         failed = true
         empty_px
     } }
@@ -757,6 +736,26 @@ test "grayscale rgb cmyk and ycck colour paths" {
     let pycck = dycck.decode()?
     assert_close_rgb(pycck.view_of(), 0, 255, 0, 0, 4)
 
+    // Neutral YCCK APP14 transform 2 [128,128,128,255] converts raw YCbCr before inversion -> (127,127,127).
+    let ycck_neutral: Vec<u8> = [128, 128, 128, 255]
+    let jycck_n = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), ycck_neutral.view_of(), .Some(2), 0, true)
+    let dycck_n = JpegDecoder.new(jycck_n.clone())
+    let pycck_n = dycck_n.decode()?
+    assert pycck_n[0] == 127 && pycck_n[1] == 127 && pycck_n[2] == 127
+
+    // YCCK .Luma includes K channel (derived from resulting RGB, not raw Y).
+    let dycck_nl = JpegDecoder.new_with_options(move jycck_n, DecoderOptions.default().set_out_colorspace(.Luma))
+    let pycck_nl = dycck_nl.decode()?
+    assert pycck_nl[0] == 127
+    let ycck_black: Vec<u8> = [128, 128, 128, 0]
+    let jycck_k0 = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), ycck_black.view_of(), .Some(2), 0, true)
+    let dycck_k0 = JpegDecoder.new(jycck_k0.clone())
+    let pycck_k0 = dycck_k0.decode()?
+    assert pycck_k0[0] == 0 && pycck_k0[1] == 0 && pycck_k0[2] == 0
+    let dycck_k0l = JpegDecoder.new_with_options(move jycck_k0, DecoderOptions.default().set_out_colorspace(.Luma))
+    let pycck_k0l = dycck_k0l.decode()?
+    assert pycck_k0l[0] == 0
+
     // Explicit Y,C,C,K component ids have duplicate 'C', so SOF validation rejects them cleanly.
     let ycck_ids: Vec<u8> = ['Y', 'C', 'C', 'K']
     let ycck_plain: Vec<u8> = [76, 85, 255, 0]
@@ -764,7 +763,7 @@ test "grayscale rgb cmyk and ycck colour paths" {
     let dycck_ids = JpegDecoder.new(move jycck_ids)
     let dup_ycck = false
     dycck_ids.decode_headers() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("duplicate component id in SOF")
         dup_ycck = true
     } }
     assert dup_ycck
@@ -792,7 +791,7 @@ test "baseline restart markers wrap past rst7 and strict validates them" {
     let bad_hit = false
     let empty_px: Vec<u8> = []
     let _ = d_bad.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("restart marker out of sequence")
         bad_hit = true
         empty_px
     } }
@@ -810,7 +809,7 @@ test "baseline restart markers wrap past rst7 and strict validates them" {
     let miss_hit = false
     let empty_px2: Vec<u8> = []
     let _ = d_miss.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("missing restart marker")
         miss_hit = true
         empty_px2
     } }
@@ -845,7 +844,7 @@ test "limits caps and unsupported output colorspaces" {
     let d_huge = JpegDecoder.new(move huge)
     let huge_err = false
     d_huge.decode_headers() catch { e => {
-        assert is_limit_err(e)
+        assert e == .Limit("JPEG pixel count exceeds the decoder limit")
         huge_err = true
     } }
     assert huge_err
@@ -860,7 +859,7 @@ test "limits caps and unsupported output colorspaces" {
     let d_bomb = JpegDecoder.new(move coeff_bomb)
     let bomb_err = false
     d_bomb.decode_headers() catch { e => {
-        assert is_limit_err(e)
+        assert e == .Limit("JPEG coefficient buffer exceeds the decoder limit")
         bomb_err = true
     } }
     assert bomb_err
@@ -869,7 +868,7 @@ test "limits caps and unsupported output colorspaces" {
     let d_mw = JpegDecoder.new_with_options(base.clone(), DecoderOptions.default().set_max_width(8))
     let mw_err = false
     d_mw.decode_headers() catch { e => {
-        assert is_limit_err(e)
+        assert e == .Limit("JPEG dimensions exceed the configured maximum")
         mw_err = true
     } }
     assert mw_err
@@ -877,7 +876,7 @@ test "limits caps and unsupported output colorspaces" {
     let d_mh = JpegDecoder.new_with_options(base.clone(), DecoderOptions.default().set_max_height(8))
     let mh_err = false
     d_mh.decode_headers() catch { e => {
-        assert is_limit_err(e)
+        assert e == .Limit("JPEG dimensions exceed the configured maximum")
         mh_err = true
     } }
     assert mh_err
@@ -891,7 +890,7 @@ test "limits caps and unsupported output colorspaces" {
         let unsup = false
         let empty_u: Vec<u8> = []
         let _ = d_out.decode() catch { e => {
-            assert is_unsupported_err(e)
+            assert e == .Unsupported("unsupported JPEG output colour space")
             unsup = true
             empty_u
         } }
@@ -904,7 +903,7 @@ test "limits caps and unsupported output colorspaces" {
     let short_dst = Vec.filled<u8>(16 * 16 * 3 - 1, 0)
     let short_err = false
     d_into.decode_into(mut short_dst) catch { e => {
-        assert is_limit_err(e)
+        assert e == .Limit("output buffer too small for decoded JPEG")
         short_err = true
     } }
     assert short_err
@@ -918,51 +917,55 @@ test "limits caps and unsupported output colorspaces" {
 
 test "malformed headers and unsupported markers fail cleanly" {
     // Empty input, non-SOI, duplicate SOI, EOI before scan, SOS before SOF.
-    let cases: Vec<Vec<u8>> = [
-        [],
-        [0x00, 0x01],
-        [0xFF, 0xD8, 0xFF, 0xD8],
-        [0xFF, 0xD8, 0xFF, 0xD9],
-        [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00],
+    let cases: Vec<(Vec<u8>, Error)> = [
+        ([], .Format("unexpected end of JPEG stream")),
+        ([0x00, 0x01], .Format("expected JPEG marker")),
+        ([0xFF, 0xD8, 0xFF, 0xD8], .Format("duplicate SOI marker")),
+        ([0xFF, 0xD8, 0xFF, 0xD9], .Format("JPEG ended before any scan")),
+        ([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00], .Format("SOS before SOF")),
         // Bad DRI length
-        [0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x03, 0x00],
+        ([0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x03, 0x00], .Format("bad DRI segment length")),
         // Oversubscribed DHT (2 codes of length 1 is ok; 3 codes of length 1 is invalid)
-        [0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x16, 0x00, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3],
+        ([0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x16, 0x00, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], .Format("oversubscribed Huffman table")),
+        // Invalid DHT class (Tc = 2)
+        ([0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x14, 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .Format("Huffman table class out of range")),
         // Bad DQT length (truncated)
-        [0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x10, 0x00, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        ([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x10, 0x00, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], .Format("quantization segment truncated")),
+        // Invalid DQT precision (Pq = 2)
+        ([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x03, 0x20], .Format("quantization table precision out of range")),
         // Width == 0
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 0, 1, 1, 0x11, 0],
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 0, 1, 1, 0x11, 0], .Format("JPEG frame has a zero dimension")),
         // Invalid h_factor = 5
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x51, 0],
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x51, 0], .Format("invalid sampling factor in SOF")),
         // Quant table id 4
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 4],
-        // Duplicate component id
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0, 8, 0, 8, 2, 1, 0x11, 0, 1, 0x11, 0],
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 4], .Format("quantization table id out of range")),
+        // Duplicate component id (3 components so it doesn't hit the 2-component Unsupported gate)
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 1, 0x11, 0], .Format("duplicate component id in SOF")),
     ]
-    for case_bytes in move cases {
+    for (case_bytes, expected) in move cases {
         let d = JpegDecoder.new(move case_bytes)
         let failed = false
         d.decode_headers() catch { e => {
-            assert !error_message(e).is_empty()
+            assert e == expected
             failed = true
         } }
         assert failed
     }
 
     // Unsupported SOF3, SOF9, SOF10, 12-bit precision, 2-component, multiple frames.
-    let unsup_frames: Vec<Vec<u8>> = [
-        [0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0],
-        [0xFF, 0xD8, 0xFF, 0xC9, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0],
-        [0xFF, 0xD8, 0xFF, 0xCA, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0],
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 12, 0, 8, 0, 8, 1, 1, 0x11, 0],
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0, 8, 0, 8, 2, 1, 0x11, 0, 2, 0x11, 0],
-        [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0],
+    let unsup_frames: Vec<(Vec<u8>, Error)> = [
+        ([0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xC9, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xCA, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 12, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("only 8-bit sample precision is supported")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0, 8, 0, 8, 2, 1, 0x11, 0, 2, 0x11, 0], .Unsupported("two-component JPEG is not supported")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("multiple frames in one JPEG stream")),
     ]
-    for case_bytes in move unsup_frames {
+    for (case_bytes, expected) in move unsup_frames {
         let d = JpegDecoder.new(move case_bytes)
         let got_unsup = false
         d.decode_headers() catch { e => {
-            assert is_unsupported_err(e)
+            assert e == expected
             got_unsup = true
         } }
         assert got_unsup
@@ -986,7 +989,7 @@ test "malformed headers and unsupported markers fail cleanly" {
     let q16_unsup = false
     let empty_q: Vec<u8> = []
     let _ = dq16.decode() catch { e => {
-        assert is_unsupported_err(e)
+        assert e == .Unsupported("16-bit quantization tables are not supported")
         q16_unsup = true
         empty_q
     } }
@@ -1007,7 +1010,7 @@ test "malformed headers and unsupported markers fail cleanly" {
     let bsos_err = false
     let empty_b: Vec<u8> = []
     let _ = d_bsos.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("sequential scan header must be Ss=0 Se=63 Ah=Al=0")
         bsos_err = true
         empty_b
     } }
@@ -1027,7 +1030,7 @@ test "malformed headers and unsupported markers fail cleanly" {
     let noqt_err = false
     let empty_n: Vec<u8> = []
     let _ = d_noqt.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("missing quantization table")
         noqt_err = true
         empty_n
     } }
@@ -1044,7 +1047,7 @@ test "strict rejects missing eoi missing component scan and truncated entropy wh
     let strict_err = false
     let empty_s: Vec<u8> = []
     let _ = ds.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("unexpected end of JPEG stream")
         strict_err = true
         empty_s
     } }
@@ -1072,7 +1075,7 @@ test "strict rejects missing eoi missing component scan and truncated entropy wh
     let m_err = false
     let empty_m: Vec<u8> = []
     let _ = dm_strict.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("JPEG is missing scan data for a component")
         m_err = true
         empty_m
     } }
@@ -1090,7 +1093,7 @@ test "strict rejects missing eoi missing component scan and truncated entropy wh
     let p_err = false
     let empty_p: Vec<u8> = []
     let _ = dp_strict.decode() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("truncated entropy data")
         p_err = true
         empty_p
     } }
@@ -1195,7 +1198,7 @@ test "huffman build rejects symbol count mismatch for codes longer than 8 bits" 
     let too_few: Vec<u8> = []
     let few_failed = false
     let _ = build_huffman_table(counts, move too_few) catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("Huffman symbol count mismatch")
         few_failed = true
         HuffmanTable {
             lut: [0; 256],
@@ -1210,7 +1213,7 @@ test "huffman build rejects symbol count mismatch for codes longer than 8 bits" 
     let too_many: Vec<u8> = [0x01, 0x02]
     let many_failed = false
     let _ = build_huffman_table(counts, move too_many) catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("Huffman symbol count mismatch")
         many_failed = true
         HuffmanTable {
             lut: [0; 256],
@@ -1242,7 +1245,7 @@ test "decode_headers rejects invalid sos ss se ah al for baseline and progressiv
     let d_base = JpegDecoder.new(move bad_base)
     let base_failed = false
     d_base.decode_headers() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("sequential scan header must be Ss=0 Se=63 Ah=Al=0")
         base_failed = true
     } }
     assert base_failed
@@ -1261,7 +1264,7 @@ test "decode_headers rejects invalid sos ss se ah al for baseline and progressiv
     let d_prog_se = JpegDecoder.new(move bad_prog_se)
     let prog_se_failed = false
     d_prog_se.decode_headers() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("progressive DC scan band must be 0..=0")
         prog_se_failed = true
     } }
     assert prog_se_failed
@@ -1280,7 +1283,7 @@ test "decode_headers rejects invalid sos ss se ah al for baseline and progressiv
     let d_prog_ah = JpegDecoder.new(move bad_prog_ah)
     let prog_ah_failed = false
     d_prog_ah.decode_headers() catch { e => {
-        assert is_format_err(e)
+        assert e == .Format("successive approximation points out of order")
         prog_ah_failed = true
     } }
     assert prog_ah_failed
@@ -1345,4 +1348,58 @@ test "non-standard 4:4:0 odd-height fallback matches vertical edge replication" 
     let exp_rgb2: Vec<u8> = [0, 0, 0]
     fc.yuv.yuv444_to_rgb(exp_y2.view_of(), 1, exp_u2.view_of(), 1, exp_v2.view_of(), 1, mut exp_rgb2, 3, 1, 1, .Full, .Bt601)?
     assert_close_rgb(px.view_of(), (12 * 9 + 8) * 3, exp_rgb2[0], exp_rgb2[1], exp_rgb2[2], 3)
+}
+
+test "progressive scan bound admits 65 scans and caps at 1024 per component" {
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let qtabs: Vec<u8> = [0]
+
+    // 1-component progressive stream: DC first + 63 AC first + 1 AC refinement = 65 scans.
+    let s65: Vec<u8> = []
+    s65.push(0xFF)
+    s65.push(0xD8)
+    push_dqt_ones(mut s65, 0, false)
+    push_test_dht(mut s65)
+    push_sof(mut s65, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+    push_sos(mut s65, ids.view_of(), 0, 0, 0x01)
+    s65.push(0x00)
+    for k in 1..64 {
+        push_sos(mut s65, ids.view_of(), k.to_u8(), k.to_u8(), 0x01)
+        s65.push(0x00)
+    }
+    push_sos(mut s65, ids.view_of(), 1, 1, 0x10)
+    s65.push(0x00)
+    s65.push(0xFF)
+    s65.push(0xD9)
+
+    let d65 = JpegDecoder.new_with_options(move s65, DecoderOptions.default().set_strict_mode(true))
+    let px65 = d65.decode()?
+    assert px65.len() == 8 * 8 * 3
+
+    // 1-component progressive stream exceeding 1024 scans fails with .Limit.
+    let s1025: Vec<u8> = []
+    s1025.push(0xFF)
+    s1025.push(0xD8)
+    push_dqt_ones(mut s1025, 0, false)
+    push_test_dht(mut s1025)
+    push_sof(mut s1025, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+    push_sos(mut s1025, ids.view_of(), 0, 0, 0x00)
+    s1025.push(0x00)
+    for _ in 0..1024 {
+        push_sos(mut s1025, ids.view_of(), 1, 1, 0x00)
+        s1025.push(0x00)
+    }
+    s1025.push(0xFF)
+    s1025.push(0xD9)
+
+    let d1025 = JpegDecoder.new(move s1025)
+    let hit_limit = false
+    let empty_l: Vec<u8> = []
+    let _ = d1025.decode() catch { e => {
+        assert e == .Limit("too many JPEG scans")
+        hit_limit = true
+        empty_l
+    } }
+    assert hit_limit
 }

@@ -96,7 +96,11 @@ priv fn parse_quant_segment(
     while (offset < end) {
         let info = byte_at(data, offset)?
         offset += 1
-        let precision16 = (info >> 4) != 0
+        let pq = info >> 4
+        if pq > 1 {
+            fail .Format("quantization table precision out of range")
+        }
+        let precision16 = pq == 1
         let table_id = (info & 0x0F).to_u64()
         if table_id > 3 {
             fail .Format("quantization table id out of range")
@@ -132,7 +136,11 @@ priv fn parse_huffman_segment(
     while (offset < end) {
         let info = byte_at(data, offset)?
         offset += 1
-        let class_ac = (info >> 4) != 0
+        let tc = info >> 4
+        if tc > 1 {
+            fail .Format("Huffman table class out of range")
+        }
+        let class_ac = tc == 1
         let table_id = (info & 0x0F).to_u64()
         if table_id > 3 {
             fail .Format("Huffman table id out of range")
@@ -1059,7 +1067,8 @@ priv fn decode_one_scan(
 ) fails { Error } {
     let (start, len) = reader.segment(data)?
     let (components, ss, se, ah, al) = parse_sos_header(data, start, len, frame)?
-    let max_scans = 64 * frame.components.len()
+    // 64 spectral bands * 16 successive-approximation levels (Al=15..=0) per component.
+    let max_scans = 1024 * frame.components.len()
     state.scan_count += 1
     if state.scan_count > max_scans {
         fail .Limit("too many JPEG scans")

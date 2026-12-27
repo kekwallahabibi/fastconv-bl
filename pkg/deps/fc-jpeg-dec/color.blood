@@ -248,15 +248,15 @@ priv fn pixel_rgb(
             (r, g, b, luma_from_rgb(r, g, b))
         },
         .YCCK => {
-            let y = maybe_invert(if comp_count >= 1 { samples[0] } else { 0 }, adobe_inverted)
-            let cb = maybe_invert(if comp_count >= 2 { samples[1] } else { 128 }, adobe_inverted)
-            let cr = maybe_invert(if comp_count >= 3 { samples[2] } else { 128 }, adobe_inverted)
+            let y = if comp_count >= 1 { samples[0] } else { 0 }
+            let cb = if comp_count >= 2 { samples[1] } else { 128 }
+            let cr = if comp_count >= 3 { samples[2] } else { 128 }
             let kk = maybe_invert(if comp_count >= 4 { samples[3] } else { 0 }, adobe_inverted)
             let (ry, gy, by) = ycbcr_to_rgb(y, cb, cr)
-            let r = mul255(ry, 255 - kk)
-            let g = mul255(gy, 255 - kk)
-            let b = mul255(by, 255 - kk)
-            (r, g, b, y)
+            let r = mul255(maybe_invert(ry, adobe_inverted), 255 - kk)
+            let g = mul255(maybe_invert(gy, adobe_inverted), 255 - kk)
+            let b = mul255(maybe_invert(by, adobe_inverted), 255 - kk)
+            (r, g, b, luma_from_rgb(r, g, b))
         },
     }
 }
