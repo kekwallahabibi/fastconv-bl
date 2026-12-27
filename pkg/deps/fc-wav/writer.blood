@@ -64,6 +64,9 @@ pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> ()
     let i: u64 = 0
     while (i < count) {
         let op = plan.ops[i]
+        if op.len != 4 && op.len != 8 {
+            fail .InvalidChunk("invalid patch operation length")
+        }
         let n = op.len.to_u64()
         let end = std.u64.checked_add(op.offset, n) catch {
             std.Overflow => fail .TooLarge,
@@ -71,12 +74,18 @@ pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> ()
         if end > target.len() {
             fail .UnexpectedEof
         }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < count) {
+        let op = plan.ops[j]
+        let n = op.len.to_u64()
         let k: u64 = 0
         while (k < n) {
             target.set(op.offset + k, op.bytes[k])
             k += 1
         }
-        i += 1
+        j += 1
     }
 }
 

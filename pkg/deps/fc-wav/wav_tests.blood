@@ -370,13 +370,35 @@ test "extensible header write read valid bits and rejection cases" {
     let rmc = WavReader.from_bytes(bmc)?
     assert_i32_eq(rmc.read_all_i32()?, smc)
 
-    // 24 valid bits in 32-bit container ignores top byte.
-    let data_ext: [u8; 4] = [0x00, 0x00, 0x80, 0xFF]
+    // WAVE_FORMAT_EXTENSIBLE left-aligns 24 valid bits in the top bytes of a 32-bit container.
+    let data_ext: [u8; 16] = [
+        0x00, 0x00, 0x80, 0xFF, // -8_388_608 >> 8 = -32_768
+        0x00, 0x01, 0x00, 0x00, // 256 >> 8 = 1
+        0x00, 0x00, 0x00, 0x80, // -2_147_483_648 >> 8 = -8_388_608
+        0x00, 0xFF, 0xFF, 0x7F, // 2_147_483_392 >> 8 = 8_388_607
+    ]
     let bext = make_riff_2("fmt ", fmt_extensible(1, 8_000, 32, 24, false), "data", data_ext)
     let rext = WavReader.from_bytes(bext)?
     assert rext.spec().bits_per_sample == 24
-    let want_ext: Vec<i32> = [-8_388_608]
+    assert rext.info().alignment == .LeftAligned
+    let want_ext: Vec<i32> = [-32_768, 1, -8_388_608, 8_388_607]
     assert_i32_eq(rext.read_all_i32()?, want_ext)
+
+    // Streaming WavDecoder (feed_i32 and decode_i32_into) honors LeftAligned too.
+    assert_i32_eq(stream_decode_i32(bext, 3)?, want_ext)
+    let dec_ext = WavDecoder.with_stream_len(bext.len())
+    let consumed_ext: u64 = match dec_ext.feed_header(bext)? {
+        .Ready { info: _, consumed } => consumed,
+        .NeedMore => 0,
+    }
+    let out_ext: [i32; 4] = [0; 4]
+    let step_ext = dec_ext.decode_i32_into(bext[consumed_ext..bext.len()], mut out_ext)?
+    assert step_ext.written == 4
+    assert out_ext[0] == -32_768
+    assert out_ext[1] == 1
+    assert out_ext[2] == -8_388_608
+    assert out_ext[3] == 8_388_607
+    let _ = dec_ext.finish()?
 
     // wValidBitsPerSample == 0 means all container bits are valid.
     let data_z: [u8; 4] = [0x01, 0x00, 0x00, 0x00]
@@ -828,4 +850,132 @@ test "zero alloc inner decode loop" {
     assert out[3] == 1
     assert out[4] == 8_388_607
     let _ = dec.finish()?
+}
+
+test "container end bounds riff and rf64 chunks" {
+    // Valid 46-byte WAV with RIFF size shrunk to 4 (container ends at byte 12).
+    let valid = make_riff_2("fmt ", fmt_pcm(1, 8_000, 16), "data", [1, 0])
+    assert valid.len() == 46
+    let shrunk = valid.clone()
+    shrunk[4] = 4
+    shrunk[5] = 0
+    shrunk[6] = 0
+    shrunk[7] = 0
+    assert try { WavReader.from_bytes(shrunk)? } is .Err(.InvalidChunk(_))
+
+    // RIFF size field smaller than WAVE tag (< 4).
+    let tiny = valid.clone()
+    tiny[4] = 3
+    tiny[5] = 0
+    tiny[6] = 0
+    tiny[7] = 0
+    assert try { WavReader.from_bytes(tiny)? } is .Err(.InvalidHeader(_))
+
+    // RIFF size field allows data header (ends at 44) but cuts off the 2-byte payload (ends at 46).
+    let cut_data = valid.clone()
+    cut_data[4] = 36
+    cut_data[5] = 0
+    cut_data[6] = 0
+    cut_data[7] = 0
+    assert try { WavReader.from_bytes(cut_data)? } is .Err(.InvalidChunk(_))
+
+    // RF64 ds64.riff_size cuts off chunks even though physical stream bytes are present.
+    let sp = mono_spec(16, .Int)
+    let rf_valid = encode_i32_vec(sp, .Rf64, [1, 2])?
+    let rf_cut = rf_valid.clone()
+    // Shrink ds64.riff_size (offset 20..28) so container ends right before the data chunk.
+    let small_riff: u64 = 64
+    write_u64_le(mut rf_cut, 20, small_riff)
+    assert try { WavReader.from_bytes(rf_cut)? } is .Err(.InvalidChunk(_))
+}
+
+test "reader next accessors do not advance cursor on format or width error" {
+    let bytes = encode_i32_vec(mono_spec(16, .Int), .Riff, [1, 2])?
+    let r = WavReader.from_bytes(bytes)?
+    let rem_before = r.remaining()
+    assert try { r.next_f32()? } is .Err(.InvalidSampleFormat)
+    assert r.remaining() == rem_before
+    assert try { r.next_u8()? } is .Err(.TooWide)
+    assert r.remaining() == rem_before
+    assert try { r.next_i8()? } is .Err(.TooWide)
+    assert r.remaining() == rem_before
+    assert r.next_i16()? == .Some(1)
+    assert r.next_i16()? == .Some(2)
+    assert r.next_i16()? == .None
+
+    let bf = encode_f32_vec(mono_spec(32, .Float), .Riff, [0.5, -0.5])?
+    let rf = WavReader.from_bytes(bf)?
+    let rem_f = rf.remaining()
+    assert try { rf.next_i16()? } is .Err(.InvalidSampleFormat)
+    assert rf.remaining() == rem_f
+    assert try { rf.next_i32()? } is .Err(.InvalidSampleFormat)
+    assert rf.remaining() == rem_f
+    assert rf.next_f32()? == .Some(0.5)
+    assert rf.next_f32()? == .Some(-0.5)
+    assert rf.next_f32()? == .None
+}
+
+test "decode budget accounts for retained input growth overhead and overflow" {
+    // Fits exactly.
+    assert try { check_decode_budget(100, 0, 0, 25, 4, 200)? } is .Ok(_)
+    // Retained input + output exceeds budget (like 512 MiB 8-bit WAV -> 2 GiB i32).
+    assert try { check_decode_budget(536_870_912, 0, 0, 536_870_912, 4, MAX_DECODE_BUFFER_BYTES)? } is .Err(.BufferLimitExceeded)
+    // Growth overhead: cap 100 elems * 4 = 400 B; adding 1 elem doubles projected cap to 200 elems = 800 B.
+    assert try { check_decode_budget(0, 100, 100, 1, 4, 700)? } is .Err(.BufferLimitExceeded)
+    assert try { check_decode_budget(0, 100, 100, 1, 4, 800)? } is .Ok(_)
+    // Overflow in element byte calculation is rejected cleanly.
+    assert try { check_decode_budget(0, 0, 0, std.u64.MAX, 4, MAX_DECODE_BUFFER_BYTES)? } is .Err(.BufferLimitExceeded)
+    assert try { check_decode_budget(0, std.u64.MAX, 0, 1, 4, MAX_DECODE_BUFFER_BYTES)? } is .Err(.BufferLimitExceeded)
+}
+
+test "patch plan rejects invalid op len before mutating target" {
+    let (w, hdr) = WavWriter.new(mono_spec(16, .Int))?
+    let sink = std.bytes.Bytes.from_vec(move hdr)
+    WavWriter.write_sample_i16(mut w, 42, mut sink) catch {
+        err => {
+            WavWriter.abort(move w)
+            fail err
+        },
+    }
+    let plan = WavWriter.finalize(move w)?
+    let before = std.bytes.Bytes.into_vec(sink.clone())
+
+    // Invalid len = 9 on ops[0] must fail cleanly without writing any bytes or trapping.
+    let bad9 = PatchPlan {
+        container: plan.container,
+        pad_byte: plan.pad_byte,
+        data_bytes: plan.data_bytes,
+        riff_size: plan.riff_size,
+        sample_count: plan.sample_count,
+        total_bytes: plan.total_bytes,
+        ops: [
+            PatchOp { offset: plan.ops[0].offset, len: 9, bytes: plan.ops[0].bytes },
+            plan.ops[1],
+            plan.ops[2],
+        ],
+        op_count: plan.op_count,
+    }
+    assert try { PatchPlan.apply_bytes(bad9, mut sink)? } is .Err(.InvalidChunk(_))
+    assert std.bytes.Bytes.into_vec(sink.clone()) == before
+
+    // Invalid len = 3 on ops[1] must also fail before mutating ops[0].
+    let bad3 = PatchPlan {
+        container: plan.container,
+        pad_byte: plan.pad_byte,
+        data_bytes: plan.data_bytes,
+        riff_size: plan.riff_size,
+        sample_count: plan.sample_count,
+        total_bytes: plan.total_bytes,
+        ops: [
+            plan.ops[0],
+            PatchOp { offset: plan.ops[1].offset, len: 3, bytes: plan.ops[1].bytes },
+            plan.ops[2],
+        ],
+        op_count: plan.op_count,
+    }
+    assert try { PatchPlan.apply_bytes(bad3, mut sink)? } is .Err(.InvalidChunk(_))
+    assert std.bytes.Bytes.into_vec(sink.clone()) == before
+
+    // Valid plan still applies cleanly.
+    assert try { PatchPlan.apply_bytes(plan, mut sink)? } is .Ok(_)
 }

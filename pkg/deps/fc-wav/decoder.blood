@@ -55,6 +55,8 @@ pub struct HeaderParser {
     priv state: ParseState
     priv container: ContainerFormat
     priv stream_len: Option<u64>
+    priv container_end: Option<u64>
+    priv is_extensible: bool
     priv pos: u64
     priv chunk_index: u64
     priv scratch: [u8; 28]
@@ -88,6 +90,8 @@ pub fn HeaderParser.new() -> HeaderParser {
         state: .RiffHeader,
         container: .Riff,
         stream_len: .None,
+        container_end: .None,
+        is_extensible: false,
         pos: 0,
         chunk_index: 0,
         scratch: [0; 28],
@@ -168,12 +172,23 @@ priv fn fill_scratch(mut p: HeaderParser, chunk: [u8], idx: u64, need: u64) -> u
     idx + take
 }
 
+/// Return the tightest known upper byte bound (`min(stream_len, container_end)`).
+priv fn effective_end(p: HeaderParser) -> Option<u64> {
+    match p.stream_len {
+        .Some(slen) => match p.container_end {
+            .Some(cend) => .Some(if cend < slen { cend } else { slen }),
+            .None => .Some(slen),
+        },
+        .None => p.container_end,
+    }
+}
+
 /// Advance after completing a chunk payload, handling odd-length word-alignment padding.
 priv fn finish_chunk_body(mut p: HeaderParser) {
     p.scratch_len = 0
     p.chunk_remaining = 0
     if p.chunk_needs_pad {
-        let at_eof = match p.stream_len {
+        let at_eof = match effective_end(p) {
             .Some(len) => p.pos >= len,
             .None => false,
         }
@@ -200,14 +215,20 @@ priv fn process_riff_header(mut p: HeaderParser) -> () fails { Error } {
         p.state = .Failed
         fail .InvalidHeader("no WAVE tag found")
     }
+    let size_field = read_u32_le(s[4], s[5], s[6], s[7])
     if is_rf64 {
-        let size_field = read_u32_le(s[4], s[5], s[6], s[7])
         if size_field != RF64_SIZE_SENTINEL {
             p.state = .Failed
             fail .InvalidHeader("RF64 header size field must be 0xFFFFFFFF")
         }
         p.container = .Rf64
     } else {
+        let sz = size_field.to_u64()
+        if sz < 4 {
+            p.state = .Failed
+            fail .InvalidHeader("RIFF size field is smaller than WAVE tag")
+        }
+        p.container_end = .Some(8 + sz)
         p.container = .Riff
     }
     p.scratch_len = 0
@@ -279,7 +300,7 @@ priv fn process_chunk_header(mut p: HeaderParser) -> Option<StreamInfo> fails { 
             fail .TooLarge
         },
     }
-    match p.stream_len {
+    match effective_end(p) {
         .Some(len) => {
             if body_end > len {
                 p.state = .Failed
@@ -339,6 +360,7 @@ priv fn process_chunk_header(mut p: HeaderParser) -> Option<StreamInfo> fails { 
             data_len: resolved_size,
             data_offset: p.pos,
             sample_count: resolved_size / frame_bytes,
+            alignment: if p.is_extensible { .LeftAligned } else { .RightAligned },
         }
         p.info = .Some(info)
         p.state = .Ready
@@ -388,6 +410,7 @@ priv fn process_ds64_fixed(mut p: HeaderParser) -> () fails { Error } {
         },
         .None => (),
     }
+    p.container_end = .Some(riff_end)
 
     p.ds64_riff_size = riff_size
     p.ds64_data_size = data_size
@@ -558,6 +581,7 @@ priv fn process_fmt_extensible(mut p: HeaderParser) -> () fails { Error } {
         },
     }
     p.spec = .Some(spec)
+    p.is_extensible = true
     p.has_fmt = true
     p.chunk_remaining -= FMT_EXTENSIBLE_BYTES
     p.scratch_len = 0
@@ -603,7 +627,7 @@ pub fn HeaderParser.feed(mut p: HeaderParser, chunk: [u8]) -> HeaderFeed fails {
                 }
             },
             .ChunkHeader => {
-                match p.stream_len {
+                match effective_end(p) {
                     .Some(len) => {
                         if p.scratch_len == 0 {
                             let hdr_end = std.u64.checked_add(p.pos, CHUNK_HEADER_BYTES) catch {
@@ -938,6 +962,31 @@ priv fn check_decoder_f32(mut d: WavDecoder, info: StreamInfo) -> () fails { Err
     }
 }
 
+/// Admit the maximum number of samples this `feed_*` call may push into `out`.
+priv fn admit_feed_output(
+    mut d: WavDecoder,
+    total_chunk_bytes: u64,
+    bps: u64,
+    existing_cap_elems: u64,
+    existing_len_elems: u64,
+    elem_bytes: u64,
+) -> () fails { Error } {
+    let avail = if total_chunk_bytes < d.data_remaining { total_chunk_bytes } else { d.data_remaining }
+    let buffered_plus_avail = std.u64.checked_add(d.sample_buf_len, avail) catch {
+        std.Overflow => {
+            d.failed = true
+            fail .BufferLimitExceeded
+        },
+    }
+    let max_new = buffered_plus_avail / bps
+    check_decode_budget(0, existing_cap_elems, existing_len_elems, max_new, elem_bytes, MAX_DECODE_BUFFER_BYTES) catch {
+        err => {
+            d.failed = true
+            fail err
+        },
+    }
+}
+
 /// Decode `i32` samples from `chunk` into a caller-provided slice with zero heap allocation.
 pub fn WavDecoder.decode_i32_into(mut d: WavDecoder, chunk: [u8], mut out: [i32]) -> DecodeStep fails { Error } {
     let info = require_ready(mut d)?
@@ -948,7 +997,7 @@ pub fn WavDecoder.decode_i32_into(mut d: WavDecoder, chunk: [u8], mut out: [i32]
     let total = chunk.len()
     while (idx < total && d.data_remaining > 0 && written < out.len()) {
         if d.sample_buf_len == 0 && (total - idx) >= bps && d.data_remaining >= bps {
-            let sample = decode_int_sample(chunk[idx..(idx + bps)], info.spec.bits_per_sample) catch {
+            let sample = decode_int_sample_aligned(chunk[idx..(idx + bps)], info.spec.bits_per_sample, info.alignment) catch {
                 err => {
                     d.failed = true
                     fail err
@@ -961,7 +1010,7 @@ pub fn WavDecoder.decode_i32_into(mut d: WavDecoder, chunk: [u8], mut out: [i32]
         } else {
             idx += take_sample_bytes(mut d, chunk, idx, bps)
             if d.sample_buf_len == bps {
-                let sample = decode_int_sample(d.sample_buf[0..bps], info.spec.bits_per_sample) catch {
+                let sample = decode_int_sample_aligned(d.sample_buf[0..bps], info.spec.bits_per_sample, info.alignment) catch {
                     err => {
                         d.failed = true
                         fail err
@@ -982,8 +1031,9 @@ pub fn WavDecoder.feed_i8(mut d: WavDecoder, chunk: [u8], mut out: Vec<i8>) -> u
     let info = require_ready(mut d)?
     check_decoder_i8(mut d, info)?
     let bps = info.bytes_per_sample.to_u64()
-    let idx: u64 = 0
     let total = chunk.len()
+    admit_feed_output(mut d, total, bps, out.cap(), out.len(), 1)?
+    let idx: u64 = 0
     while (idx < total && d.data_remaining > 0) {
         if d.sample_buf_len == 0 && (total - idx) >= bps && d.data_remaining >= bps {
             let sample = decode_i8(chunk[idx..(idx + bps)], info.spec) catch {
@@ -1018,8 +1068,9 @@ pub fn WavDecoder.feed_i16(mut d: WavDecoder, chunk: [u8], mut out: Vec<i16>) ->
     let info = require_ready(mut d)?
     check_decoder_i16(mut d, info)?
     let bps = info.bytes_per_sample.to_u64()
-    let idx: u64 = 0
     let total = chunk.len()
+    admit_feed_output(mut d, total, bps, out.cap(), out.len(), 2)?
+    let idx: u64 = 0
     while (idx < total && d.data_remaining > 0) {
         if d.sample_buf_len == 0 && (total - idx) >= bps && d.data_remaining >= bps {
             let sample = decode_i16(chunk[idx..(idx + bps)], info.spec) catch {
@@ -1054,11 +1105,12 @@ pub fn WavDecoder.feed_i32(mut d: WavDecoder, chunk: [u8], mut out: Vec<i32>) ->
     let info = require_ready(mut d)?
     check_decoder_i32(mut d, info)?
     let bps = info.bytes_per_sample.to_u64()
-    let idx: u64 = 0
     let total = chunk.len()
+    admit_feed_output(mut d, total, bps, out.cap(), out.len(), 4)?
+    let idx: u64 = 0
     while (idx < total && d.data_remaining > 0) {
         if d.sample_buf_len == 0 && (total - idx) >= bps && d.data_remaining >= bps {
-            let sample = decode_i32(chunk[idx..(idx + bps)], info.spec) catch {
+            let sample = decode_i32_aligned(chunk[idx..(idx + bps)], info.spec, info.alignment) catch {
                 err => {
                     d.failed = true
                     fail err
@@ -1070,7 +1122,7 @@ pub fn WavDecoder.feed_i32(mut d: WavDecoder, chunk: [u8], mut out: Vec<i32>) ->
         } else {
             idx += take_sample_bytes(mut d, chunk, idx, bps)
             if d.sample_buf_len == bps {
-                let sample = decode_i32(d.sample_buf[0..bps], info.spec) catch {
+                let sample = decode_i32_aligned(d.sample_buf[0..bps], info.spec, info.alignment) catch {
                     err => {
                         d.failed = true
                         fail err
@@ -1090,8 +1142,9 @@ pub fn WavDecoder.feed_f32(mut d: WavDecoder, chunk: [u8], mut out: Vec<f32>) ->
     let info = require_ready(mut d)?
     check_decoder_f32(mut d, info)?
     let bps = info.bytes_per_sample.to_u64()
-    let idx: u64 = 0
     let total = chunk.len()
+    admit_feed_output(mut d, total, bps, out.cap(), out.len(), 4)?
+    let idx: u64 = 0
     while (idx < total && d.data_remaining > 0) {
         if d.sample_buf_len == 0 && (total - idx) >= bps && d.data_remaining >= bps {
             let sample = decode_f32(chunk[idx..(idx + bps)], info.spec) catch {

@@ -7,6 +7,11 @@ pub const MAX_I16_BUFFER: u64 = 2_097_152
 /// Maximum number of override table entries accepted in an RF64 `ds64` chunk.
 pub const MAX_DS64_ENTRIES: u64 = 1024
 
+/// Default output-memory budget (256 MiB) for allocating decode helpers
+/// (`WavReader.read_all_*` and `WavDecoder.feed_*`). Callers needing unbounded
+/// streaming should use `WavDecoder.decode_i32_into` with a fixed caller slice.
+pub const MAX_DECODE_BUFFER_BYTES: u64 = 268_435_456
+
 /// Length in bytes of the RIFF/RF64 + size + WAVE container header.
 pub const RIFF_HEADER_BYTES: u64 = 12
 
@@ -134,6 +139,15 @@ pub fn WavSpec.bytes_per_sample(spec: WavSpec) -> u16 {
     spec.bits_per_sample / 8
 }
 
+/// How valid sample bits are positioned when a container is wider than `bits_per_sample`.
+@derive(Copy, Eq)
+pub enum SampleAlignment {
+    /// Legacy plain-PCM wider container: valid bits are in the least significant bits.
+    RightAligned,
+    /// `WAVE_FORMAT_EXTENSIBLE` wider container: valid bits are left-aligned (MSBs).
+    LeftAligned,
+}
+
 /// Parsed stream header metadata returned once the `data` chunk header is reached.
 @derive(Copy, Eq)
 pub struct StreamInfo {
@@ -151,6 +165,8 @@ pub struct StreamInfo {
     pub data_offset: u64
     /// Total number of interleaved sample frames (`data_len / block_align`).
     pub sample_count: u64
+    /// Bit alignment of valid sample bits inside the on-disk container.
+    pub alignment: SampleAlignment
 }
 
 /// Read a little-endian `u16` from two bytes.
@@ -228,8 +244,60 @@ priv fn sign_extend_24(raw: u32) -> i32 {
     }
 }
 
-/// Decode an integer PCM sample from its container bytes (1..=4 bytes) down to `bits` valid bits.
-priv fn decode_int_sample(bytes: [u8], bits: u16) -> i32 fails { Error } {
+/// Validate that an allocating decode step fits within `budget`, accounting for
+/// retained input bytes, existing output capacity, and 2x vector growth overhead.
+priv fn check_decode_budget(
+    retained_input_bytes: u64,
+    existing_cap_elems: u64,
+    existing_len_elems: u64,
+    new_elems: u64,
+    elem_bytes: u64,
+    budget: u64,
+) -> () fails { Error } {
+    if new_elems == 0 {
+        let cur_bytes = std.u64.checked_mul(existing_cap_elems, elem_bytes) catch {
+            std.Overflow => fail .BufferLimitExceeded,
+        }
+        let total = std.u64.checked_add(retained_input_bytes, cur_bytes) catch {
+            std.Overflow => fail .BufferLimitExceeded,
+        }
+        if total > budget {
+            fail .BufferLimitExceeded
+        }
+        return
+    }
+    let needed_elems = std.u64.checked_add(existing_len_elems, new_elems) catch {
+        std.Overflow => fail .BufferLimitExceeded,
+    }
+    let projected_cap_elems = if needed_elems <= existing_cap_elems {
+        existing_cap_elems
+    } else if existing_cap_elems == 0 {
+        needed_elems
+    } else {
+        let doubled = std.u64.checked_mul(existing_cap_elems, 2) catch {
+            std.Overflow => fail .BufferLimitExceeded,
+        }
+        if doubled > needed_elems { doubled } else { needed_elems }
+    }
+    let projected_bytes = std.u64.checked_mul(projected_cap_elems, elem_bytes) catch {
+        std.Overflow => fail .BufferLimitExceeded,
+    }
+    let total_bytes = std.u64.checked_add(retained_input_bytes, projected_bytes) catch {
+        std.Overflow => fail .BufferLimitExceeded,
+    }
+    if total_bytes > budget {
+        fail .BufferLimitExceeded
+    }
+}
+
+/// Decode an integer PCM sample from its container bytes (1..=4 bytes) down to `bits` valid bits,
+/// honoring container bit alignment (`RightAligned` for legacy plain PCM, `LeftAligned` for
+/// `WAVE_FORMAT_EXTENSIBLE`).
+priv fn decode_int_sample_aligned(
+    bytes: [u8],
+    bits: u16,
+    alignment: SampleAlignment,
+) -> i32 fails { Error } {
     let n = bytes.len()
     if n > 4 {
         fail .TooWide
@@ -247,12 +315,20 @@ priv fn decode_int_sample(bytes: [u8], bits: u16) -> i32 fails { Error } {
     }
     if n == 4 && bits == 24 {
         let raw = read_u32_le(bytes[0], bytes[1], bytes[2], bytes[3])
-        return sign_extend_24(raw)
+        return match alignment {
+            .LeftAligned => raw.cast_signed() >> 8,
+            .RightAligned => sign_extend_24(raw),
+        }
     }
     if n == 4 && bits == 32 {
         return read_u32_le(bytes[0], bytes[1], bytes[2], bytes[3]).cast_signed()
     }
     fail .UnsupportedBits(bits)
+}
+
+/// Decode an integer PCM sample using legacy right-aligned bit placement.
+priv fn decode_int_sample(bytes: [u8], bits: u16) -> i32 fails { Error } {
+    decode_int_sample_aligned(bytes, bits, .RightAligned)?
 }
 
 /// Decode one 8-bit PCM sample as its raw unsigned on-disk value (with 0x80 bias).
@@ -309,10 +385,16 @@ pub fn decode_i16(bytes: [u8], spec: WavSpec) -> i16 fails { Error } {
 }
 
 /// Decode one 8-, 16-, 24-, or 32-bit integer PCM sample sign-extended to `i32`.
-/// For 24-bit samples inside a 4-byte container, the top padding byte is ignored.
+/// For legacy plain-PCM 24-bit samples inside a 4-byte container, the top padding byte is ignored.
 pub fn decode_i32(bytes: [u8], spec: WavSpec) -> i32 fails { Error } {
+    decode_i32_aligned(bytes, spec, .RightAligned)?
+}
+
+/// Decode one 8-, 16-, 24-, or 32-bit integer PCM sample sign-extended to `i32`
+/// using the specified container bit `alignment`.
+pub fn decode_i32_aligned(bytes: [u8], spec: WavSpec, alignment: SampleAlignment) -> i32 fails { Error } {
     match spec.sample_format {
-        .Int => decode_int_sample(bytes, spec.bits_per_sample)?,
+        .Int => decode_int_sample_aligned(bytes, spec.bits_per_sample, alignment)?,
         .Float => fail .InvalidSampleFormat,
     }
 }
