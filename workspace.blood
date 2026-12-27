@@ -3,6 +3,7 @@ Workspace {
         "pkg/domain",
         "pkg/cli",
         "pkg/deps/fc-wav",
+        "pkg/deps/fc-yuv",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

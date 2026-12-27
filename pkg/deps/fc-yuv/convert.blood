@@ -1,0 +1,1937 @@
+namespace fc.yuv
+
+// Validation plus fused single-pass conversion loops (Axis B).
+//
+// Every public entrypoint validates geometry, strides, and buffer lengths
+// once before writing any output byte (checked `u64` arithmetic capped at
+// `i64.MAX` for signed-index safety, failing `SizeOverflow` rather than
+// trapping). Each `(range, matrix)` pair dispatches into a dedicated loop
+// that inlines literal fixed-point kernel expressions directly with no
+// struct indirection or trait dispatch.
+
+priv const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+@derive(Copy)
+priv struct ForwardGeom {
+    priv width: u64
+    priv height: u64
+    priv chroma_width: u64
+    priv chroma_height: u64
+    priv src_stride: u64
+    priv y_stride: u64
+    priv u_stride: u64
+    priv v_stride: u64
+}
+
+@derive(Copy)
+priv struct BiplanarForwardGeom {
+    priv width: u64
+    priv height: u64
+    priv chroma_width: u64
+    priv chroma_height: u64
+    priv src_stride: u64
+    priv y_stride: u64
+    priv uv_stride: u64
+}
+
+@derive(Copy)
+priv struct InverseGeom {
+    priv width: u64
+    priv height: u64
+    priv y_stride: u64
+    priv u_stride: u64
+    priv v_stride: u64
+    priv dst_stride: u64
+}
+
+@derive(Copy)
+priv struct BiplanarInverseGeom {
+    priv width: u64
+    priv height: u64
+    priv y_stride: u64
+    priv uv_stride: u64
+    priv dst_stride: u64
+}
+
+@derive(Copy)
+priv struct GrayGeom {
+    priv width: u64
+    priv height: u64
+    priv y_stride: u64
+    priv dst_stride: u64
+}
+
+@derive(Copy)
+priv struct SwizzleGeom {
+    priv width: u64
+    priv height: u64
+    priv src_stride: u64
+    priv dst_stride: u64
+}
+
+@derive(Copy)
+priv enum ChromaLayout {
+    Subsampled420,
+    Subsampled422,
+    Full,
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { Error } {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        fail .SizeOverflow
+    }
+    a * b
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { Error } {
+    if a > MAX_SIGNED_LEN - b {
+        fail .SizeOverflow
+    }
+    a + b
+}
+
+priv fn check_dims(width: u32, height: u32) -> (u64, u64) fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension
+    }
+    (width.to_u64(), height.to_u64())
+}
+
+priv fn checked_row_len(width: u64, bpp: u64) -> u64 fails { Error } {
+    let len = checked_mul(width, bpp)?
+    if len > std.u32.MAX.to_u64() {
+        fail .SizeOverflow
+    }
+    len
+}
+
+priv fn required_len(rows: u64, stride: u32, row_len: u64) -> u64 fails { Error } {
+    let last = rows - 1
+    let head = checked_mul(last, stride.to_u64())?
+    checked_add(head, row_len)?
+}
+
+priv fn check_buffer(
+    plane: Plane,
+    len: u64,
+    rows: u64,
+    stride: u32,
+    row_len: u64,
+) fails { Error } {
+    if stride.to_u64() < row_len {
+        fail .InvalidStride {
+            plane: plane,
+            stride: stride,
+            required: row_len.to_u32(),
+        }
+    }
+    let required = required_len(rows, stride, row_len)?
+    if len < required {
+        fail .BufferTooShort {
+            plane: plane,
+            len: len,
+            required: required,
+        }
+    }
+}
+
+priv fn div_ceil_2(value: u64) -> u64 {
+    (value + 1) / 2
+}
+
+priv fn chroma_dims(layout: ChromaLayout, width: u64, height: u64) -> (u64, u64) {
+    match layout {
+        .Subsampled420 => (div_ceil_2(width), div_ceil_2(height)),
+        .Subsampled422 => (div_ceil_2(width), height),
+        .Full => (width, height),
+    }
+}
+
+priv fn validate_planar_forward(
+    y_len: u64,
+    y_stride: u32,
+    u_len: u64,
+    u_stride: u32,
+    v_len: u64,
+    v_stride: u32,
+    src_len: u64,
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    subsampled: bool,
+) -> ForwardGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let layout = if subsampled { ChromaLayout.Subsampled420 } else { ChromaLayout.Full }
+    let (cw, ch) = chroma_dims(layout, w, h)
+    let src_row = checked_row_len(w, bpp)?
+    check_buffer(.Source, src_len, h, src_stride, src_row)?
+    check_buffer(.Luma, y_len, h, y_stride, w)?
+    check_buffer(.U, u_len, ch, u_stride, cw)?
+    check_buffer(.V, v_len, ch, v_stride, cw)?
+    ForwardGeom {
+        width: w,
+        height: h,
+        chroma_width: cw,
+        chroma_height: ch,
+        src_stride: src_stride.to_u64(),
+        y_stride: y_stride.to_u64(),
+        u_stride: u_stride.to_u64(),
+        v_stride: v_stride.to_u64(),
+    }
+}
+
+priv fn validate_biplanar_forward(
+    y_len: u64,
+    y_stride: u32,
+    uv_len: u64,
+    uv_stride: u32,
+    src_len: u64,
+    src_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+) -> BiplanarForwardGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let (cw, ch) = chroma_dims(.Subsampled420, w, h)
+    let src_row = checked_row_len(w, bpp)?
+    let uv_row = checked_row_len(cw, 2)?
+    check_buffer(.Source, src_len, h, src_stride, src_row)?
+    check_buffer(.Luma, y_len, h, y_stride, w)?
+    check_buffer(.InterleavedChroma, uv_len, ch, uv_stride, uv_row)?
+    BiplanarForwardGeom {
+        width: w,
+        height: h,
+        chroma_width: cw,
+        chroma_height: ch,
+        src_stride: src_stride.to_u64(),
+        y_stride: y_stride.to_u64(),
+        uv_stride: uv_stride.to_u64(),
+    }
+}
+
+priv fn validate_planar_inverse(
+    y_len: u64,
+    y_stride: u32,
+    u_len: u64,
+    u_stride: u32,
+    v_len: u64,
+    v_stride: u32,
+    dst_len: u64,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    layout: ChromaLayout,
+) -> InverseGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let (cw, ch) = chroma_dims(layout, w, h)
+    let dst_row = checked_row_len(w, bpp)?
+    check_buffer(.Destination, dst_len, h, dst_stride, dst_row)?
+    check_buffer(.Luma, y_len, h, y_stride, w)?
+    check_buffer(.U, u_len, ch, u_stride, cw)?
+    check_buffer(.V, v_len, ch, v_stride, cw)?
+    InverseGeom {
+        width: w,
+        height: h,
+        y_stride: y_stride.to_u64(),
+        u_stride: u_stride.to_u64(),
+        v_stride: v_stride.to_u64(),
+        dst_stride: dst_stride.to_u64(),
+    }
+}
+
+priv fn validate_gray_inverse(
+    y_len: u64,
+    y_stride: u32,
+    dst_len: u64,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+) -> GrayGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let dst_row = checked_row_len(w, bpp)?
+    check_buffer(.Destination, dst_len, h, dst_stride, dst_row)?
+    check_buffer(.Luma, y_len, h, y_stride, w)?
+    GrayGeom {
+        width: w,
+        height: h,
+        y_stride: y_stride.to_u64(),
+        dst_stride: dst_stride.to_u64(),
+    }
+}
+
+priv fn validate_biplanar_inverse(
+    y_len: u64,
+    y_stride: u32,
+    uv_len: u64,
+    uv_stride: u32,
+    dst_len: u64,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+) -> BiplanarInverseGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let (cw, ch) = chroma_dims(.Subsampled420, w, h)
+    let dst_row = checked_row_len(w, bpp)?
+    let uv_row = checked_row_len(cw, 2)?
+    check_buffer(.Destination, dst_len, h, dst_stride, dst_row)?
+    check_buffer(.Luma, y_len, h, y_stride, w)?
+    check_buffer(.InterleavedChroma, uv_len, ch, uv_stride, uv_row)?
+    BiplanarInverseGeom {
+        width: w,
+        height: h,
+        y_stride: y_stride.to_u64(),
+        uv_stride: uv_stride.to_u64(),
+        dst_stride: dst_stride.to_u64(),
+    }
+}
+
+priv fn validate_gbr(
+    g_len: u64,
+    g_stride: u32,
+    b_len: u64,
+    b_stride: u32,
+    r_len: u64,
+    r_stride: u32,
+    dst_len: u64,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+) -> InverseGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let dst_row = checked_row_len(w, bpp)?
+    check_buffer(.Green, g_len, h, g_stride, w)?
+    check_buffer(.Blue, b_len, h, b_stride, w)?
+    check_buffer(.Red, r_len, h, r_stride, w)?
+    check_buffer(.Destination, dst_len, h, dst_stride, dst_row)?
+    InverseGeom {
+        width: w,
+        height: h,
+        y_stride: g_stride.to_u64(),
+        u_stride: b_stride.to_u64(),
+        v_stride: r_stride.to_u64(),
+        dst_stride: dst_stride.to_u64(),
+    }
+}
+
+priv fn validate_swizzle(
+    src_len: u64,
+    src_stride: u32,
+    dst_len: u64,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    bpp: u64,
+) -> SwizzleGeom fails { Error } {
+    let (w, h) = check_dims(width, height)?
+    let row = checked_row_len(w, bpp)?
+    check_buffer(.Source, src_len, h, src_stride, row)?
+    check_buffer(.Destination, dst_len, h, dst_stride, row)?
+    SwizzleGeom {
+        width: w,
+        height: h,
+        src_stride: src_stride.to_u64(),
+        dst_stride: dst_stride.to_u64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel write helper (inlineable branch on loop-invariant `bpp`).
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn write_px(mut dst: [u8], base: u64, r: u8, g: u8, b: u8, bpp: u64) {
+    dst[base] = r
+    dst[base + 1] = g
+    dst[base + 2] = b
+    if bpp == 4 {
+        dst[base + 3] = 255
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grayscale, GBR, and channel swizzle loops (range-only / no matrix).
+// ---------------------------------------------------------------------------
+
+priv fn gray_loop(y_plane: [u8], mut dst: [u8], geom: GrayGeom, bpp: u64, range: Range) {
+    match range {
+        .Full => {
+            for y in 0..geom.height {
+                let y_row = y * geom.y_stride
+                let dst_row = y * geom.dst_stride
+                for x in 0..geom.width {
+                    let v = y_plane[y_row + x]
+                    write_px(mut dst, dst_row + x * bpp, v, v, v, bpp)
+                }
+            }
+        },
+        .Limited => {
+            for y in 0..geom.height {
+                let y_row = y * geom.y_stride
+                let dst_row = y * geom.dst_stride
+                for x in 0..geom.width {
+                    let v = expand_limited(y_plane[y_row + x])
+                    write_px(mut dst, dst_row + x * bpp, v, v, v, bpp)
+                }
+            }
+        },
+    }
+}
+
+priv fn gbr_loop(
+    g_plane: [u8],
+    b_plane: [u8],
+    r_plane: [u8],
+    mut dst: [u8],
+    geom: InverseGeom,
+    bpp: u64,
+    range: Range,
+) {
+    match range {
+        .Full => {
+            for y in 0..geom.height {
+                let g_row = y * geom.y_stride
+                let b_row = y * geom.u_stride
+                let r_row = y * geom.v_stride
+                let dst_row = y * geom.dst_stride
+                for x in 0..geom.width {
+                    let r = r_plane[r_row + x]
+                    let g = g_plane[g_row + x]
+                    let b = b_plane[b_row + x]
+                    write_px(mut dst, dst_row + x * bpp, r, g, b, bpp)
+                }
+            }
+        },
+        .Limited => {
+            for y in 0..geom.height {
+                let g_row = y * geom.y_stride
+                let b_row = y * geom.u_stride
+                let r_row = y * geom.v_stride
+                let dst_row = y * geom.dst_stride
+                for x in 0..geom.width {
+                    let r = expand_limited(r_plane[r_row + x])
+                    let g = expand_limited(g_plane[g_row + x])
+                    let b = expand_limited(b_plane[b_row + x])
+                    write_px(mut dst, dst_row + x * bpp, r, g, b, bpp)
+                }
+            }
+        },
+    }
+}
+
+priv fn swizzle_loop(src: [u8], mut dst: [u8], geom: SwizzleGeom, bpp: u64) {
+    if bpp == 4 {
+        for y in 0..geom.height {
+            let src_row = y * geom.src_stride
+            let dst_row = y * geom.dst_stride
+            for x in 0..geom.width {
+                let off = x * 4
+                let s = src_row + off
+                let d = dst_row + off
+                dst[d] = src[s + 2]
+                dst[d + 1] = src[s + 1]
+                dst[d + 2] = src[s]
+                dst[d + 3] = src[s + 3]
+            }
+        }
+    } else {
+        for y in 0..geom.height {
+            let src_row = y * geom.src_stride
+            let dst_row = y * geom.dst_stride
+            for x in 0..geom.width {
+                let off = x * 3
+                let s = src_row + off
+                let d = dst_row + off
+                dst[d] = src[s + 2]
+                dst[d + 1] = src[s + 1]
+                dst[d + 2] = src[s]
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis B specialized forward 4:2:0 loops (edge-replicated odd dimensions).
+// ---------------------------------------------------------------------------
+
+priv fn fwd420_bt601_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt601_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt601_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt601_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt601_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt601_full_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt601_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_bt601_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt601_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt601_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt601_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt601_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt601_limited_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt601_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_bt709_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt709_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt709_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt709_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt709_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt709_full_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt709_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_bt709_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt709_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt709_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt709_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt709_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt709_limited_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt709_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_bt2020_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt2020_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt2020_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt2020_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt2020_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt2020_full_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt2020_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_bt2020_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt2020_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt2020_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt2020_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt2020_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(bt2020_limited_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(bt2020_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_smpte240_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(smpte240_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(smpte240_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(smpte240_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(smpte240_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(smpte240_full_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(smpte240_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_smpte240_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(smpte240_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(smpte240_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(smpte240_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(smpte240_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(smpte240_limited_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(smpte240_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_fcc_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(fcc_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(fcc_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(fcc_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(fcc_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(fcc_full_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(fcc_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd420_fcc_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(fcc_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(fcc_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(fcc_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(fcc_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            u_p[ur + cx] = clamp_u8(fcc_limited_u_raw(ar, ag, ab) >> 16)
+            v_p[vr + cx] = clamp_u8(fcc_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis B specialized forward 4:4:4 loops.
+// ---------------------------------------------------------------------------
+
+priv fn fwd444_bt601_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt601_full_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt601_full_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt601_full_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_bt601_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt601_limited_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt601_limited_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt601_limited_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_bt709_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt709_full_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt709_full_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt709_full_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_bt709_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt709_limited_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt709_limited_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt709_limited_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_bt2020_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt2020_full_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt2020_full_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt2020_full_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_bt2020_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(bt2020_limited_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(bt2020_limited_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(bt2020_limited_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_smpte240_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(smpte240_full_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(smpte240_full_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(smpte240_full_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_smpte240_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(smpte240_limited_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(smpte240_limited_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(smpte240_limited_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_fcc_full(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(fcc_full_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(fcc_full_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(fcc_full_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+priv fn fwd444_fcc_limited(mut y_p: [u8], mut u_p: [u8], mut v_p: [u8], src: [u8], g: ForwardGeom, bpp: u64) {
+    for row in 0..g.height {
+        let sr = row * g.src_stride
+        let yr = row * g.y_stride
+        let ur = row * g.u_stride
+        let vr = row * g.v_stride
+        for x in 0..g.width {
+            let o = sr + x * bpp
+            let r = src[o].to_i32()
+            let gr = src[o + 1].to_i32()
+            let b = src[o + 2].to_i32()
+            y_p[yr + x] = clamp_u8(fcc_limited_y_raw(r, gr, b) >> 16)
+            u_p[ur + x] = clamp_u8(fcc_limited_u_raw(r, gr, b) >> 16)
+            v_p[vr + x] = clamp_u8(fcc_limited_v_raw(r, gr, b) >> 16)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis B specialized forward NV12 loops (interleaved U, V; edge-replicated).
+// ---------------------------------------------------------------------------
+
+priv fn fwd_nv12_bt601_full(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt601_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt601_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt601_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt601_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt601_full_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt601_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_bt601_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt601_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt601_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt601_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt601_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt601_limited_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt601_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_bt709_full(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt709_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt709_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt709_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt709_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt709_full_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt709_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_bt709_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt709_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt709_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt709_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt709_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt709_limited_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt709_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_bt2020_full(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt2020_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt2020_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt2020_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt2020_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt2020_full_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt2020_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_bt2020_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(bt2020_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(bt2020_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(bt2020_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(bt2020_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(bt2020_limited_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(bt2020_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_smpte240_full(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(smpte240_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(smpte240_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(smpte240_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(smpte240_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(smpte240_full_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(smpte240_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_smpte240_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(smpte240_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(smpte240_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(smpte240_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(smpte240_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(smpte240_limited_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(smpte240_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_fcc_full(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(fcc_full_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(fcc_full_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(fcc_full_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(fcc_full_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(fcc_full_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(fcc_full_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+priv fn fwd_nv12_fcc_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: BiplanarForwardGeom, bpp: u64) {
+    let last_x = g.width - 1
+    let last_y = g.height - 1
+    for cy in 0..g.chroma_height {
+        let row0 = cy * 2
+        let row1 = if row0 + 1 < last_y { row0 + 1 } else { last_y }
+        let s0 = row0 * g.src_stride
+        let s1 = row1 * g.src_stride
+        let y0 = row0 * g.y_stride
+        let y1 = row1 * g.y_stride
+        let uvr = cy * g.uv_stride
+        for cx in 0..g.chroma_width {
+            let col0 = cx * 2
+            let col1 = if col0 + 1 < last_x { col0 + 1 } else { last_x }
+            let o00 = s0 + col0 * bpp
+            let o01 = s0 + col1 * bpp
+            let o10 = s1 + col0 * bpp
+            let o11 = s1 + col1 * bpp
+            let r00 = src[o00].to_i32()
+            let g00 = src[o00 + 1].to_i32()
+            let b00 = src[o00 + 2].to_i32()
+            let r01 = src[o01].to_i32()
+            let g01 = src[o01 + 1].to_i32()
+            let b01 = src[o01 + 2].to_i32()
+            let r10 = src[o10].to_i32()
+            let g10 = src[o10 + 1].to_i32()
+            let b10 = src[o10 + 2].to_i32()
+            let r11 = src[o11].to_i32()
+            let g11 = src[o11 + 1].to_i32()
+            let b11 = src[o11 + 2].to_i32()
+            y_p[y0 + col0] = clamp_u8(fcc_limited_y_raw(r00, g00, b00) >> 16)
+            y_p[y0 + col1] = clamp_u8(fcc_limited_y_raw(r01, g01, b01) >> 16)
+            y_p[y1 + col0] = clamp_u8(fcc_limited_y_raw(r10, g10, b10) >> 16)
+            y_p[y1 + col1] = clamp_u8(fcc_limited_y_raw(r11, g11, b11) >> 16)
+            let ar = (r00 + r01 + r10 + r11 + 2) / 4
+            let ag = (g00 + g01 + g10 + g11 + 2) / 4
+            let ab = (b00 + b01 + b10 + b11 + 2) / 4
+            let uv_base = uvr + cx * 2
+            uv_p[uv_base] = clamp_u8(fcc_limited_u_raw(ar, ag, ab) >> 16)
+            uv_p[uv_base + 1] = clamp_u8(fcc_limited_v_raw(ar, ag, ab) >> 16)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis B specialized inverse planar loops (4:2:0, 4:2:2, 4:4:4 share chroma
+// shift `(x_shift, y_shift)` hoisted as integer constants: `(1,1)`, `(1,0)`,
+// `(0,0)` — zero runtime branch inside the pixel loop, specialized per kernel).
+// ---------------------------------------------------------------------------
+
+priv fn inv_planar_bt601_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt601_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_bt601_limited(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt601_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_bt709_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt709_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_bt709_limited(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt709_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_bt2020_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt2020_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_bt2020_limited(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt2020_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_smpte240_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(smpte240_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_smpte240_limited(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(smpte240_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_fcc_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(fcc_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_planar_fcc_limited(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let cy = y >> y_shift
+        let ur = cy * g.u_stride
+        let vr = cy * g.v_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let cx = x >> x_shift
+            let ly = y_p[yr + x].to_i32()
+            let cu = u_p[ur + cx].to_i32()
+            let cv = v_p[vr + cx].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(fcc_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis B specialized inverse NV12 loops (nearest chroma `(x/2, y/2)`).
+// ---------------------------------------------------------------------------
+
+priv fn inv_nv12_bt601_full(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt601_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_bt601_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt601_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt601_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_bt709_full(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt709_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_bt709_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt709_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt709_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_bt2020_full(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt2020_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_bt2020_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(bt2020_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(bt2020_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_smpte240_full(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(smpte240_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_smpte240_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(smpte240_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(smpte240_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_fcc_full(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(fcc_full_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_full_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_full_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}
+
+priv fn inv_nv12_fcc_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarInverseGeom, bpp: u64) {
+    for y in 0..g.height {
+        let yr = y * g.y_stride
+        let uvr = (y / 2) * g.uv_stride
+        let dr = y * g.dst_stride
+        for x in 0..g.width {
+            let uv_base = uvr + (x / 2) * 2
+            let ly = y_p[yr + x].to_i32()
+            let cu = uv_p[uv_base].to_i32()
+            let cv = uv_p[uv_base + 1].to_i32()
+            write_px(mut dst, dr + x * bpp,
+                clamp_u8(fcc_limited_r_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_limited_g_raw(ly, cu, cv) >> 16),
+                clamp_u8(fcc_limited_b_raw(ly, cu, cv) >> 16),
+                bpp)
+        }
+    }
+}

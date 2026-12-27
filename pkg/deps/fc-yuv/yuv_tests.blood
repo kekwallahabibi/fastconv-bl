@@ -1,0 +1,875 @@
+namespace fc.yuv
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn all_matrices() -> Vec<StandardMatrix> {
+    [.Bt601, .Bt709, .Bt2020, .Smpte240, .Fcc]
+}
+
+priv fn all_ranges() -> Vec<Range> {
+    [.Full, .Limited]
+}
+
+priv fn to444(r: u8, g: u8, b: u8, range: Range, matrix: StandardMatrix) -> (u8, u8, u8) fails { Error } {
+    let src: Vec<u8> = [r, g, b]
+    let y: Vec<u8> = [0]
+    let u: Vec<u8> = [0]
+    let v: Vec<u8> = [0]
+    rgb_to_yuv444(mut y, 1, mut u, 1, mut v, 1, src, 3, 1, 1, range, matrix, .Balanced)?
+    (y[0], u[0], v[0])
+}
+
+priv fn from444(yv: u8, uv: u8, vv: u8, range: Range, matrix: StandardMatrix) -> (u8, u8, u8) fails { Error } {
+    let y: Vec<u8> = [yv]
+    let u: Vec<u8> = [uv]
+    let v: Vec<u8> = [vv]
+    let dst: Vec<u8> = [0, 0, 0]
+    yuv444_to_rgb(y, 1, u, 1, v, 1, mut dst, 3, 1, 1, range, matrix)?
+    (dst[0], dst[1], dst[2])
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact Kr/Kb rational derivation guard for all 10 forward + 10 inverse
+//    literal-constant kernels (recovers every coefficient and offset via basis
+//    evaluation — even a +/- 1 literal drift fails immediately).
+// ---------------------------------------------------------------------------
+
+priv fn kr_kb(matrix: StandardMatrix) -> (i64, i64, i64) {
+    match matrix {
+        .Bt601 => (299, 114, 1000),
+        .Bt709 => (2126, 722, 10000),
+        .Bt2020 => (2627, 593, 10000),
+        .Smpte240 => (212, 87, 1000),
+        .Fcc => (300, 110, 1000),
+    }
+}
+
+priv fn div_round(numerator: i64, denominator: i64) -> i64 {
+    if numerator >= 0 {
+        (numerator + denominator / 2) / denominator
+    } else {
+        -((-numerator + denominator / 2) / denominator)
+    }
+}
+
+priv fn fixed16(numerator: i64, denominator: i64) -> i32 {
+    div_round(numerator << 16, denominator).to_i32()
+}
+
+priv fn check_fwd_kernel(
+    matrix: StandardMatrix,
+    limited: bool,
+    y0: i32, y1: i32, y2: i32, y_off: i32,
+    u0: i32, u1: i32, u2: i32, u_off: i32,
+    v0: i32, v1: i32, v2: i32, v_off: i32,
+) {
+    let (kr, kb, den) = kr_kb(matrix)
+    let kg = den - kr - kb
+    let (ln, ld): (i64, i64) = if limited { (219, 255) } else { (1, 1) }
+    let (cn, cd): (i64, i64) = if limited { (112, 255) } else { (1, 2) }
+    let ey0 = fixed16(ln * kr, ld * den)
+    let ey1 = fixed16(ln * kg, ld * den)
+    let ey2 = fixed16(ln * kb, ld * den)
+    let ey_off = if limited { 16 << 16 } else { 0 }
+    let eu0 = fixed16(-cn * kr, cd * (den - kb))
+    let eu1 = fixed16(-cn * kg, cd * (den - kb))
+    let eu2 = fixed16(cn, cd)
+    let ev0 = fixed16(cn, cd)
+    let ev1 = fixed16(-cn * kg, cd * (den - kr))
+    let ev2 = fixed16(-cn * kb, cd * (den - kr))
+    assert y0 == ey0
+    assert y1 == ey1
+    assert y2 == ey2
+    assert y_off == ey_off
+    assert u0 == eu0
+    assert u1 == eu1
+    assert u2 == eu2
+    assert u_off == 8388608
+    assert v0 == ev0
+    assert v1 == ev1
+    assert v2 == ev2
+    assert v_off == 8388608
+}
+
+priv fn check_inv_kernel(
+    matrix: StandardMatrix,
+    limited: bool,
+    r0: i32, r1: i32, r2: i32, ro: i32,
+    g0: i32, g1: i32, g2: i32, go: i32,
+    b0: i32, b1: i32, b2: i32, bo: i32,
+) {
+    let (kr, kb, den) = kr_kb(matrix)
+    let kg = den - kr - kb
+    let (ln, ld, black): (i64, i64, i64) = if limited { (255, 219, 16) } else { (1, 1, 0) }
+    let (cn, cd): (i64, i64) = if limited { (255, 224) } else { (1, 1) }
+    let lf = fixed16(ln, ld)
+    let rc = fixed16(2 * (den - kr) * cn, den * cd)
+    let bc = fixed16(2 * (den - kb) * cn, den * cd)
+    let gu = fixed16(-2 * kb * (den - kb) * cn, den * cd * kg)
+    let gv = fixed16(-2 * kr * (den - kr) * cn, den * cd * kg)
+    let ero = (-(lf.to_i64() * black + rc.to_i64() * 128)).to_i32()
+    let ego = (-(lf.to_i64() * black + gu.to_i64() * 128 + gv.to_i64() * 128)).to_i32()
+    let ebo = (-(lf.to_i64() * black + bc.to_i64() * 128)).to_i32()
+    assert r0 == lf
+    assert r1 == 0
+    assert r2 == rc
+    assert ro == ero
+    assert g0 == lf
+    assert g1 == gu
+    assert g2 == gv
+    assert go == ego
+    assert b0 == lf
+    assert b1 == bc
+    assert b2 == 0
+    assert bo == ebo
+}
+
+priv fn recover_fwd(
+    matrix: StandardMatrix,
+    limited: bool,
+    y_fn: (i32, i32, i32) -> i32,
+    u_fn: (i32, i32, i32) -> i32,
+    v_fn: (i32, i32, i32) -> i32,
+) {
+    let yb = y_fn(0, 0, 0)
+    let ub = u_fn(0, 0, 0)
+    let vb = v_fn(0, 0, 0)
+    check_fwd_kernel(
+        matrix, limited,
+        y_fn(1, 0, 0) - yb, y_fn(0, 1, 0) - yb, y_fn(0, 0, 1) - yb, yb - 32768,
+        u_fn(1, 0, 0) - ub, u_fn(0, 1, 0) - ub, u_fn(0, 0, 1) - ub, ub - 32768,
+        v_fn(1, 0, 0) - vb, v_fn(0, 1, 0) - vb, v_fn(0, 0, 1) - vb, vb - 32768,
+    )
+}
+
+priv fn recover_inv(
+    matrix: StandardMatrix,
+    limited: bool,
+    r_fn: (i32, i32, i32) -> i32,
+    g_fn: (i32, i32, i32) -> i32,
+    b_fn: (i32, i32, i32) -> i32,
+) {
+    let rb = r_fn(0, 0, 0)
+    let gb = g_fn(0, 0, 0)
+    let bb = b_fn(0, 0, 0)
+    check_inv_kernel(
+        matrix, limited,
+        r_fn(1, 0, 0) - rb, r_fn(0, 1, 0) - rb, r_fn(0, 0, 1) - rb, rb - 32768,
+        g_fn(1, 0, 0) - gb, g_fn(0, 1, 0) - gb, g_fn(0, 0, 1) - gb, gb - 32768,
+        b_fn(1, 0, 0) - bb, b_fn(0, 1, 0) - bb, b_fn(0, 0, 1) - bb, bb - 32768,
+    )
+}
+
+test "literal kernels match kr kb derivation" {
+    // Also verify arithmetic right-shift floors negative values toward -inf.
+    let neg_one: i32 = -1
+    assert (neg_one >> 16) == -1
+    assert (bt601_limited_r_raw(0, 0, 0) >> 16) == -223
+    assert clamp_u8(bt601_limited_r_raw(0, 0, 0) >> 16) == 0
+    assert clamp_u8(bt601_limited_r_raw(255, 128, 255) >> 16) == 255
+
+    recover_fwd(.Bt601, false, bt601_full_y_raw, bt601_full_u_raw, bt601_full_v_raw)
+    recover_fwd(.Bt601, true, bt601_limited_y_raw, bt601_limited_u_raw, bt601_limited_v_raw)
+    recover_fwd(.Bt709, false, bt709_full_y_raw, bt709_full_u_raw, bt709_full_v_raw)
+    recover_fwd(.Bt709, true, bt709_limited_y_raw, bt709_limited_u_raw, bt709_limited_v_raw)
+    recover_fwd(.Bt2020, false, bt2020_full_y_raw, bt2020_full_u_raw, bt2020_full_v_raw)
+    recover_fwd(.Bt2020, true, bt2020_limited_y_raw, bt2020_limited_u_raw, bt2020_limited_v_raw)
+    recover_fwd(.Smpte240, false, smpte240_full_y_raw, smpte240_full_u_raw, smpte240_full_v_raw)
+    recover_fwd(.Smpte240, true, smpte240_limited_y_raw, smpte240_limited_u_raw, smpte240_limited_v_raw)
+    recover_fwd(.Fcc, false, fcc_full_y_raw, fcc_full_u_raw, fcc_full_v_raw)
+    recover_fwd(.Fcc, true, fcc_limited_y_raw, fcc_limited_u_raw, fcc_limited_v_raw)
+
+    recover_inv(.Bt601, false, bt601_full_r_raw, bt601_full_g_raw, bt601_full_b_raw)
+    recover_inv(.Bt601, true, bt601_limited_r_raw, bt601_limited_g_raw, bt601_limited_b_raw)
+    recover_inv(.Bt709, false, bt709_full_r_raw, bt709_full_g_raw, bt709_full_b_raw)
+    recover_inv(.Bt709, true, bt709_limited_r_raw, bt709_limited_g_raw, bt709_limited_b_raw)
+    recover_inv(.Bt2020, false, bt2020_full_r_raw, bt2020_full_g_raw, bt2020_full_b_raw)
+    recover_inv(.Bt2020, true, bt2020_limited_r_raw, bt2020_limited_g_raw, bt2020_limited_b_raw)
+    recover_inv(.Smpte240, false, smpte240_full_r_raw, smpte240_full_g_raw, smpte240_full_b_raw)
+    recover_inv(.Smpte240, true, smpte240_limited_r_raw, smpte240_limited_g_raw, smpte240_limited_b_raw)
+    recover_inv(.Fcc, false, fcc_full_r_raw, fcc_full_g_raw, fcc_full_b_raw)
+    recover_inv(.Fcc, true, fcc_limited_r_raw, fcc_limited_g_raw, fcc_limited_b_raw)
+}
+
+test "arithmetic right shift negative floor semantics" {
+    let neg1: i32 = -1
+    let neg_big: i32 = -65537
+    let neg_exact: i32 = -65536
+    assert (neg1 >> 16) == -1
+    assert (neg_big >> 16) == -2
+    assert (neg_exact >> 16) == -1
+    // Extreme out-of-gamut YUV inputs exercise negative clamp to 0 and >255 clamp to 255.
+    let (r0, g0, b0) = from444(0, 255, 0, .Limited, .Bt601)?
+    assert r0 == 0
+    assert g0 == 36
+    assert b0 == 238
+    let (r_neg, g_neg, b_neg) = from444(0, 255, 255, .Limited, .Bt601)?
+    assert g_neg == 0
+    assert r_neg == 184
+    assert b_neg == 238
+    let (r1, g1, b1) = from444(255, 0, 255, .Limited, .Bt709)?
+    assert r1 == 255
+    assert g1 == 238
+    assert b1 == 8
+    let (_r2, _g2, b2) = from444(0, 0, 255, .Limited, .Bt709)?
+    assert b2 == 0
+    let (_r3, _g3, b3) = from444(255, 255, 255, .Limited, .Bt709)?
+    assert b3 == 255
+}
+
+// ---------------------------------------------------------------------------
+// 2. BT.601 primaries match formula.
+// ---------------------------------------------------------------------------
+
+test "bt601 primaries match formula" {
+    let red = to444(255, 0, 0, .Full, .Bt601)?
+    assert abs_diff_u8(red.0, 76) <= 1
+    assert abs_diff_u8(red.1, 85) <= 1
+    assert abs_diff_u8(red.2, 255) <= 1
+
+    let green = to444(0, 255, 0, .Full, .Bt601)?
+    assert abs_diff_u8(green.0, 150) <= 1
+    assert abs_diff_u8(green.1, 44) <= 1
+    assert abs_diff_u8(green.2, 21) <= 1
+
+    let blue = to444(0, 0, 255, .Full, .Bt601)?
+    assert abs_diff_u8(blue.0, 29) <= 1
+    assert abs_diff_u8(blue.1, 255) <= 1
+    assert abs_diff_u8(blue.2, 107) <= 1
+
+    let white = to444(255, 255, 255, .Full, .Bt601)?
+    assert abs_diff_u8(white.0, 255) <= 1
+    assert abs_diff_u8(white.1, 128) <= 1
+    assert abs_diff_u8(white.2, 128) <= 1
+
+    let black = to444(0, 0, 0, .Full, .Bt601)?
+    assert abs_diff_u8(black.0, 0) <= 1
+    assert abs_diff_u8(black.1, 128) <= 1
+    assert abs_diff_u8(black.2, 128) <= 1
+
+    let lred = to444(255, 0, 0, .Limited, .Bt601)?
+    assert abs_diff_u8(lred.0, 82) <= 1
+    assert abs_diff_u8(lred.1, 90) <= 1
+    assert abs_diff_u8(lred.2, 240) <= 1
+}
+
+// ---------------------------------------------------------------------------
+// 3. Every matrix and range roundtrips sampled colours (tol <= 2).
+// ---------------------------------------------------------------------------
+
+test "every matrix and range roundtrips sampled colours" {
+    let colours: Vec<(u8, u8, u8)> = [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 255),
+        (0, 0, 0),
+        (16, 32, 48),
+        (180, 96, 40),
+        (10, 200, 90),
+        (90, 10, 200),
+        (37, 141, 219),
+    ]
+    let matrices = all_matrices()
+    let ranges = all_ranges()
+    for matrix in matrices {
+        for range in ranges {
+            for c in colours {
+                let (yv, uv, vv) = to444(c.0, c.1, c.2, range, matrix)?
+                let (br, bg, bb) = from444(yv, uv, vv, range, matrix)?
+                assert abs_diff_u8(br, c.0) <= 2
+                assert abs_diff_u8(bg, c.1) <= 2
+                assert abs_diff_u8(bb, c.2) <= 2
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Gradient / sweep coverage across all 5 matrices x 2 ranges.
+// ---------------------------------------------------------------------------
+
+test "gradients monotonic and within range bounds" {
+    let matrices = all_matrices()
+    let ranges = all_ranges()
+    let w: u32 = 256
+    let h: u32 = 16
+    let total = w.to_u64() * h.to_u64()
+    let src: Vec<u8> = Vec.filled(total * 3, 0)
+    for row in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let base = (row * w.to_u64() + x) * 3
+            if row < 4 {
+                // Horizontal gray ramp 0..=255.
+                let g = x.to_u8()
+                src[base] = g
+                src[base + 1] = g
+                src[base + 2] = g
+            } else if row < 8 {
+                // Horizontal R/G/B sweep.
+                src[base] = x.to_u8()
+                src[base + 1] = (255 - x).to_u8()
+                src[base + 2] = ((x * 3) % 256).to_u8()
+            } else {
+                // Vertical + diagonal sweep covering primaries & extremes.
+                src[base] = ((row * 16) % 256).to_u8()
+                src[base + 1] = ((x + row * 11) % 256).to_u8()
+                src[base + 2] = ((255 - (row * 15) % 256)).to_u8()
+            }
+        }
+    }
+    let y_p: Vec<u8> = Vec.filled(total, 0)
+    let u_p: Vec<u8> = Vec.filled(total, 0)
+    let v_p: Vec<u8> = Vec.filled(total, 0)
+    for matrix in matrices {
+        for range in ranges {
+            rgb_to_yuv444(mut y_p, w, mut u_p, w, mut v_p, w, src, w * 3, w, h, range, matrix, .Balanced)?
+            // Gray ramp monotonicity, neutral chroma, and exact range extrema.
+            let prev = y_p[0]
+            let min_y: u8 = 255
+            let max_y: u8 = 0
+            for x in 0..w.to_u64() {
+                let gy = y_p[x]
+                if x > 0 {
+                    assert gy >= prev
+                }
+                prev = gy
+                if gy < min_y { min_y = gy }
+                if gy > max_y { max_y = gy }
+                // Neutral gray must sit at chroma 128 across all matrices/ranges.
+                assert abs_diff_u8(u_p[x], 128) <= 1
+                assert abs_diff_u8(v_p[x], 128) <= 1
+            }
+            match range {
+                .Limited => {
+                    assert min_y == 16
+                    assert max_y == 235
+                    for i in 0..total {
+                        assert y_p[i] >= 16 && y_p[i] <= 235
+                        assert u_p[i] >= 16 && u_p[i] <= 240
+                        assert v_p[i] >= 16 && v_p[i] <= 240
+                    }
+                },
+                .Full => {
+                    assert min_y == 0
+                    assert max_y == 255
+                },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Odd dimensions edge replication (1x1, 1x5, 5x1, 3x3 for I420 and NV12).
+// ---------------------------------------------------------------------------
+
+priv fn check_odd_dim(w: u32, h: u32) fails { Error } {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cw = ((wu + 1) / 2).to_u32()
+    let ch = ((hu + 1) / 2).to_u32()
+    let src: Vec<u8> = Vec.filled(wu * hu * 3, 0)
+    for i in 0..(wu * hu * 3) {
+        src[i] = ((i * 37 + 13) % 256).to_u8()
+    }
+    let y420: Vec<u8> = Vec.filled(wu * hu, 0)
+    let u420: Vec<u8> = Vec.filled(cw.to_u64() * ch.to_u64(), 0)
+    let v420: Vec<u8> = Vec.filled(cw.to_u64() * ch.to_u64(), 0)
+    rgb_to_yuv420(mut y420, w, mut u420, cw, mut v420, cw, src, w * 3, w, h, .Full, .Bt709, .Balanced)?
+
+    let y_nv: Vec<u8> = Vec.filled(wu * hu, 0)
+    let uv_nv: Vec<u8> = Vec.filled(cw.to_u64() * 2 * ch.to_u64(), 0)
+    rgb_to_yuv_nv12(mut y_nv, w, mut uv_nv, cw * 2, src, w * 3, w, h, .Full, .Bt709, .Balanced)?
+
+    let y444: Vec<u8> = Vec.filled(wu * hu, 0)
+    let u444: Vec<u8> = Vec.filled(wu * hu, 0)
+    let v444: Vec<u8> = Vec.filled(wu * hu, 0)
+    rgb_to_yuv444(mut y444, w, mut u444, w, mut v444, w, src, w * 3, w, h, .Full, .Bt709, .Balanced)?
+
+    for i in 0..(wu * hu) {
+        assert y420[i] == y444[i]
+        assert y_nv[i] == y444[i]
+    }
+    // Bottom-right chroma sample covers only pixel (w - 1, h - 1), edge-replicated.
+    let last_c = cw.to_u64() * ch.to_u64() - 1
+    let last_p = wu * hu - 1
+    assert u420[last_c] == u444[last_p]
+    assert v420[last_c] == v444[last_p]
+    assert uv_nv[last_c * 2] == u444[last_p]
+    assert uv_nv[last_c * 2 + 1] == v444[last_p]
+}
+
+test "odd size 420 and nv12 replicate edges" {
+    check_odd_dim(3, 3)?
+    check_odd_dim(1, 1)?
+    check_odd_dim(1, 5)?
+    check_odd_dim(5, 1)?
+}
+
+// ---------------------------------------------------------------------------
+// 6. Padded strides honoured, padding untouched, exact boundary accepted.
+// ---------------------------------------------------------------------------
+
+test "padded strides are honoured and padding untouched" {
+    let w: u32 = 4
+    let h: u32 = 2
+    let src_stride: u32 = w * 3 + 2
+    let src: Vec<u8> = Vec.filled(src_stride.to_u64() * h.to_u64(), 0xEE)
+    for row in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let base = row * src_stride.to_u64() + x * 3
+            src[base] = ((row * 37 + x * 11) % 256).to_u8()
+            src[base + 1] = ((row * 17 + x * 29) % 256).to_u8()
+            src[base + 2] = ((row * 7 + x * 41) % 256).to_u8()
+        }
+    }
+    let y_stride: u32 = w + 3
+    let c_stride: u32 = w / 2 + 1
+    let y: Vec<u8> = Vec.filled(y_stride.to_u64() * h.to_u64(), 0xEE)
+    let u: Vec<u8> = Vec.filled(c_stride.to_u64(), 0xEE)
+    let v: Vec<u8> = Vec.filled(c_stride.to_u64(), 0xEE)
+    rgb_to_yuv420(mut y, y_stride, mut u, c_stride, mut v, c_stride, src, src_stride, w, h, .Limited, .Bt601, .Balanced)?
+    for row in 0..h.to_u64() {
+        for x in w.to_u64()..y_stride.to_u64() {
+            assert y[row * y_stride.to_u64() + x] == 0xEE
+        }
+    }
+    assert u[2] == 0xEE
+    assert v[2] == 0xEE
+    assert y[0] != 0xEE
+
+    let dst_stride: u32 = w * 3 + 5
+    let dst: Vec<u8> = Vec.filled(dst_stride.to_u64() * h.to_u64(), 0xEE)
+    yuv420_to_rgb(y, y_stride, u, c_stride, v, c_stride, mut dst, dst_stride, w, h, .Limited, .Bt601)?
+    for row in 0..h.to_u64() {
+        for x in (w.to_u64() * 3)..dst_stride.to_u64() {
+            assert dst[row * dst_stride.to_u64() + x] == 0xEE
+        }
+    }
+
+    // Exact-boundary buffer `(rows - 1) * stride + row_len` accepted (no trailing pad on last row).
+    let exact_src_len = (h.to_u64() - 1) * src_stride.to_u64() + (w.to_u64() * 3)
+    let exact_y_len = (h.to_u64() - 1) * y_stride.to_u64() + w.to_u64()
+    let exact_dst_len = (h.to_u64() - 1) * dst_stride.to_u64() + (w.to_u64() * 3)
+    let exact_src: Vec<u8> = src.slice(0, exact_src_len)
+    let exact_y: Vec<u8> = Vec.filled(exact_y_len, 0xEE)
+    let exact_u: Vec<u8> = Vec.filled(2, 0xEE)
+    let exact_v: Vec<u8> = Vec.filled(2, 0xEE)
+    rgb_to_yuv420(mut exact_y, y_stride, mut exact_u, 2, mut exact_v, 2, exact_src, src_stride, w, h, .Limited, .Bt601, .Balanced)?
+    assert exact_y[0] == y[0]
+    assert exact_y[exact_y_len - 1] == y[y_stride.to_u64() + w.to_u64() - 1]
+    let edst: Vec<u8> = Vec.filled(exact_dst_len, 0xEE)
+    yuv420_to_rgb(exact_y, y_stride, exact_u, 2, exact_v, 2, mut edst, dst_stride, w, h, .Limited, .Bt601)?
+    for x in w.to_u64()..y_stride.to_u64() {
+        assert exact_y[x] == 0xEE
+    }
+    for x in (w.to_u64() * 3)..dst_stride.to_u64() {
+        assert edst[x] == 0xEE
+    }
+
+    // Swizzle padded stride preserves sentinel padding.
+    let sw_dst: Vec<u8> = Vec.filled(dst_stride.to_u64() * h.to_u64(), 0xEE)
+    rgb_to_bgr(src, src_stride, mut sw_dst, dst_stride, w, h)?
+    for row in 0..h.to_u64() {
+        for x in (w.to_u64() * 3)..dst_stride.to_u64() {
+            assert sw_dst[row * dst_stride.to_u64() + x] == 0xEE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Short buffers, bad strides, zero dims, SizeOverflow, non-destructive errors.
+// ---------------------------------------------------------------------------
+
+test "short buffers bad strides and overflow errors" {
+    let rgb: Vec<u8> = Vec.filled(12, 128)
+    let y: Vec<u8> = Vec.filled(4, 0xAA)
+    let u: Vec<u8> = Vec.filled(1, 0xAA)
+    let v: Vec<u8> = Vec.filled(1, 0xAA)
+
+    // Zero dimensions (width = 0 and height = 0).
+    let r_zw = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v, 1, rgb, 6, 0, 2, .Full, .Bt601, .Balanced)? }
+    assert r_zw is .Err(.ZeroDimension)
+    let r_zh = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v, 1, rgb, 6, 2, 0, .Full, .Bt601, .Balanced)? }
+    assert r_zh is .Err(.ZeroDimension)
+
+    // Invalid stride on luma, source, U, and V planes.
+    let r_ys = try { rgb_to_yuv420(mut y, 1, mut u, 1, mut v, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_ys is .Err(.InvalidStride { plane: .Luma, stride: 1, required: 2 })
+    let r_ss = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v, 1, rgb, 5, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_ss is .Err(.InvalidStride { plane: .Source, stride: 5, required: 6 })
+    let r_us = try { rgb_to_yuv420(mut y, 2, mut u, 0, mut v, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_us is .Err(.InvalidStride { plane: .U, stride: 0, required: 1 })
+    let r_vs = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v, 0, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_vs is .Err(.InvalidStride { plane: .V, stride: 0, required: 1 })
+    assert format(.InvalidStride { plane: .Luma, stride: 1, required: 2 }) == "luma plane stride 1 is below the required 2"
+    assert format(.BufferTooShort { plane: .U, len: 0, required: 1 }) == "U plane buffer length 0 is below the required 1"
+    assert format(.ZeroDimension) == "image width and height must be non-zero"
+    assert format(.SizeOverflow) == "image size computation overflowed"
+
+    // 1-byte-short checks for fwd420 (source, y, u, v) + non-destructive check!
+    let r_s420 = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v, 1, rgb.view_of()[0..11], 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_s420 is .Err(.BufferTooShort { plane: .Source, len: 11, required: 12 })
+    let r_y420 = try { rgb_to_yuv420(mut y.items.slice_mut(0, 3), 2, mut u, 1, mut v, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_y420 is .Err(.BufferTooShort { plane: .Luma, len: 3, required: 4 })
+    let r_u420 = try { rgb_to_yuv420(mut y, 2, mut u.items.slice_mut(0, 0), 1, mut v, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_u420 is .Err(.BufferTooShort { plane: .U, len: 0, required: 1 })
+    let r_v420 = try { rgb_to_yuv420(mut y, 2, mut u, 1, mut v.items.slice_mut(0, 0), 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_v420 is .Err(.BufferTooShort { plane: .V, len: 0, required: 1 })
+    // Destination bytes MUST remain untouched after every failed validation!
+    for i in 0..4 {
+        assert y[i] == 0xAA
+    }
+    assert u[0] == 0xAA
+    assert v[0] == 0xAA
+
+    // fwd444 short planes + bad stride.
+    let y4: Vec<u8> = Vec.filled(4, 0)
+    let u4: Vec<u8> = Vec.filled(4, 0)
+    let v4: Vec<u8> = Vec.filled(4, 0)
+    let r_444_u = try { rgb_to_yuv444(mut y4, 2, mut u4.items.slice_mut(0, 3), 2, mut v4, 2, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_444_u is .Err(.BufferTooShort { plane: .U, len: 3, required: 4 })
+    let r_444_vs = try { rgb_to_yuv444(mut y4, 2, mut u4, 2, mut v4, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_444_vs is .Err(.InvalidStride { plane: .V, stride: 1, required: 2 })
+
+    // fwd_nv12 short uv + bad stride.
+    let uv: Vec<u8> = Vec.filled(2, 0)
+    let r_nv_uv = try { rgb_to_yuv_nv12(mut y4, 2, mut uv.items.slice_mut(0, 1), 2, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_nv_uv is .Err(.BufferTooShort { plane: .InterleavedChroma, len: 1, required: 2 })
+    let r_nv_s = try { rgb_to_yuv_nv12(mut y4, 2, mut uv, 1, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_nv_s is .Err(.InvalidStride { plane: .InterleavedChroma, stride: 1, required: 2 })
+
+    // inv420 / inv422 / inv444 / inv400 / inv_nv12 / gbr / swizzle3 / swizzle4 errors.
+    let dst: Vec<u8> = Vec.filled(12, 0xCC)
+    let r_i420 = try { yuv420_to_rgb(y4, 2, u, 1, v, 1, mut dst.items.slice_mut(0, 11), 6, 2, 2, .Full, .Bt601)? }
+    assert r_i420 is .Err(.BufferTooShort { plane: .Destination, len: 11, required: 12 })
+    let r_i420_ds = try { yuv420_to_rgb(y4, 2, u, 1, v, 1, mut dst, 5, 2, 2, .Full, .Bt601)? }
+    assert r_i420_ds is .Err(.InvalidStride { plane: .Destination, stride: 5, required: 6 })
+    let r_i420_v = try { yuv420_to_rgb(y4, 2, u, 1, v.view_of()[0..0], 1, mut dst, 6, 2, 2, .Full, .Bt601)? }
+    assert r_i420_v is .Err(.BufferTooShort { plane: .V, len: 0, required: 1 })
+    assert dst[0] == 0xCC
+
+    let r_i422 = try { yuv422_to_rgb(y4, 2, u, 1, v, 1, mut dst, 6, 2, 2, .Full, .Bt601)? }
+    assert r_i422 is .Err(.BufferTooShort { plane: .U, len: 1, required: 2 })
+
+    let r_i444 = try { yuv444_to_rgb(y4, 2, u4, 2, v4.view_of()[0..3], 2, mut dst, 6, 2, 2, .Full, .Bt601)? }
+    assert r_i444 is .Err(.BufferTooShort { plane: .V, len: 3, required: 4 })
+
+    let r_i400 = try { yuv400_to_rgb(y4.view_of()[0..3], 2, mut dst, 6, 2, 2, .Full, .Bt601)? }
+    assert r_i400 is .Err(.BufferTooShort { plane: .Luma, len: 3, required: 4 })
+    let r_i400_s = try { yuv400_to_rgb(y4, 2, mut dst, 5, 2, 2, .Full, .Bt601)? }
+    assert r_i400_s is .Err(.InvalidStride { plane: .Destination, stride: 5, required: 6 })
+
+    let r_inv12 = try { yuv_nv12_to_rgb(y4, 2, uv.view_of()[0..1], 2, mut dst, 6, 2, 2, .Full, .Bt601, .Balanced)? }
+    assert r_inv12 is .Err(.BufferTooShort { plane: .InterleavedChroma, len: 1, required: 2 })
+
+    let r_gbr_g = try { gbr_to_rgb(y4.view_of()[0..3], 2, u4, 2, v4, 2, mut dst, 6, 2, 2, .Full)? }
+    assert r_gbr_g is .Err(.BufferTooShort { plane: .Green, len: 3, required: 4 })
+    let r_gbr_b = try { gbr_to_rgb(y4, 2, u4.view_of()[0..3], 2, v4, 2, mut dst, 6, 2, 2, .Full)? }
+    assert r_gbr_b is .Err(.BufferTooShort { plane: .Blue, len: 3, required: 4 })
+    let r_gbr_r = try { gbr_to_rgb(y4, 2, u4, 2, v4.view_of()[0..3], 2, mut dst, 6, 2, 2, .Full)? }
+    assert r_gbr_r is .Err(.BufferTooShort { plane: .Red, len: 3, required: 4 })
+
+    let r_sw3 = try { rgb_to_bgr(rgb, 6, mut dst.items.slice_mut(0, 11), 6, 2, 2)? }
+    assert r_sw3 is .Err(.BufferTooShort { plane: .Destination, len: 11, required: 12 })
+    let rgba: Vec<u8> = Vec.filled(16, 0)
+    let dst4: Vec<u8> = Vec.filled(16, 0)
+    let r_sw4 = try { rgba_to_bgra(rgba, 8, mut dst4.items.slice_mut(0, 15), 8, 2, 2)? }
+    assert r_sw4 is .Err(.BufferTooShort { plane: .Destination, len: 15, required: 16 })
+    let r_sw4_s = try { rgba_to_bgra(rgba, 7, mut dst4, 8, 2, 2)? }
+    assert r_sw4_s is .Err(.InvalidStride { plane: .Source, stride: 7, required: 8 })
+
+    // SizeOverflow checks (MUST return .SizeOverflow, never trap!).
+    let max_u32 = std.u32.MAX
+    let r_ov1 = try { rgb_to_bgr(rgb, max_u32, mut dst, max_u32, max_u32, max_u32)? }
+    assert r_ov1 is .Err(.SizeOverflow)
+    let r_ov2 = try { rgb_to_bgr(rgb, max_u32, mut dst, max_u32, 1, max_u32)? }
+    assert r_ov2 is .Err(.SizeOverflow)
+    let r_ov3 = try { yuv400_to_rgb(y4, max_u32, mut dst, max_u32, max_u32, max_u32, .Full, .Bt601)? }
+    assert r_ov3 is .Err(.SizeOverflow)
+    let r_ov4 = try { rgb_to_yuv420(mut y4, max_u32, mut u, max_u32, mut v, max_u32, rgb, max_u32, 2000000000, 1, .Full, .Bt601, .Balanced)? }
+    assert r_ov4 is .Err(.SizeOverflow)
+    let r_ov5 = try { yuv400_to_rgb(y4, 3000000000, mut dst, 3000000000, 1, 3074457347, .Full, .Bt601)? }
+    assert r_ov5 is .Err(.SizeOverflow)
+    let r_ov6 = try { rgb_to_yuv420(mut y4, max_u32, mut u, max_u32, mut v, max_u32, rgb, max_u32, max_u32, 2, .Full, .Bt601, .Balanced)? }
+    assert r_ov6 is .Err(.SizeOverflow)
+}
+
+// ---------------------------------------------------------------------------
+// 8. NV12 interleaves U then V and roundtrips.
+// ---------------------------------------------------------------------------
+
+test "nv12 interleaves and roundtrips" {
+    let rgb: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]
+    let y: Vec<u8> = Vec.filled(4, 0)
+    let uv: Vec<u8> = Vec.filled(2, 0)
+    rgb_to_yuv_nv12(mut y, 2, mut uv, 2, rgb, 6, 2, 2, .Full, .Bt601, .Balanced)?
+    let (_, su, sv) = to444(255, 0, 0, .Full, .Bt601)?
+    assert uv[0] == su
+    assert uv[1] == sv
+
+    let back: Vec<u8> = Vec.filled(12, 0)
+    yuv_nv12_to_rgb(y, 2, uv, 2, mut back, 6, 2, 2, .Full, .Bt601, .Balanced)?
+    for i in 0..4 {
+        let base = i * 3
+        assert abs_diff_u8(back[base], 255) <= 2
+        assert abs_diff_u8(back[base + 1], 0) <= 2
+        assert abs_diff_u8(back[base + 2], 0) <= 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. YUV 4:2:2 inverse nearest chroma (2x1 and odd 3x2).
+// ---------------------------------------------------------------------------
+
+test "yuv422 inverse nearest chroma" {
+    let (ly, lu, lv) = to444(200, 150, 20, .Full, .Bt601)?
+    let y2: Vec<u8> = [ly, ly]
+    let u2: Vec<u8> = [lu]
+    let v2: Vec<u8> = [lv]
+    let rgb2: Vec<u8> = Vec.filled(6, 0)
+    yuv422_to_rgb(y2, 2, u2, 1, v2, 1, mut rgb2, 6, 2, 1, .Full, .Bt601)?
+    for i in 0..2 {
+        let base = i * 3
+        assert abs_diff_u8(rgb2[base], 200) <= 2
+        assert abs_diff_u8(rgb2[base + 1], 150) <= 2
+        assert abs_diff_u8(rgb2[base + 2], 20) <= 2
+    }
+
+    // Odd 3x2: chroma width is ceil(3/2) = 2, height is 2.
+    let (ly2, lu2, lv2) = to444(30, 180, 220, .Full, .Bt709)?
+    let y3: Vec<u8> = [ly, ly, ly2, ly2, ly2, ly]
+    let u3: Vec<u8> = [lu, lu2, lu2, lu]
+    let v3: Vec<u8> = [lv, lv2, lv2, lv]
+    let rgb3: Vec<u8> = Vec.filled(18, 0)
+    yuv422_to_rgb(y3, 3, u3, 2, v3, 2, mut rgb3, 9, 3, 2, .Full, .Bt709)?
+    // Compare against explicit 4:4:4 expansion with nearest (x/2, y).
+    let u_full: Vec<u8> = [lu, lu, lu2, lu2, lu2, lu]
+    let v_full: Vec<u8> = [lv, lv, lv2, lv2, lv2, lv]
+    let rgb444: Vec<u8> = Vec.filled(18, 0)
+    yuv444_to_rgb(y3, 3, u_full, 3, v_full, 3, mut rgb444, 9, 3, 2, .Full, .Bt709)?
+    for i in 0..18 {
+        assert rgb3[i] == rgb444[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Grayscale and GBR expand by range only.
+// ---------------------------------------------------------------------------
+
+test "grayscale and gbr expand by range only" {
+    let gray: Vec<u8> = [16, 235, 128]
+    let rgb: Vec<u8> = Vec.filled(9, 0)
+    yuv400_to_rgb(gray, 3, mut rgb, 9, 3, 1, .Limited, .Bt709)?
+    let want: Vec<u8> = [0, 0, 0, 255, 255, 255, 130, 130, 130]
+    for i in 0..9 {
+        assert rgb[i] == want[i]
+    }
+
+    let gray_full: Vec<u8> = [200]
+    let rgba: Vec<u8> = Vec.filled(4, 0)
+    yuv400_to_rgba(gray_full, 1, mut rgba, 4, 1, 1, .Full, .Bt601)?
+    assert rgba[0] == 200
+    assert rgba[1] == 200
+    assert rgba[2] == 200
+    assert rgba[3] == 255
+
+    // GBR plane order: G, B, R.
+    let g_p: Vec<u8> = [10, 40]
+    let b_p: Vec<u8> = [20, 50]
+    let r_p: Vec<u8> = [30, 60]
+    let out: Vec<u8> = Vec.filled(6, 0)
+    gbr_to_rgb(g_p, 2, b_p, 2, r_p, 2, mut out, 6, 2, 1, .Full)?
+    let want_gbr: Vec<u8> = [30, 10, 20, 60, 40, 50]
+    for i in 0..6 {
+        assert out[i] == want_gbr[i]
+    }
+
+    let g_lim: Vec<u8> = [16, 235]
+    let b_lim: Vec<u8> = [128, 16]
+    let r_lim: Vec<u8> = [235, 128]
+    let out_rgba: Vec<u8> = Vec.filled(8, 0)
+    gbr_to_rgba(g_lim, 2, b_lim, 2, r_lim, 2, mut out_rgba, 8, 2, 1, .Limited)?
+    let want_gbr_lim: Vec<u8> = [255, 0, 130, 255, 130, 255, 0, 255]
+    for i in 0..8 {
+        assert out_rgba[i] == want_gbr_lim[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Swizzles swap channels and preserve alpha.
+// ---------------------------------------------------------------------------
+
+test "swizzles swap channels and keep alpha" {
+    let src: Vec<u8> = [1, 2, 3, 4, 5, 6]
+    let dst: Vec<u8> = Vec.filled(6, 0)
+    rgb_to_bgr(src, 6, mut dst, 6, 2, 1)?
+    let want3: Vec<u8> = [3, 2, 1, 6, 5, 4]
+    for i in 0..6 {
+        assert dst[i] == want3[i]
+    }
+    let back3: Vec<u8> = Vec.filled(6, 0)
+    rgb_to_bgr(dst, 6, mut back3, 6, 2, 1)?
+    for i in 0..6 {
+        assert back3[i] == src[i]
+    }
+
+    let src4: Vec<u8> = [1, 2, 3, 9, 4, 5, 6, 8]
+    let dst4: Vec<u8> = Vec.filled(8, 0)
+    rgba_to_bgra(src4, 8, mut dst4, 8, 2, 1)?
+    let want4: Vec<u8> = [3, 2, 1, 9, 6, 5, 4, 8]
+    for i in 0..8 {
+        assert dst4[i] == want4[i]
+    }
+    let back4: Vec<u8> = Vec.filled(8, 0)
+    rgba_to_bgra(dst4, 8, mut back4, 8, 2, 1)?
+    for i in 0..8 {
+        assert back4[i] == src4[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. RGBA alpha is ignored forward; inverse RGBA writes alpha 255.
+// ---------------------------------------------------------------------------
+
+test "rgba alpha is ignored forward and inverse writes 255" {
+    let rgba0: Vec<u8> = [10, 20, 30, 0, 200, 100, 50, 0, 15, 220, 90, 0, 80, 70, 60, 0]
+    let rgba255: Vec<u8> = [10, 20, 30, 255, 200, 100, 50, 255, 15, 220, 90, 255, 80, 70, 60, 255]
+    let y0: Vec<u8> = Vec.filled(4, 0)
+    let u0: Vec<u8> = Vec.filled(1, 0)
+    let v0: Vec<u8> = Vec.filled(1, 0)
+    let y1: Vec<u8> = Vec.filled(4, 0)
+    let u1: Vec<u8> = Vec.filled(1, 0)
+    let v1: Vec<u8> = Vec.filled(1, 0)
+
+    rgba_to_yuv420(mut y0, 2, mut u0, 1, mut v0, 1, rgba0, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    rgba_to_yuv420(mut y1, 2, mut u1, 1, mut v1, 1, rgba255, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    for i in 0..4 {
+        assert y0[i] == y1[i]
+    }
+    assert u0[0] == u1[0]
+    assert v0[0] == v1[0]
+
+    let y40: Vec<u8> = Vec.filled(4, 0)
+    let u40: Vec<u8> = Vec.filled(4, 0)
+    let v40: Vec<u8> = Vec.filled(4, 0)
+    let y41: Vec<u8> = Vec.filled(4, 0)
+    let u41: Vec<u8> = Vec.filled(4, 0)
+    let v41: Vec<u8> = Vec.filled(4, 0)
+    rgba_to_yuv444(mut y40, 2, mut u40, 2, mut v40, 2, rgba0, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    rgba_to_yuv444(mut y41, 2, mut u41, 2, mut v41, 2, rgba255, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    for i in 0..4 {
+        assert y40[i] == y41[i]
+        assert u40[i] == u41[i]
+        assert v40[i] == v41[i]
+    }
+
+    let uv0: Vec<u8> = Vec.filled(2, 0)
+    let uv1: Vec<u8> = Vec.filled(2, 0)
+    rgba_to_yuv_nv12(mut y0, 2, mut uv0, 2, rgba0, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    rgba_to_yuv_nv12(mut y1, 2, mut uv1, 2, rgba255, 8, 2, 2, .Full, .Bt2020, .Balanced)?
+    assert uv0[0] == uv1[0]
+    assert uv0[1] == uv1[1]
+
+    // Inverse RGBA writes alpha 255 for 4:2:0, 4:2:2, 4:4:4.
+    let out420: Vec<u8> = Vec.filled(16, 0)
+    yuv420_to_rgba(y0, 2, u0, 1, v0, 1, mut out420, 8, 2, 2, .Full, .Bt2020)?
+    let out444: Vec<u8> = Vec.filled(16, 0)
+    yuv444_to_rgba(y40, 2, u40, 2, v40, 2, mut out444, 8, 2, 2, .Full, .Bt2020)?
+    let u22: Vec<u8> = Vec.filled(2, 128)
+    let v22: Vec<u8> = Vec.filled(2, 128)
+    let out422: Vec<u8> = Vec.filled(16, 0)
+    yuv422_to_rgba(y0, 2, u22, 1, v22, 1, mut out422, 8, 2, 2, .Full, .Bt2020)?
+    for i in 0..4 {
+        let a_idx = i * 4 + 3
+        assert out420[a_idx] == 255
+        assert out444[a_idx] == 255
+        assert out422[a_idx] == 255
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Zero-alloc hot-loop proof via `@budget(max_heap_allocs: 0)`.
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_loops(
+    src: [u8],
+    mut y: [u8],
+    mut u: [u8],
+    mut v: [u8],
+    mut u444: [u8],
+    mut v444: [u8],
+    mut uv: [u8],
+    mut dst: [u8],
+    mut sw: [u8],
+    w: u32,
+    h: u32,
+) fails { Error } {
+    let cw = (w + 1) / 2
+    rgb_to_yuv420(mut y, w, mut u, cw, mut v, cw, src, w * 3, w, h, .Limited, .Bt709, .Balanced)?
+    rgb_to_yuv444(mut y, w, mut u444, w, mut v444, w, src, w * 3, w, h, .Full, .Bt601, .Balanced)?
+    rgb_to_yuv_nv12(mut y, w, mut uv, cw * 2, src, w * 3, w, h, .Limited, .Bt2020, .Balanced)?
+    yuv420_to_rgb(y, w, u, cw, v, cw, mut dst, w * 3, w, h, .Limited, .Bt709)?
+    yuv_nv12_to_rgb(y, w, uv, cw * 2, mut dst, w * 3, w, h, .Limited, .Bt2020, .Balanced)?
+    rgb_to_bgr(src, w * 3, mut sw, w * 3, w, h)?
+}
+
+test "hot loops perform zero heap allocations" {
+    let w: u32 = 16
+    let h: u32 = 16
+    let n = w.to_u64() * h.to_u64()
+    let c = ((w + 1) / 2).to_u64() * ((h + 1) / 2).to_u64()
+    let src: Vec<u8> = Vec.filled(n * 3, 120)
+    let y: Vec<u8> = Vec.filled(n, 0)
+    let u: Vec<u8> = Vec.filled(c, 0)
+    let v: Vec<u8> = Vec.filled(c, 0)
+    let u444: Vec<u8> = Vec.filled(n, 0)
+    let v444: Vec<u8> = Vec.filled(n, 0)
+    let uv: Vec<u8> = Vec.filled(c * 2, 0)
+    let dst: Vec<u8> = Vec.filled(n * 3, 0)
+    let sw: Vec<u8> = Vec.filled(n * 3, 0)
+    zero_alloc_hot_loops(src, mut y, mut u, mut v, mut u444, mut v444, mut uv, mut dst, mut sw, w, h)?
+    assert sw[0] == 120
+}
+
+// ---------------------------------------------------------------------------
+// 14. Deterministic LCG property sweep across all matrices and ranges.
+// ---------------------------------------------------------------------------
+
+priv fn xorshift32(state: u32) -> u32 {
+    let s = state ^ (state << 13)
+    s = s ^ (s >> 17)
+    s ^ (s << 5)
+}
+
+test "deterministic property sweep roundtrips and limited bounds" {
+    let matrices = all_matrices()
+    let ranges = all_ranges()
+    let seed: u32 = 2463534242
+    for _ in 0..256 {
+        seed = xorshift32(seed)
+        let r = (seed & 255).to_u8()
+        let g = ((seed >> 8) & 255).to_u8()
+        let b = ((seed >> 16) & 255).to_u8()
+        for matrix in matrices {
+            for range in ranges {
+                let (yv, uv, vv) = to444(r, g, b, range, matrix)?
+                match range {
+                    .Limited => {
+                        assert yv >= 16 && yv <= 235
+                        assert uv >= 16 && uv <= 240
+                        assert vv >= 16 && vv <= 240
+                    },
+                    .Full => (),
+                }
+                let (br, bg, bb) = from444(yv, uv, vv, range, matrix)?
+                assert abs_diff_u8(br, r) <= 2
+                assert abs_diff_u8(bg, g) <= 2
+                assert abs_diff_u8(bb, b) <= 2
+            }
+        }
+    }
+}
