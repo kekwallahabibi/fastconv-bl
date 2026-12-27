@@ -1,0 +1,1202 @@
+namespace fc.jpeg_enc
+
+// Pure unit, spec-parity, limit, byte-stuffing, and `fc.jpeg_dec` roundtrip tests (`caps: []`).
+
+@overflow(wrap)
+priv fn xorshift64(s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn mul255(a: u8, b: u8) -> u8 {
+    clamp_u8_i32((a.to_i32() * b.to_i32() + 127) / 255)
+}
+
+priv fn make_gradient(width: u64, height: u64, bpp: u64) -> Vec<u8> {
+    let pixels = width * height
+    let out = Vec.with_capacity<u8>(pixels * bpp)
+    for i in 0..pixels {
+        let v0 = ((i * 37 + 11) % 256).to_u8()
+        out.push(v0)
+        if bpp >= 2 {
+            out.push(((i * 91 + 7) % 256).to_u8())
+        }
+        if bpp >= 3 {
+            out.push(((i * 53 + 200) % 256).to_u8())
+        }
+        if bpp == 4 {
+            out.push(((i * 19 + 123) % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn make_smooth_scene(width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 255) / max_u64(1, width - 1)).to_u8()
+            let g = ((y * 255) / max_u64(1, height - 1)).to_u8()
+            let b = (((x + y) * 127) / max_u64(1, width + height - 2)).to_u8()
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn find_marker_from(data: [u8], marker: u8, start: u64) -> Option<u64> {
+    if data.len() < 2 || start >= data.len() - 1 {
+        return .None
+    }
+    for i in start..(data.len() - 1) {
+        if data[i] == 0xFF && data[i + 1] == marker {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_marker(data: [u8], marker: u8) -> bool {
+    find_marker_from(data, marker, 0).is_some()
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compute_psnr(orig: [u8], decoded: [u8]) -> f64 {
+    assert orig.len() == decoded.len()
+    assert orig.len() > 0
+    let sse: f64 = 0.0
+    for i in 0..orig.len() {
+        let d = orig[i].to_f64() - decoded[i].to_f64()
+        sse += d * d
+    }
+    if sse == 0.0 {
+        return 100.0
+    }
+    let mse = sse / orig.len().to_f64()
+    10.0 * std.f64.log10((255.0 * 255.0) / mse)
+}
+
+priv fn mean_abs_error(orig: [u8], decoded: [u8]) -> f64 {
+    assert orig.len() == decoded.len()
+    let sum: u64 = 0
+    for i in 0..orig.len() {
+        sum += abs_diff_u8(orig[i], decoded[i]).to_u64()
+    }
+    sum.to_f64() / orig.len().to_f64()
+}
+
+priv fn decode_strict(
+    jpeg: [u8],
+    out_cs: fc.jpeg_dec.ColorSpace,
+    expect_w: u16,
+    expect_h: u16,
+) -> Vec<u8> fails { fc.jpeg_dec.Error } {
+    let opts = fc.jpeg_dec.DecoderOptions.default()
+        .set_out_colorspace(out_cs)
+        .set_strict_mode(true)
+    let dec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(jpeg, opts)?
+    dec.decode_headers()?
+    let .Some(info) = dec.info() else {
+        assert false
+        return []
+    }
+    assert info.width == expect_w
+    assert info.height == expect_h
+    dec.decode()?
+}
+
+priv fn assert_error_is(err: Error, expected: Error) {
+    assert err == expected
+    assert !error_message(err).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static table, FDCT, reciprocal, and zero-alloc `@budget` checks.
+// ---------------------------------------------------------------------------
+
+test "zigzag tables are exact 64-entry bijections" {
+    let seen: [bool; 64] = [false; 64]
+    for pos in 0..64 {
+        let raster = ZIGZAG[pos]
+        assert raster < 64
+        assert !seen[raster]
+        seen[raster] = true
+        assert INV_ZIGZAG[raster] == pos
+    }
+    for hit in seen {
+        assert hit
+    }
+}
+
+test "standard AC tables cover all 162 unique baseline symbols" {
+    for table_idx in 0..2 {
+        let seen: [bool; 256] = [false; 256]
+        let count: u64 = 0
+        if table_idx == 0 {
+            for sym in AC_LUMA_SYMBOLS {
+                let idx = sym.to_u64()
+                assert !seen[idx]
+                seen[idx] = true
+                count += 1
+            }
+        } else {
+            for sym in AC_CHROMA_SYMBOLS {
+                let idx = sym.to_u64()
+                assert !seen[idx]
+                seen[idx] = true
+                count += 1
+            }
+        }
+        assert count == 162
+        assert seen[0x00]
+        assert seen[0xF0]
+        for run in 0..=15 {
+            for size in 1..=10 {
+                assert seen[(run << 4) | size]
+            }
+        }
+    }
+}
+
+test "fdct_1d matches floating-point DCT-II reference" {
+    let input: [i64; 8] = [0; 8]
+    for n in 0..8 {
+        let sample = ((n * 37 + 19) % 256).to_i64()
+        input[n] = (sample - 128) * PASS_SCALE
+    }
+    let got = fdct_1d(input)
+    let scale = PASS_SCALE.to_f64()
+    for k in 0..8 {
+        let expect: f64 = 0.0
+        let kf = k.to_f64()
+        for n in 0..8 {
+            let nf = n.to_f64()
+            let angle = std.f64.PI * (2.0 * nf + 1.0) * kf / 16.0
+            expect += (input[n].to_f64() / scale) * std.f64.cos(angle)
+        }
+        let err = std.f64.abs((got[k].to_f64() / scale) - expect)
+        assert err < 0.5
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_fdct_zero_alloc(input: [i64; 8]) -> [i64; 8] {
+    fdct_1d(input)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_quantize_zero_alloc(
+    plane: [u8],
+    plane_w: u64,
+    plane_h: u64,
+    block_x: u64,
+    block_y: u64,
+    quant: [u8; 64],
+) -> [i16; 64] {
+    quantize_block(plane, plane_w, plane_h, block_x, block_y, quant)
+}
+
+test "q100 solid block DC is 576 with zero AC and zero heap allocs" {
+    let input: [i64; 8] = [0; 8]
+    let _ = run_fdct_zero_alloc(input)
+    let plane: [u8; 64] = [200; 64]
+    let quant = scaled_quant_table(QUANT_LUMA_BASE, 100)
+    let coeffs = run_quantize_zero_alloc(plane, 8, 8, 0, 0, quant)
+    assert coeffs[0] == 576
+    for k in 1..64 {
+        assert coeffs[k] == 0
+    }
+}
+
+priv fn rgb_to_ycbcr_q16(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let ri = r.to_i32()
+    let gi = g.to_i32()
+    let bi = b.to_i32()
+    let y = clamp_u8_i32((19595 * ri + 38470 * gi + 7471 * bi + 32768) >> 16)
+    let cb = clamp_u8_i32((-11058 * ri - 21710 * gi + 32768 * bi + 8388608 + 32768) >> 16)
+    let cr = clamp_u8_i32((32768 * ri - 27439 * gi - 5329 * bi + 8388608 + 32768) >> 16)
+    (y, cb, cr)
+}
+
+test "quantization reciprocal matches exact division across 1..=255" {
+    let two32: u64 = 1 << 32
+    for q in 1..=255 {
+        let r = div_ceil_u64(two32, q)
+        let t: u64 = 0
+        while (t <= 32768) {
+            let approx = (t * r) >> 32
+            let exact = t / q
+            assert approx == exact
+            if t < 1024 {
+                t += 1
+            } else {
+                t += 257
+            }
+        }
+        let hi32767: u64 = 32767
+        let hi32768: u64 = 32768
+        let hi65535: u64 = 65535
+        assert ((hi32767 * r) >> 32) == hi32767 / q
+        assert ((hi32768 * r) >> 32) == hi32768 / q
+        assert ((hi65535 * r) >> 32) == hi65535 / q
+    }
+}
+
+test "category and value_bits boundaries" {
+    assert category(0) == 0
+    assert category(1) == 1
+    assert category(-1) == 1
+    assert category(255) == 8
+    assert category(-256) == 9
+    assert category(1023) == 10
+    assert category(-1024) == 11
+    assert category(2047) == 11
+    assert category(-2047) == 11
+    assert value_bits(1, 1) == 1
+    assert value_bits(-1, 1) == 0
+    assert value_bits(1023, 10) == 1023
+    assert value_bits(-1024, 11) == 1023
+    assert value_bits(-2047, 11) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 2. Marker layout, Adobe/JFIF headers, Huffman optimization, and `fc.yuv` parity.
+// ---------------------------------------------------------------------------
+
+test "marker structure dimensions and luma omits APP0/APP14" {
+    let rgb = make_gradient(17, 9, 3)
+    let out = JpegEncoder.new(90).encode(rgb.view_of(), 17, 9, .Rgb)?
+    assert out[0] == 0xFF && out[1] == 0xD8
+    assert out[out.len() - 2] == 0xFF && out[out.len() - 1] == 0xD9
+    assert has_marker(out.view_of(), 0xE0)
+    assert !has_marker(out.view_of(), 0xEE)
+    assert has_marker(out.view_of(), 0xDB)
+    assert has_marker(out.view_of(), 0xC4)
+    assert has_marker(out.view_of(), 0xDA)
+    assert !has_marker(out.view_of(), 0xDD)
+    let .Some(sof) = find_marker_from(out.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    assert out[sof + 4] == 8
+    let h = (out[sof + 5].to_u16() << 8) | out[sof + 6].to_u16()
+    let w = (out[sof + 7].to_u16() << 8) | out[sof + 8].to_u16()
+    assert h == 9
+    assert w == 17
+    assert out[sof + 9] == 3
+
+    let luma = make_gradient(19, 13, 1)
+    let lout = JpegEncoder.new(75).encode(luma.view_of(), 19, 13, .Luma)?
+    assert !has_marker(lout.view_of(), 0xE0)
+    assert !has_marker(lout.view_of(), 0xEE)
+    let .Some(lsof) = find_marker_from(lout.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    assert lout[lsof + 9] == 1
+    // Exactly one DQT segment for luma.
+    let .Some(dqt0) = find_marker_from(lout.view_of(), 0xDB, 0) else {
+        assert false
+        return
+    }
+    assert lout[dqt0 + 4] == 0
+    assert find_marker_from(lout.view_of(), 0xDB, dqt0 + 69).is_none()
+}
+
+test "optimized table avoids all-ones code and handles empty fallback" {
+    let std_tbl = standard_tables()
+    let freq: [u64; 256] = [0; 256]
+    freq[0] = 100
+    let table = optimized_table(freq, std_tbl.ac0)
+    assert table.lens[0] == 1
+    assert table.codes[0] == 0
+    assert table.lens[1] == 2
+    assert table.codes[1] == 2
+
+    let empty_freq: [u64; 256] = [0; 256]
+    let fb = optimized_table(empty_freq, std_tbl.dc0)
+    assert fb.bits == std_tbl.dc0.bits
+    assert bytes_equal(fb.symbols.view_of(), std_tbl.dc0.symbols.view_of())
+
+    // Tie-broken skewed multi-symbol table has no all-ones code at any length.
+    let skew: [u64; 256] = [0; 256]
+    skew[0] = 500
+    skew[1] = 200
+    skew[2] = 50
+    skew[3] = 50
+    skew[4] = 10
+    skew[5] = 1
+    skew[6] = 1
+    let st = optimized_table(skew, std_tbl.ac0)
+    for s in 0..=6 {
+        let len = st.lens[s]
+        assert len >= 1 && len <= 16
+        let one: u32 = 1
+        let all_ones = (one << len.to_u32()) - 1
+        assert st.codes[s] != all_ones
+    }
+
+    // 20-term Fibonacci frequencies produce Huffman depth > 16 and fall back cleanly.
+    let fib: [u64; 256] = [0; 256]
+    let fa: u64 = 1
+    let fb_val: u64 = 1
+    for i in 0..20 {
+        fib[i] = fa
+        let fc = fa + fb_val
+        fa = fb_val
+        fb_val = fc
+    }
+    let deep = optimized_table(fib, std_tbl.ac0)
+    assert deep.bits == std_tbl.ac0.bits
+    assert bytes_equal(deep.symbols.view_of(), std_tbl.ac0.symbols.view_of())
+
+    // Direct check: avoid_all_ones_code returns false when offending length >= 16.
+    let sat_lens: [u8; 256] = [0; 256]
+    let sat_freq: [u64; 256] = [0; 256]
+    for i in 0..15 {
+        sat_lens[i] = (i + 1).to_u8()
+        sat_freq[i] = 1
+    }
+    sat_lens[15] = 16
+    sat_lens[16] = 16
+    sat_freq[15] = 1
+    sat_freq[16] = 1
+    assert !avoid_all_ones_code(mut sat_lens, sat_freq)
+}
+
+test "cmyk and ycck adobe inversion and SOF0 sampling factors" {
+    let px: [u8; 4] = [11, 7, 200, 30]
+    let (cmyk_planes, cmyk_kind) = planes_from_interleaved(px, 1, 1, .Cmyk, MAX_MEMORY_BYTES)?
+    assert cmyk_kind == .Cmyk
+    assert cmyk_planes.p0[0] == 255 - 11
+    assert cmyk_planes.p1[0] == 255 - 7
+    assert cmyk_planes.p2[0] == 255 - 200
+    assert cmyk_planes.p3[0] == 255 - 30
+
+    let (ycck_planes, ycck_kind) = planes_from_interleaved(px, 1, 1, .CmykAsYcck, MAX_MEMORY_BYTES)?
+    assert ycck_kind == .Ycck
+    let (ey, ecb, ecr) = rgb_to_ycbcr_q16(11, 7, 200)
+    assert ycck_planes.p0[0] == ey
+    assert ycck_planes.p1[0] == ecb
+    assert ycck_planes.p2[0] == ecr
+    assert ycck_planes.p3[0] == 255 - 30
+
+    let data = make_gradient(16, 16, 4)
+    let ycck_jpg = JpegEncoder.new(80)
+        .set_sampling_factor(.F22)
+        .encode(data.view_of(), 16, 16, .CmykAsYcck)?
+    let .Some(app14_y) = find_marker_from(ycck_jpg.view_of(), 0xEE, 0) else {
+        assert false
+        return
+    }
+    assert ycck_jpg[app14_y + 4] == 0x41
+    assert ycck_jpg[app14_y + 5] == 0x64
+    assert ycck_jpg[app14_y + 6] == 0x6F
+    assert ycck_jpg[app14_y + 7] == 0x62
+    assert ycck_jpg[app14_y + 8] == 0x65
+    assert ycck_jpg[app14_y + 15] == 2
+    let .Some(sof_y) = find_marker_from(ycck_jpg.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    assert ycck_jpg[sof_y + 9] == 4
+    assert ycck_jpg[sof_y + 11] == 0x22
+    assert ycck_jpg[sof_y + 14] == 0x11
+    assert ycck_jpg[sof_y + 17] == 0x11
+    assert ycck_jpg[sof_y + 20] == 0x22
+
+    let cmyk_jpg = JpegEncoder.new(80)
+        .set_sampling_factor(.F22)
+        .encode(data.view_of(), 16, 16, .Cmyk)?
+    let .Some(app14_c) = find_marker_from(cmyk_jpg.view_of(), 0xEE, 0) else {
+        assert false
+        return
+    }
+    assert cmyk_jpg[app14_c + 15] == 0
+    let .Some(sof_c) = find_marker_from(cmyk_jpg.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    for i in 0..4 {
+        assert cmyk_jpg[sof_c + 11 + i * 3] == 0x11
+    }
+}
+
+test "fc.yuv 444 fast path matches q16 BT.601 conversion bit-for-bit" {
+    let rgb = make_gradient(13, 7, 3)
+    rgb[0] = 0
+    rgb[1] = 0
+    rgb[2] = 0
+    rgb[3] = 255
+    rgb[4] = 255
+    rgb[5] = 255
+    rgb[6] = 255
+    rgb[7] = 0
+    rgb[8] = 0
+    rgb[9] = 0
+    rgb[10] = 255
+    rgb[11] = 0
+    rgb[12] = 0
+    rgb[13] = 0
+    rgb[14] = 255
+    let (planes, kind) = planes_from_interleaved(rgb.view_of(), 13, 7, .Rgb, MAX_MEMORY_BYTES)?
+    assert kind == .Ycbcr
+    let count_444: u64 = 13 * 7
+    for i in 0..count_444 {
+        let base = i * 3
+        let (ey, ecb, ecr) = rgb_to_ycbcr_q16(rgb[base], rgb[base + 1], rgb[base + 2])
+        assert planes.p0[i] == ey
+        assert planes.p1[i] == ecb
+        assert planes.p2[i] == ecr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `fc.jpeg_dec` strict roundtrips across sampling, color, planar, restarts.
+// ---------------------------------------------------------------------------
+
+test "roundtrip all 8 sampling factors and both subsampling methods" {
+    let scene = make_smooth_scene(32, 24)
+    let factors: [SamplingFactor; 8] = [.F11, .F21, .F12, .F22, .R444, .R422, .R420, .R411]
+    let methods: [ChromaSubsamplingMethod; 2] = [.Nearest, .Average]
+    for factor in factors {
+        for method in methods {
+            let enc = JpegEncoder.new(90)
+                .set_sampling_factor(factor)
+                .set_chroma_subsampling_method(method)
+            let jpg = enc.encode(scene.view_of(), 32, 24, .Rgb)?
+            let dec = decode_strict(jpg.view_of(), .RGB, 32, 24)?
+            let psnr = compute_psnr(scene.view_of(), dec.view_of())
+            assert psnr > 30.0
+        }
+    }
+
+    // Verify Average differs from Nearest on a sharp 2x2 chroma transition and rounds properly.
+    let plane: Vec<u8> = [0, 100, 200, 50]
+    let (nearest, nw, nh) = subsample_plane(plane.clone(), 2, 2, 2, 2, .Nearest)
+    assert nw == 1 && nh == 1
+    assert nearest[0] == 0
+    let (avg, aw, ah) = subsample_plane(move plane, 2, 2, 2, 2, .Average)
+    assert aw == 1 && ah == 1
+    assert avg[0] == 88
+
+    // Odd 3x3 Average edge-clamps rightmost column and bottom row.
+    let odd: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80, 90]
+    let (odd_avg, ow, oh) = subsample_plane(move odd, 3, 3, 2, 2, .Average)
+    assert ow == 2 && oh == 2
+    assert odd_avg[0] == 30
+    assert odd_avg[1] == 45
+    assert odd_avg[2] == 75
+    assert odd_avg[3] == 90
+}
+
+test "roundtrip all ColorTypes including Rgba alpha ignore and Cmyk/Ycck" {
+    let scene = make_smooth_scene(24, 16)
+    // Luma
+    let count_24x16: u64 = 24 * 16
+    let luma = Vec.with_capacity<u8>(count_24x16)
+    for i in 0..count_24x16 {
+        luma.push(scene[i * 3])
+    }
+    let ljpg = JpegEncoder.new(95).encode(luma.view_of(), 24, 16, .Luma)?
+    let ldec = decode_strict(ljpg.view_of(), .Luma, 24, 16)?
+    assert compute_psnr(luma.view_of(), ldec.view_of()) > 40.0
+
+    // Rgba with two completely different alpha planes produces byte-identical JPEG.
+    let rgba_a = Vec.with_capacity<u8>(24 * 16 * 4)
+    let rgba_b = Vec.with_capacity<u8>(24 * 16 * 4)
+    for i in 0..count_24x16 {
+        let b = i * 3
+        rgba_a.push(scene[b])
+        rgba_a.push(scene[b + 1])
+        rgba_a.push(scene[b + 2])
+        rgba_a.push(0)
+        rgba_b.push(scene[b])
+        rgba_b.push(scene[b + 1])
+        rgba_b.push(scene[b + 2])
+        rgba_b.push(((i * 73) % 256).to_u8())
+    }
+    let rjpg_a = JpegEncoder.new(88).encode(rgba_a.view_of(), 24, 16, .Rgba)?
+    let rjpg_b = JpegEncoder.new(88).encode(rgba_b.view_of(), 24, 16, .Rgba)?
+    let rgb_jpg = JpegEncoder.new(88).encode(scene.view_of(), 24, 16, .Rgb)?
+    assert bytes_equal(rjpg_a.view_of(), rjpg_b.view_of())
+    assert bytes_equal(rjpg_a.view_of(), rgb_jpg.view_of())
+    let rdec = decode_strict(rjpg_a.view_of(), .RGB, 24, 16)?
+    assert compute_psnr(scene.view_of(), rdec.view_of()) > 32.0
+
+    // Cmyk and CmykAsYcck decode cleanly and match Adobe CMYK->RGB convention.
+    let cmyk = Vec.with_capacity<u8>(16 * 16 * 4)
+    let expect_rgb = Vec.with_capacity<u8>(16 * 16 * 3)
+    for y in 0..16 {
+        for x in 0..16 {
+            let c = (x * 12).to_u8()
+            let m = (y * 12).to_u8()
+            let yy = ((x + y) * 6).to_u8()
+            let kk = ((x * 3 + y * 2) % 64).to_u8()
+            cmyk.push(c)
+            cmyk.push(m)
+            cmyk.push(yy)
+            cmyk.push(kk)
+            expect_rgb.push(mul255(255 - c, 255 - kk))
+            expect_rgb.push(mul255(255 - m, 255 - kk))
+            expect_rgb.push(mul255(255 - yy, 255 - kk))
+        }
+    }
+    let cjpg = JpegEncoder.new(95).encode(cmyk.view_of(), 16, 16, .Cmyk)?
+    let cdec = decode_strict(cjpg.view_of(), .RGB, 16, 16)?
+    assert mean_abs_error(expect_rgb.view_of(), cdec.view_of()) < 2.0
+
+    let yjpg = JpegEncoder.new(95).encode(cmyk.view_of(), 16, 16, .CmykAsYcck)?
+    let ydec = decode_strict(yjpg.view_of(), .RGB, 16, 16)?
+    assert mean_abs_error(expect_rgb.view_of(), ydec.view_of()) < 2.5
+}
+
+test "roundtrip planar encode_image and encode_planar for all JpegColorTypes" {
+    let w: u16 = 23
+    let h: u16 = 11
+    let npix = w.to_u64() * h.to_u64()
+    let rgb = make_smooth_scene(w.to_u64(), h.to_u64())
+    let y_p = Vec.zeroed_u8(npix)
+    let cb_p = Vec.zeroed_u8(npix)
+    let cr_p = Vec.zeroed_u8(npix)
+    let k_p = Vec.zeroed_u8(npix)
+    for i in 0..npix {
+        let (yy, cb, cr) = rgb_to_ycbcr_q16(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+        y_p[i] = yy
+        cb_p[i] = cb
+        cr_p[i] = cr
+        k_p[i] = 255 - 20
+    }
+
+    // Luma
+    let img_luma = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: y_p.clone(), p1: [], p2: [], p3: [],
+    }
+    let jpg_l = JpegEncoder.new(92).encode_image(move img_luma)?
+    let dec_l = decode_strict(jpg_l.view_of(), .Luma, w, h)?
+    assert compute_psnr(y_p.view_of(), dec_l.view_of()) > 35.0
+
+    // Ycbcr via encode_image and encode_planar match byte-for-byte.
+    let img_ycc = ImageBuffer {
+        color: .Ycbcr, width: w, height: h,
+        p0: y_p.clone(), p1: cb_p.clone(), p2: cr_p.clone(), p3: [],
+    }
+    let jpg_ycc = JpegEncoder.new(85).encode_image(move img_ycc)?
+    let dec_ycc = decode_strict(jpg_ycc.view_of(), .RGB, w, h)?
+    assert compute_psnr(rgb.view_of(), dec_ycc.view_of()) > 28.0
+
+    let jpg_ycc_row = JpegEncoder.new(85).encode_planar(w, h, .Ycbcr, { row, mut bufs => {
+        let base = row.to_u64() * w.to_u64()
+        for x in 0..w.to_u64() {
+            bufs.p0.push(y_p[base + x])
+            bufs.p1.push(cb_p[base + x])
+            bufs.p2.push(cr_p[base + x])
+        }
+    } })?
+    assert bytes_equal(jpg_ycc.view_of(), jpg_ycc_row.view_of())
+
+    let dst_row = Vec.zeroed_u8(jpg_ycc.len())
+    let written = JpegEncoder.new(85).encode_planar_into(w, h, .Ycbcr, mut dst_row.view_of_mut(), { row, mut bufs => {
+        let base = row.to_u64() * w.to_u64()
+        for x in 0..w.to_u64() {
+            bufs.p0.push(y_p[base + x])
+            bufs.p1.push(cb_p[base + x])
+            bufs.p2.push(cr_p[base + x])
+        }
+    } })?
+    assert written == jpg_ycc.len()
+    assert bytes_equal(jpg_ycc.view_of(), dst_row.view_of())
+
+    // Cmyk (already inverted).
+    let ic0 = Vec.zeroed_u8(npix)
+    let ic1 = Vec.zeroed_u8(npix)
+    let ic2 = Vec.zeroed_u8(npix)
+    for i in 0..npix {
+        ic0[i] = 255 - 40
+        ic1[i] = 255 - 80
+        ic2[i] = 255 - 120
+    }
+    let img_cmyk = ImageBuffer {
+        color: .Cmyk, width: w, height: h,
+        p0: ic0, p1: ic1, p2: ic2, p3: k_p.clone(),
+    }
+    let jpg_c = JpegEncoder.new(90).encode_image(move img_cmyk)?
+    let dec_c = decode_strict(jpg_c.view_of(), .RGB, w, h)?
+    assert abs_diff_u8(dec_c[0], mul255(255 - 40, 255 - 20)) <= 3
+
+    // Ycck (YCbCr from CMY + inverted K).
+    let img_ycck = ImageBuffer {
+        color: .Ycck, width: w, height: h,
+        p0: y_p, p1: cb_p, p2: cr_p, p3: k_p,
+    }
+    let jpg_yk = JpegEncoder.new(90).encode_image(move img_ycck)?
+    let _ = decode_strict(jpg_yk.view_of(), .RGB, w, h)?
+}
+
+test "restart intervals RST0..RST7 wrap, no trailing RST, optimized huffman on and off" {
+    // 32x24 with 4:2:0 => 2x2 = 4 MCUs, or with 4:4:4 => 4x3 = 12 MCUs!
+    let scene = make_smooth_scene(32, 24)
+    let intervals: [u16; 5] = [0, 1, 2, 7, 100]
+    let opt_flags: [bool; 2] = [false, true]
+    for opt in opt_flags {
+        for r in intervals {
+            let enc = JpegEncoder.new(90)
+                .set_sampling_factor(.F11)
+                .set_optimized_huffman_tables(opt)
+                .set_restart_interval(r)
+            let jpg = enc.encode(scene.view_of(), 32, 24, .Rgb)?
+            let dec = decode_strict(jpg.view_of(), .RGB, 32, 24)?
+            assert compute_psnr(scene.view_of(), dec.view_of()) > 32.0
+
+            if r == 0 {
+                assert !has_marker(jpg.view_of(), 0xDD)
+            } else {
+                assert has_marker(jpg.view_of(), 0xDD)
+                let .Some(sos) = find_marker_from(jpg.view_of(), 0xDA, 0) else {
+                    assert false
+                    return
+                }
+                let scan_start = sos + 2 + ((jpg[sos + 2].to_u64() << 8) | jpg[sos + 3].to_u64())
+                // Scan must never end with a restart marker right before EOI.
+                let eoi = jpg.len() - 2
+                if eoi >= scan_start + 2 {
+                    let prev_hi = jpg[eoi - 2]
+                    let prev_lo = jpg[eoi - 1]
+                    assert !(prev_hi == 0xFF && prev_lo >= 0xD0 && prev_lo <= 0xD7)
+                }
+                // Count and check RST0..RST7 sequence.
+                let expected_rsts: u64 = if r >= 12 { 0 } else { (12 - 1) / r.to_u64() }
+                let seen_rsts: u64 = 0
+                for i in scan_start..(eoi - 1) {
+                    if jpg[i] == 0xFF && jpg[i + 1] >= 0xD0 && jpg[i + 1] <= 0xD7 {
+                        let expect_marker = (0xD0 | (seen_rsts & 7)).to_u8()
+                        assert jpg[i + 1] == expect_marker
+                        seen_rsts += 1
+                    }
+                }
+                assert seen_rsts == expected_rsts
+            }
+        }
+    }
+
+    // Exact divisor check: 12 MCUs / interval 4 => exactly 2 RST markers (after 4 and 8, NOT 12).
+    let exact_jpg = JpegEncoder.new(90)
+        .set_sampling_factor(.F11)
+        .set_optimized_huffman_tables(true)
+        .set_restart_interval(4)
+        .encode(scene.view_of(), 32, 24, .Rgb)?
+    let .Some(sos) = find_marker_from(exact_jpg.view_of(), 0xDA, 0) else {
+        assert false
+        return
+    }
+    let scan_start = sos + 2 + ((exact_jpg[sos + 2].to_u64() << 8) | exact_jpg[sos + 3].to_u64())
+    let count: u64 = 0
+    for i in scan_start..(exact_jpg.len() - 3) {
+        if exact_jpg[i] == 0xFF && exact_jpg[i + 1] >= 0xD0 && exact_jpg[i + 1] <= 0xD7 {
+            count += 1
+        }
+    }
+    assert count == 2
+}
+
+test "odd dimensions roundtrip strictly" {
+    let ws: [u16; 10] = [1, 1, 9, 7, 8, 9, 15, 17, 23, 33]
+    let hs: [u16; 10] = [1, 9, 1, 7, 8, 9, 17, 9, 11, 19]
+    for i in 0..10 {
+        let w = ws[i]
+        let h = hs[i]
+        let pixels = make_smooth_scene(w.to_u64(), h.to_u64())
+        let jpg = JpegEncoder.new(85)
+            .set_chroma_subsampling_method(.Average)
+            .encode(pixels.view_of(), w, h, .Rgb)?
+        let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+        assert dec.len() == pixels.len()
+        let jpg_opt = JpegEncoder.new(85)
+            .set_optimized_huffman_tables(true)
+            .encode(pixels.view_of(), w, h, .Rgb)?
+        let dec_opt = decode_strict(jpg_opt.view_of(), .RGB, w, h)?
+        assert dec_opt.len() == pixels.len()
+    }
+}
+
+test "quality clamping monotonicity and 89 vs 90 default sampling" {
+    let scene = make_smooth_scene(48, 32)
+    let q0 = JpegEncoder.new(0).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q1 = JpegEncoder.new(1).encode(scene.view_of(), 48, 32, .Rgb)?
+    assert bytes_equal(q0.view_of(), q1.view_of())
+
+    let q100 = JpegEncoder.new(100).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q255 = JpegEncoder.new(255).encode(scene.view_of(), 48, 32, .Rgb)?
+    assert bytes_equal(q100.view_of(), q255.view_of())
+
+    let q10 = JpegEncoder.new(10).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q50 = JpegEncoder.new(50).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q85 = JpegEncoder.new(85).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q89 = JpegEncoder.new(89).encode(scene.view_of(), 48, 32, .Rgb)?
+    let q90 = JpegEncoder.new(90).encode(scene.view_of(), 48, 32, .Rgb)?
+
+    assert q10.len() < q50.len()
+    assert q50.len() < q85.len()
+    assert q85.len() < q89.len()
+
+    let p10 = compute_psnr(scene.view_of(), decode_strict(q10.view_of(), .RGB, 48, 32)?.view_of())
+    let p50 = compute_psnr(scene.view_of(), decode_strict(q50.view_of(), .RGB, 48, 32)?.view_of())
+    let p85 = compute_psnr(scene.view_of(), decode_strict(q85.view_of(), .RGB, 48, 32)?.view_of())
+    let p89 = compute_psnr(scene.view_of(), decode_strict(q89.view_of(), .RGB, 48, 32)?.view_of())
+    assert p10 < p50
+    assert p50 < p85
+    assert p85 < p89
+
+    let .Some(sof89) = find_marker_from(q89.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    let .Some(sof90) = find_marker_from(q90.view_of(), 0xC0, 0) else {
+        assert false
+        return
+    }
+    assert q89[sof89 + 11] == 0x22
+    assert q90[sof90 + 11] == 0x11
+}
+
+// ---------------------------------------------------------------------------
+// 4. Negative, short-buffer, caps, overflow, and BitWriter latch tests.
+// ---------------------------------------------------------------------------
+
+test "dimension and buffer length validation errors" {
+    let enc = JpegEncoder.new(85)
+    let empty: Vec<u8> = []
+    let empty_fb: Vec<u8> = []
+    let e_w = false
+    let _ = enc.encode(empty.view_of(), 0, 8, .Rgb) catch { e => {
+        assert_error_is(e, .InvalidDimensions)
+        e_w = true
+        empty_fb.clone()
+    } }
+    assert e_w
+
+    let e_h = false
+    let _ = enc.encode(empty.view_of(), 8, 0, .Rgb) catch { e => {
+        assert_error_is(e, .InvalidDimensions)
+        e_h = true
+        empty_fb.clone()
+    } }
+    assert e_h
+
+    let e_empty = false
+    let _ = enc.encode(empty.view_of(), 8, 8, .Rgb) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_empty = true
+        empty_fb.clone()
+    } }
+    assert e_empty
+
+    let short: [u8; 3] = [1, 2, 3]
+    let e_short = false
+    let _ = enc.encode(short, 8, 8, .Rgb) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_short = true
+        empty_fb.clone()
+    } }
+    assert e_short
+
+    let extra = Vec.zeroed_u8(8 * 8 * 3 + 1)
+    let e_extra = false
+    let _ = enc.encode(extra.view_of(), 8, 8, .Rgb) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_extra = true
+        empty_fb.clone()
+    } }
+    assert e_extra
+
+    // ImageBuffer short plane fails InvalidBufferLength.
+    let bad_img = ImageBuffer {
+        color: .Ycbcr, width: 8, height: 8,
+        p0: Vec.zeroed_u8(64), p1: Vec.zeroed_u8(63), p2: Vec.zeroed_u8(64), p3: [],
+    }
+    let e_img = false
+    let _ = enc.encode_image(move bad_img) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_img = true
+        empty_fb.clone()
+    } }
+    assert e_img
+
+    // Lying height with short row 0 fails InvalidBufferLength without allocating 60M pixels.
+    let e_row0 = false
+    let _ = enc.set_max_memory_bytes(4096).encode_planar(1000, 60000, .Luma, { _, mut bufs => {
+        bufs.p0.push(42)
+    } }) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_row0 = true
+        empty_fb.clone()
+    } }
+    assert e_row0
+
+    // Short row on y == 3 fails InvalidBufferLength.
+    let e_row3 = false
+    let _ = enc.encode_planar(8, 8, .Luma, { row, mut bufs => {
+        let len: u64 = if row == 3 { 7 } else { 8 }
+        for _ in 0..len {
+            bufs.p0.push(100)
+        }
+    } }) catch { e => {
+        assert_error_is(e, .InvalidBufferLength)
+        e_row3 = true
+        empty_fb.clone()
+    } }
+    assert e_row3
+}
+
+test "encode_into max_output_bytes and max_memory_bytes caps" {
+    let scene = make_smooth_scene(32, 24)
+    let owned = JpegEncoder.new(85).encode(scene.view_of(), 32, 24, .Rgb)?
+
+    // Exact-fit encode_into matches encode byte-for-byte.
+    let exact = Vec.zeroed_u8(owned.len())
+    let written = JpegEncoder.new(85).encode_into(scene.view_of(), 32, 24, .Rgb, mut exact.view_of_mut())?
+    assert written == owned.len()
+    assert bytes_equal(owned.view_of(), exact.view_of())
+
+    let zero_u64: u64 = 0
+    let empty_fb: Vec<u8> = []
+    // Short by 1 byte fails OutputTooSmall.
+    let short_buf = Vec.zeroed_u8(owned.len() - 1)
+    let got_small = false
+    let _ = JpegEncoder.new(85).encode_into(scene.view_of(), 32, 24, .Rgb, mut short_buf.view_of_mut()) catch { e => {
+        assert_error_is(e, .OutputTooSmall)
+        got_small = true
+        zero_u64
+    } }
+    assert got_small
+
+    // max_output_bytes = exact_len succeeds, exact_len - 1 fails OutputLimitExceeded.
+    let ok_lim = JpegEncoder.new(85).set_max_output_bytes(owned.len()).encode(scene.view_of(), 32, 24, .Rgb)?
+    assert bytes_equal(owned.view_of(), ok_lim.view_of())
+    let got_lim = false
+    let _ = JpegEncoder.new(85).set_max_output_bytes(owned.len() - 1).encode(scene.view_of(), 32, 24, .Rgb) catch { e => {
+        assert_error_is(e, .OutputLimitExceeded)
+        got_lim = true
+        empty_fb.clone()
+    } }
+    assert got_lim
+
+    let got_lim_into = false
+    let big_buf = Vec.zeroed_u8(owned.len() + 64)
+    let _ = JpegEncoder.new(85)
+        .set_max_output_bytes(owned.len() - 1)
+        .encode_into(scene.view_of(), 32, 24, .Rgb, mut big_buf.view_of_mut()) catch { e => {
+            assert_error_is(e, .OutputLimitExceeded)
+            got_lim_into = true
+            zero_u64
+        } }
+    assert got_lim_into
+
+    // max_output_bytes = 0 fails OutputLimitExceeded cleanly.
+    let got_zero_lim = false
+    let _ = JpegEncoder.new(85).set_max_output_bytes(0).encode(scene.view_of(), 32, 24, .Rgb) catch { e => {
+        assert_error_is(e, .OutputLimitExceeded)
+        got_zero_lim = true
+        empty_fb.clone()
+    } }
+    assert got_zero_lim
+
+    // max_memory_bytes too small for standard and optimized Huffman.
+    let got_mem_std = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(1024).encode(scene.view_of(), 32, 24, .Rgb) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_mem_std = true
+        empty_fb.clone()
+    } }
+    assert got_mem_std
+
+    // Planes fit (32*24*3 = 2304, +384 subsampled < 4096), but flat i16 coeffs (12 blocks * 128 = 1536) + output push over.
+    let got_mem_opt = false
+    let _ = JpegEncoder.new(85)
+        .set_optimized_huffman_tables(true)
+        .set_max_memory_bytes(2500)
+        .encode(scene.view_of(), 32, 24, .Rgb) catch { e => {
+            assert_error_is(e, .MemoryLimitExceeded)
+            got_mem_opt = true
+            empty_fb.clone()
+        } }
+    assert got_mem_opt
+
+    // BitWriter explicit segment-length (> 65533) and missing-symbol error latching.
+    let bw = bw_for_owned(64, MAX_OUTPUT_BYTES, MAX_MEMORY_BYTES, 0)
+    let empty_dst: [u8; 0] = []
+    let huge = Vec.zeroed_u8(65534)
+    bw_write_segment(mut bw, 0xFE, huge.view_of(), mut empty_dst)
+    let got_seg = false
+    let _ = bw_finish_owned(move bw) catch { e => {
+        assert_error_is(e, .InvalidHuffmanTable)
+        got_seg = true
+        empty_fb.clone()
+    } }
+    assert got_seg
+
+    let bw2 = bw_for_owned(64, MAX_OUTPUT_BYTES, MAX_MEMORY_BYTES, 0)
+    let empty_huff = HuffTable { bits: [0; 16], symbols: [], codes: [0; 256], lens: [0; 256] }
+    bw_put_table(mut bw2, empty_huff, 5, mut empty_dst)
+    let got_huff = false
+    let _ = bw_finish_owned(move bw2) catch { e => {
+        assert_error_is(e, .InvalidHuffmanTable)
+        got_huff = true
+        empty_fb.clone()
+    } }
+    assert got_huff
+
+    // Ensure all error_message branches produce non-empty strings.
+    assert !error_message(.UnsupportedColorType).is_empty()
+    assert !error_message(.Yuv(.ZeroDimension)).is_empty()
+}
+
+test "encode_image zero double-live copy and slack cap enforcement" {
+    let empty_fb: Vec<u8> = []
+    let w: u16 = 256
+    let h: u16 = 256
+    let npix: u64 = 256 * 256
+
+    // 256x256 Luma: exact plane cap (65536) + output estimate fits well below 2 * 65536.
+    let ref_luma = Vec.zeroed_u8(npix)
+    let ref_luma_jpg = JpegEncoder.new(85).encode(ref_luma.view_of(), w, h, .Luma)?
+    let img_l = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: ref_luma.clone(), p1: [], p2: [], p3: [],
+    }
+    let luma_budget = npix + ref_luma_jpg.len() + 256
+    assert luma_budget < npix * 2
+    let h_before_l = std.perf.heap_bytes()
+    let got_l = JpegEncoder.new(85).set_max_memory_bytes(luma_budget).encode_image(move img_l)?
+    let h_delta_l = std.perf.heap_bytes() - h_before_l
+    assert bytes_equal(ref_luma_jpg.view_of(), got_l.view_of())
+    assert h_delta_l < npix
+
+    // Caller slack on ImageBuffer plane is charged against max_memory_bytes.
+    let slack_p0 = Vec.with_capacity<u8>(100000)
+    for _ in 0..npix {
+        slack_p0.push(128)
+    }
+    let img_slack = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: slack_p0, p1: [], p2: [], p3: [],
+    }
+    let got_slack_err = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(90000).encode_image(move img_slack) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_slack_err = true
+        empty_fb.clone()
+    } }
+    assert got_slack_err
+
+    // 256x256 YCbCr (196608 B): double-live copy (393216 B) would exceed 250000 B.
+    let y_p = Vec.zeroed_u8(npix)
+    let cb_p = Vec.filled<u8>(npix, 128)
+    let cr_p = Vec.filled<u8>(npix, 128)
+    let img_ycc = ImageBuffer {
+        color: .Ycbcr, width: w, height: h,
+        p0: y_p, p1: cb_p, p2: cr_p, p3: [],
+    }
+    let h_before_y = std.perf.heap_bytes()
+    let jpg_ycc = JpegEncoder.new(85).set_max_memory_bytes(250000).encode_image(move img_ycc)?
+    let h_delta_y = std.perf.heap_bytes() - h_before_y
+    assert jpg_ycc.len() > 0
+    assert h_delta_y < npix * 2
+
+    // Exact subsampling coexistence boundary: 196608 + 16384 = 212992 fails at 212991.
+    let img_ycc_tight = ImageBuffer {
+        color: .Ycbcr, width: w, height: h,
+        p0: Vec.zeroed_u8(npix), p1: Vec.filled<u8>(npix, 128), p2: Vec.filled<u8>(npix, 128), p3: [],
+    }
+    let got_ycc_tight = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(212991).encode_image(move img_ycc_tight) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_ycc_tight = true
+        empty_fb.clone()
+    } }
+    assert got_ycc_tight
+}
+
+test "encode_planar charges row staging and rejects before Vec doubling" {
+    let empty_fb: Vec<u8> = []
+
+    // 16x16 Luma cap=70000 with fill_row pushing 80000 B fails MemoryLimitExceeded.
+    let got_staging = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(70000).encode_planar(16, 16, .Luma, { _, mut bufs => {
+        for _ in 0..80000 {
+            bufs.p0.push(7)
+        }
+    } }) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_staging = true
+        empty_fb.clone()
+    } }
+    assert got_staging
+
+    // 257x257 Luma (66049 B) cap=70000 fails MemoryLimitExceeded BEFORE doubling p0.
+    let got_double = false
+    let h_before = std.perf.heap_bytes()
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(70000).encode_planar(257, 257, .Luma, { _, mut bufs => {
+        for _ in 0..257 {
+            bufs.p0.push(42)
+        }
+    } }) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_double = true
+        empty_fb.clone()
+    } }
+    let h_delta = std.perf.heap_bytes() - h_before
+    assert got_double
+    // Cumulative growth up to 65,792 B stays well below the 131,072 B doubling
+    // allocation (~197 KiB total before fix); allow 4 KiB slack for `--guard` redzones.
+    assert h_delta < 2 * 66049 + 4096
+}
+
+test "OwnedBytes realloc coexistence respects mem_room boundary" {
+    let empty_dst: [u8; 0] = []
+    let empty_fb: Vec<u8> = []
+
+    // Start with a 512 B buffer and fill it to capacity without realloc.
+    let probe = bw_for_owned(512, 4096, 4096, 0)
+    let cur_cap = probe.owned.cap()
+    assert cur_cap >= 512
+    let target_cap = compute_grown_cap(cur_cap, cur_cap + 1, 4096)
+    let payload = Vec.zeroed_u8(cur_cap)
+
+    // mem_room = cur_cap + target_cap - 1 => old + new exceeds budget by 1 byte.
+    let tight_budget = cur_cap + target_cap - 1
+    let bw_fail = bw_for_owned(cur_cap, 4096, tight_budget, 0)
+    bw_write_raw_bytes(mut bw_fail, payload.view_of(), mut empty_dst)
+    bw_write_raw_byte(mut bw_fail, 0xAA, mut empty_dst)
+    let got_err = false
+    let _ = bw_finish_owned(move bw_fail) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_err = true
+        empty_fb
+    } }
+    assert got_err
+
+    // mem_room = cur_cap + target_cap => old + new fits exactly.
+    let exact_budget = cur_cap + target_cap
+    let bw_ok = bw_for_owned(cur_cap, 4096, exact_budget, 0)
+    bw_write_raw_bytes(mut bw_ok, payload.view_of(), mut empty_dst)
+    bw_write_raw_byte(mut bw_ok, 0xAA, mut empty_dst)
+    let out = bw_finish_owned(move bw_ok)?
+    assert out.len() == cur_cap + 1
+    assert out[cur_cap] == 0xAA
+}
+
+// ---------------------------------------------------------------------------
+// 5. Byte-stuffing stress (0xFF 0x00) and deterministic property sweep.
+// ---------------------------------------------------------------------------
+
+test "byte-stuffing stress image emits stuffed 0xFF 0x00 and decodes strictly" {
+    let w: u16 = 64
+    let h: u16 = 64
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3)
+    let state: u64 = 0xDEADBEEFCAFEBABE
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            state = xorshift64(state)
+            let checker: u8 = if ((x + y) & 1) == 0 { 0 } else { 255 }
+            let r = (checker ^ ((state & 0x7F).to_u8()))
+            let g = (checker ^ (((state >> 8) & 0x7F).to_u8()))
+            let b = (checker ^ (((state >> 16) & 0x7F).to_u8()))
+            data.push(r)
+            data.push(g)
+            data.push(b)
+        }
+    }
+    let jpg = JpegEncoder.new(100)
+        .set_sampling_factor(.F11)
+        .set_optimized_huffman_tables(true)
+        .encode(data.view_of(), w, h, .Rgb)?
+    let .Some(sos) = find_marker_from(jpg.view_of(), 0xDA, 0) else {
+        assert false
+        return
+    }
+    let scan_start = sos + 2 + ((jpg[sos + 2].to_u64() << 8) | jpg[sos + 3].to_u64())
+    let stuffed_pairs: u64 = 0
+    for i in scan_start..(jpg.len() - 2) {
+        if jpg[i] == 0xFF && jpg[i + 1] == 0x00 {
+            stuffed_pairs += 1
+        }
+    }
+    assert stuffed_pairs > 0
+    let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+    assert dec.len() == data.len()
+    assert compute_psnr(data.view_of(), dec.view_of()) > 35.0
+}
+
+test "seeded property sweep roundtrips strictly without traps" (seed: u64) {
+    let state: u64 = seed ^ 0x9E3779B97F4A7C15
+    if state == 0 {
+        state = 0x123456789ABCDEF1
+    }
+    let factors: [SamplingFactor; 8] = [.F11, .F21, .F12, .F22, .R444, .R422, .R420, .R411]
+    state = xorshift64(state)
+    let w = (1 + (state % 33)).to_u16()
+    state = xorshift64(state)
+    let h = (1 + (state % 25)).to_u16()
+    state = xorshift64(state)
+    let q = (state % 105).to_u8()
+    let factor = factors[(state >> 8) % 8]
+    let avg = ((state >> 12) & 1) != 0
+    let opt = ((state >> 13) & 1) != 0
+    let rst = ((state >> 14) % 9).to_u16()
+    let mode = (state >> 20) % 5
+
+    let enc = JpegEncoder.new(q)
+        .set_sampling_factor(factor)
+        .set_chroma_subsampling_method(if avg { .Average } else { .Nearest })
+        .set_optimized_huffman_tables(opt)
+        .set_restart_interval(rst)
+
+    if mode == 0 {
+        let luma = make_gradient(w.to_u64(), h.to_u64(), 1)
+        let jpg = enc.encode(luma.view_of(), w, h, .Luma)?
+        let dec = decode_strict(jpg.view_of(), .Luma, w, h)?
+        assert dec.len() == luma.len()
+    } else if mode == 1 {
+        let rgb = make_gradient(w.to_u64(), h.to_u64(), 3)
+        let jpg = enc.encode(rgb.view_of(), w, h, .Rgb)?
+        let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+        assert dec.len() == rgb.len()
+    } else if mode == 2 {
+        let rgba = make_gradient(w.to_u64(), h.to_u64(), 4)
+        let jpg = enc.encode(rgba.view_of(), w, h, .Rgba)?
+        let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+        assert dec.len() == w.to_u64() * h.to_u64() * 3
+    } else if mode == 3 {
+        let cmyk = make_gradient(w.to_u64(), h.to_u64(), 4)
+        let jpg = enc.encode(cmyk.view_of(), w, h, .Cmyk)?
+        let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+        assert dec.len() == w.to_u64() * h.to_u64() * 3
+    } else {
+        let ycck = make_gradient(w.to_u64(), h.to_u64(), 4)
+        let jpg = enc.encode(ycck.view_of(), w, h, .CmykAsYcck)?
+        let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
+        assert dec.len() == w.to_u64() * h.to_u64() * 3
+    }
+}

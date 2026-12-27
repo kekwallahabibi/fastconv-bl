@@ -1,0 +1,669 @@
+namespace fc.jpeg_enc
+
+// Prepared frame state, marker emission, flat `Vec<i16>` coefficient collection
+// (for optimized Huffman), and direct MCU scan encoding.
+
+priv struct Prepared {
+    priv width: u16
+    priv height: u16
+    priv kind: ScanKind
+    priv comp_count: u64
+    priv comp_id: [u8; 4]
+    priv comp_h: [u8; 4]
+    priv comp_v: [u8; 4]
+    priv comp_q: [u64; 4]
+    priv comp_dc: [u64; 4]
+    priv comp_ac: [u64; 4]
+    priv planes: PlaneSet
+    priv quant0: [u8; 64]
+    priv quant1: [u8; 64]
+    priv recip0: [u64; 64]
+    priv recip1: [u64; 64]
+    priv mcus_x: u64
+    priv mcus_y: u64
+    priv blocks_per_mcu: u64
+    priv total_mcus: u64
+}
+
+priv fn component_tables(kind: ScanKind, idx: u64) -> (u64, u64, u64) {
+    match kind {
+        .Luma => (0, 0, 0),
+        .Ycbcr => {
+            if idx == 0 { (0, 0, 0) } else { (1, 1, 1) }
+        },
+        .Cmyk => {
+            if idx == 3 { (0, 0, 0) } else { (1, 1, 1) }
+        },
+        .Ycck => {
+            if idx == 0 || idx == 3 { (0, 0, 0) } else { (1, 1, 1) }
+        },
+    }
+}
+
+priv fn effective_sampling_factor(enc: JpegEncoder) -> SamplingFactor {
+    match enc.sampling_factor {
+        .Some(factor) => factor,
+        .None => if enc.quality < 90 { .F22 } else { .F11 },
+    }
+}
+
+priv fn compute_samplings(kind: ScanKind, factor: SamplingFactor) -> ([u8; 4], [u8; 4], u64, u64) {
+    let sh: [u8; 4] = [1, 1, 1, 1]
+    let sv: [u8; 4] = [1, 1, 1, 1]
+    let (lh, lv) = luma_sampling(factor)
+    match kind {
+        .Luma | .Cmyk => (),
+        .Ycbcr => {
+            sh[0] = lh
+            sv[0] = lv
+        },
+        .Ycck => {
+            sh[0] = lh
+            sv[0] = lv
+            sh[3] = lh
+            sv[3] = lv
+        },
+    }
+    let count = scan_components(kind)
+    let h_max: u64 = 1
+    let v_max: u64 = 1
+    for i in 0..count {
+        h_max = max_u64(h_max, sh[i].to_u64())
+        v_max = max_u64(v_max, sv[i].to_u64())
+    }
+    (sh, sv, h_max, v_max)
+}
+
+/// Check peak simultaneously live plane memory during sequential downsampling.
+priv fn check_prepare_peak(
+    width: u64,
+    height: u64,
+    count: u64,
+    sh: [u8; 4],
+    sv: [u8; 4],
+    h_max: u64,
+    v_max: u64,
+    max_memory: u64,
+) -> u64 fails { Error } {
+    let pixels = checked_mul_u64(width, height)?
+    let sub_bytes: [u64; 4] = [0; 4]
+    let final_bytes: u64 = 0
+    for i in 0..count {
+        let step_x = h_max / sh[i].to_u64()
+        let step_y = v_max / sv[i].to_u64()
+        let out_w = div_ceil_u64(width, step_x)
+        let out_h = div_ceil_u64(height, step_y)
+        let bytes = checked_mul_u64(out_w, out_h)?
+        sub_bytes[i] = bytes
+        final_bytes = checked_add_u64(final_bytes, bytes)?
+    }
+    let live: u64 = checked_mul_u64(pixels, count)?
+    check_memory_budget(live, max_memory)?
+    for i in 0..count {
+        let step_x = h_max / sh[i].to_u64()
+        let step_y = v_max / sv[i].to_u64()
+        if step_x != 1 || step_y != 1 {
+            let coexisting = checked_add_u64(live, sub_bytes[i])?
+            check_memory_budget(coexisting, max_memory)?
+            live = live - pixels + sub_bytes[i]
+        }
+    }
+    final_bytes
+}
+
+priv fn prepare_frame(
+    enc: JpegEncoder,
+    move full_planes: PlaneSet,
+    width: u16,
+    height: u16,
+    kind: ScanKind,
+) -> Prepared fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let count = scan_components(kind)
+    let factor = effective_sampling_factor(enc)
+    let (sh, sv, h_max, v_max) = compute_samplings(kind, factor)
+    let _ = check_prepare_peak(w, h, count, sh, sv, h_max, v_max, enc.max_memory_bytes)?
+
+    let comp_id: [u8; 4] = [0; 4]
+    let comp_q: [u64; 4] = [0; 4]
+    let comp_dc: [u64; 4] = [0; 4]
+    let comp_ac: [u64; 4] = [0; 4]
+    let blocks_per_mcu: u64 = 0
+    for i in 0..count {
+        let (qt, dt, at) = component_tables(kind, i)
+        comp_id[i] = (i + 1).to_u8()
+        comp_q[i] = qt
+        comp_dc[i] = dt
+        comp_ac[i] = at
+        blocks_per_mcu += sh[i].to_u64() * sv[i].to_u64()
+    }
+
+    let step_x0 = h_max / sh[0].to_u64()
+    let step_y0 = v_max / sv[0].to_u64()
+    let (sub0, w0, h0) = subsample_plane(move full_planes.p0, w, h, step_x0, step_y0, enc.chroma_method)
+    let sub1: Vec<u8> = []
+    let w1: u64 = 0
+    let h1: u64 = 0
+    if count > 1 {
+        let sx = h_max / sh[1].to_u64()
+        let sy = v_max / sv[1].to_u64()
+        let (p, pw, ph) = subsample_plane(move full_planes.p1, w, h, sx, sy, enc.chroma_method)
+        sub1 = move p
+        w1 = pw
+        h1 = ph
+    }
+    let sub2: Vec<u8> = []
+    let w2: u64 = 0
+    let h2: u64 = 0
+    if count > 2 {
+        let sx = h_max / sh[2].to_u64()
+        let sy = v_max / sv[2].to_u64()
+        let (p, pw, ph) = subsample_plane(move full_planes.p2, w, h, sx, sy, enc.chroma_method)
+        sub2 = move p
+        w2 = pw
+        h2 = ph
+    }
+    let sub3: Vec<u8> = []
+    let w3: u64 = 0
+    let h3: u64 = 0
+    if count > 3 {
+        let sx = h_max / sh[3].to_u64()
+        let sy = v_max / sv[3].to_u64()
+        let (p, pw, ph) = subsample_plane(move full_planes.p3, w, h, sx, sy, enc.chroma_method)
+        sub3 = move p
+        w3 = pw
+        h3 = ph
+    }
+
+    let planes = PlaneSet {
+        p0: move sub0,
+        p1: move sub1,
+        p2: move sub2,
+        p3: move sub3,
+        w: [w0, w1, w2, w3],
+        h: [h0, h1, h2, h3],
+        count,
+    }
+    let quant0 = scaled_quant_table(QUANT_LUMA_BASE, enc.quality)
+    let quant1 = scaled_quant_table(QUANT_CHROMA_BASE, enc.quality)
+    let recip0 = build_quant_recip(quant0)
+    let recip1 = build_quant_recip(quant1)
+    let mcus_x = div_ceil_u64(w, h_max * 8)
+    let mcus_y = div_ceil_u64(h, v_max * 8)
+    let total_mcus = checked_mul_u64(mcus_x, mcus_y)?
+
+    Prepared {
+        width,
+        height,
+        kind,
+        comp_count: count,
+        comp_id,
+        comp_h: sh,
+        comp_v: sv,
+        comp_q,
+        comp_dc,
+        comp_ac,
+        planes,
+        quant0,
+        quant1,
+        recip0,
+        recip1,
+        mcus_x,
+        mcus_y,
+        blocks_per_mcu,
+        total_mcus,
+    }
+}
+
+priv fn quantize_component_block(
+    prep: Prepared,
+    comp_idx: u64,
+    block_x: u64,
+    block_y: u64,
+) -> [i16; 64] {
+    let q_id = prep.comp_q[comp_idx]
+    let quant = if q_id == 0 { prep.quant0 } else { prep.quant1 }
+    let recip = if q_id == 0 { prep.recip0 } else { prep.recip1 }
+    let pw = prep.planes.w[comp_idx]
+    let ph = prep.planes.h[comp_idx]
+    if comp_idx == 0 {
+        quantize_block_with_recip(prep.planes.p0.view_of(), pw, ph, block_x, block_y, quant, recip)
+    } else if comp_idx == 1 {
+        quantize_block_with_recip(prep.planes.p1.view_of(), pw, ph, block_x, block_y, quant, recip)
+    } else if comp_idx == 2 {
+        quantize_block_with_recip(prep.planes.p2.view_of(), pw, ph, block_x, block_y, quant, recip)
+    } else {
+        quantize_block_with_recip(prep.planes.p3.view_of(), pw, ph, block_x, block_y, quant, recip)
+    }
+}
+
+/// Collect all quantized blocks into one flat `Vec<i16>` buffer (`total_blocks * 64`).
+///
+/// Checks unified working-set budget before allocating.
+priv fn collect_flat_coeffs(
+    prep: Prepared,
+    live_planes: u64,
+    max_memory: u64,
+) -> (Vec<i16>, u64) fails { Error } {
+    let total_blocks = checked_mul_u64(prep.total_mcus, prep.blocks_per_mcu)?
+    let coeff_elems = checked_mul_u64(total_blocks, 64)?
+    let coeff_bytes = checked_mul_u64(coeff_elems, 2)?
+    let working = checked_add_u64(live_planes, coeff_bytes)?
+    check_memory_budget(working, max_memory)?
+    let coeffs = Vec.with_capacity<i16>(coeff_elems)
+    for mcu_y in 0..prep.mcus_y {
+        for mcu_x in 0..prep.mcus_x {
+            for comp_idx in 0..prep.comp_count {
+                let ch = prep.comp_h[comp_idx].to_u64()
+                let cv = prep.comp_v[comp_idx].to_u64()
+                for bv in 0..cv {
+                    let block_y = mcu_y * cv + bv
+                    for bh in 0..ch {
+                        let block_x = mcu_x * ch + bh
+                        let block = quantize_component_block(prep, comp_idx, block_x, block_y)
+                        for k in 0..64 {
+                            coeffs.push(block[k])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (coeffs, coeff_bytes)
+}
+
+priv fn count_frequencies(coeffs: [i16], prep: Prepared, restart: u16) -> FreqTables {
+    let freqs = freq_tables_new()
+    let preds: [i32; 4] = [0; 4]
+    let restart_u64 = restart.to_u64()
+    let block_idx: u64 = 0
+
+    for mcu_idx in 0..prep.total_mcus {
+        if mcu_idx > 0 && restart_u64 > 0 && (mcu_idx % restart_u64) == 0 {
+            preds = [0, 0, 0, 0]
+        }
+        for comp_idx in 0..prep.comp_count {
+            let block_count = prep.comp_h[comp_idx].to_u64() * prep.comp_v[comp_idx].to_u64()
+            let dc_id = prep.comp_dc[comp_idx]
+            let ac_id = prep.comp_ac[comp_idx]
+            for _ in 0..block_count {
+                let base = block_idx * 64
+                block_idx += 1
+                let dc_val = coeffs[base].to_i32()
+                let diff = dc_val - preds[comp_idx]
+                preds[comp_idx] = dc_val
+                let dc_cat = category(diff).to_u64()
+                if dc_id == 0 {
+                    freqs.dc0[dc_cat] += 1
+                } else {
+                    freqs.dc1[dc_cat] += 1
+                }
+                let run: u64 = 0
+                for k in 1..64 {
+                    let c = coeffs[base + k]
+                    if c == 0 {
+                        run += 1
+                        continue
+                    }
+                    while (run > 15) {
+                        if ac_id == 0 {
+                            freqs.ac0[0xF0] += 1
+                        } else {
+                            freqs.ac1[0xF0] += 1
+                        }
+                        run -= 16
+                    }
+                    let sym = (run << 4) | category(c.to_i32()).to_u64()
+                    if ac_id == 0 {
+                        freqs.ac0[sym] += 1
+                    } else {
+                        freqs.ac1[sym] += 1
+                    }
+                    run = 0
+                }
+                if run > 0 {
+                    if ac_id == 0 {
+                        freqs.ac0[0x00] += 1
+                    } else {
+                        freqs.ac1[0x00] += 1
+                    }
+                }
+            }
+        }
+    }
+    freqs
+}
+
+priv fn write_dht_segment(
+    mut bw: BitWriter,
+    class: u8,
+    id: u8,
+    table: HuffTable,
+    mut dst: [u8],
+) {
+    let payload = Vec.with_capacity<u8>(17 + table.symbols.len())
+    payload.push((class << 4) | id)
+    for i in 0..16 {
+        payload.push(table.bits[i])
+    }
+    for i in 0..table.symbols.len() {
+        payload.push(table.symbols[i])
+    }
+    bw_write_segment(mut bw, 0xC4, payload.view_of(), mut dst)
+}
+
+priv fn write_headers(
+    mut bw: BitWriter,
+    prep: Prepared,
+    tables: HuffTables,
+    restart: u16,
+    mut dst: [u8],
+) {
+    // SOI
+    bw_write_marker(mut bw, 0xD8, mut dst)
+
+    // APP0 (JFIF) or APP14 (Adobe)
+    match prep.kind {
+        .Ycbcr => {
+            let app0: [u8; 14] = [
+                0x4A, 0x46, 0x49, 0x46, 0x00,
+                1, 1, 0, 0, 1, 0, 1, 0, 0,
+            ]
+            bw_write_segment(mut bw, 0xE0, app0, mut dst)
+        },
+        .Cmyk => {
+            let app14: [u8; 12] = [
+                0x41, 0x64, 0x6F, 0x62, 0x65,
+                0, 100, 0, 0, 0, 0, 0,
+            ]
+            bw_write_segment(mut bw, 0xEE, app14, mut dst)
+        },
+        .Ycck => {
+            let app14: [u8; 12] = [
+                0x41, 0x64, 0x6F, 0x62, 0x65,
+                0, 100, 0, 0, 0, 0, 2,
+            ]
+            bw_write_segment(mut bw, 0xEE, app14, mut dst)
+        },
+        .Luma => (),
+    }
+
+    // DQT (zigzag order)
+    let dqt0: [u8; 65] = [0; 65]
+    dqt0[0] = 0
+    for pos in 0..64 {
+        dqt0[pos + 1] = prep.quant0[ZIGZAG[pos]]
+    }
+    bw_write_segment(mut bw, 0xDB, dqt0, mut dst)
+    if prep.kind != .Luma {
+        let dqt1: [u8; 65] = [0; 65]
+        dqt1[0] = 1
+        for pos in 0..64 {
+            dqt1[pos + 1] = prep.quant1[ZIGZAG[pos]]
+        }
+        bw_write_segment(mut bw, 0xDB, dqt1, mut dst)
+    }
+
+    // SOF0 (baseline DCT, 8-bit precision)
+    let sof = Vec.with_capacity<u8>(6 + 3 * prep.comp_count)
+    sof.push(8)
+    sof.push(((prep.height >> 8) & 0xFF).to_u8())
+    sof.push((prep.height & 0xFF).to_u8())
+    sof.push(((prep.width >> 8) & 0xFF).to_u8())
+    sof.push((prep.width & 0xFF).to_u8())
+    sof.push(prep.comp_count.to_u8())
+    for i in 0..prep.comp_count {
+        sof.push(prep.comp_id[i])
+        sof.push((prep.comp_h[i] << 4) | prep.comp_v[i])
+        sof.push(prep.comp_q[i].to_u8())
+    }
+    bw_write_segment(mut bw, 0xC0, sof.view_of(), mut dst)
+
+    // DHT
+    write_dht_segment(mut bw, 0, 0, tables.dc0, mut dst)
+    write_dht_segment(mut bw, 1, 0, tables.ac0, mut dst)
+    if prep.kind != .Luma {
+        write_dht_segment(mut bw, 0, 1, tables.dc1, mut dst)
+        write_dht_segment(mut bw, 1, 1, tables.ac1, mut dst)
+    }
+
+    // DRI (optional)
+    if restart > 0 {
+        let dri: [u8; 2] = [
+            ((restart >> 8) & 0xFF).to_u8(),
+            (restart & 0xFF).to_u8(),
+        ]
+        bw_write_segment(mut bw, 0xDD, dri, mut dst)
+    }
+
+    // SOS
+    let sos = Vec.with_capacity<u8>(4 + 2 * prep.comp_count)
+    sos.push(prep.comp_count.to_u8())
+    for i in 0..prep.comp_count {
+        sos.push(prep.comp_id[i])
+        sos.push(((prep.comp_dc[i] << 4) | prep.comp_ac[i]).to_u8())
+    }
+    sos.push(0)
+    sos.push(63)
+    sos.push(0)
+    bw_write_segment(mut bw, 0xDA, sos.view_of(), mut dst)
+}
+
+priv fn restart_due(mcu_idx: u64, total_mcus: u64, restart: u16) -> bool {
+    let r = restart.to_u64()
+    r > 0 && mcu_idx + 1 < total_mcus && ((mcu_idx + 1) % r) == 0
+}
+
+priv fn encode_block_values(
+    mut bw: BitWriter,
+    coeffs: [i16],
+    base: u64,
+    comp_idx: u64,
+    dc_table: HuffTable,
+    ac_table: HuffTable,
+    mut preds: [i32; 4],
+    mut dst: [u8],
+) {
+    let dc_val = coeffs[base].to_i32()
+    let diff = dc_val - preds[comp_idx]
+    preds[comp_idx] = dc_val
+    let cat = category(diff)
+    bw_put_table(mut bw, dc_table, cat, mut dst)
+    if cat > 0 {
+        bw_put_bits(mut bw, value_bits(diff, cat), cat, mut dst)
+    }
+    let run: u64 = 0
+    for k in 1..64 {
+        let c = coeffs[base + k]
+        if c == 0 {
+            run += 1
+            continue
+        }
+        while (run > 15) {
+            bw_put_table(mut bw, ac_table, 0xF0, mut dst)
+            if bw.error.is_some() {
+                return
+            }
+            run -= 16
+        }
+        let size = category(c.to_i32())
+        let sym = ((run << 4) | size.to_u64()).to_u8()
+        bw_put_table(mut bw, ac_table, sym, mut dst)
+        bw_put_bits(mut bw, value_bits(c.to_i32(), size), size, mut dst)
+        if bw.error.is_some() {
+            return
+        }
+        run = 0
+    }
+    if run > 0 {
+        bw_put_table(mut bw, ac_table, 0x00, mut dst)
+    }
+}
+
+priv fn encode_scan_flat(
+    mut bw: BitWriter,
+    coeffs: [i16],
+    prep: Prepared,
+    tables: HuffTables,
+    restart: u16,
+    mut dst: [u8],
+) {
+    let preds: [i32; 4] = [0; 4]
+    let rst_n: u8 = 0
+    let block_idx: u64 = 0
+    for mcu_idx in 0..prep.total_mcus {
+        for comp_idx in 0..prep.comp_count {
+            let block_count = prep.comp_h[comp_idx].to_u64() * prep.comp_v[comp_idx].to_u64()
+            let dc_id = prep.comp_dc[comp_idx]
+            let ac_id = prep.comp_ac[comp_idx]
+            for _ in 0..block_count {
+                let base = block_idx * 64
+                block_idx += 1
+                if dc_id == 0 && ac_id == 0 {
+                    encode_block_values(mut bw, coeffs, base, comp_idx, tables.dc0, tables.ac0, mut preds, mut dst)
+                } else {
+                    encode_block_values(mut bw, coeffs, base, comp_idx, tables.dc1, tables.ac1, mut preds, mut dst)
+                }
+                if bw.error.is_some() {
+                    return
+                }
+            }
+        }
+        if restart_due(mcu_idx, prep.total_mcus, restart) {
+            bw_flush_pad(mut bw, mut dst)
+            bw_write_restart(mut bw, rst_n, mut dst)
+            if bw.error.is_some() {
+                return
+            }
+            rst_n = (rst_n + 1) & 7
+            preds = [0, 0, 0, 0]
+        }
+    }
+}
+
+priv fn encode_scan_streaming(
+    mut bw: BitWriter,
+    prep: Prepared,
+    tables: HuffTables,
+    restart: u16,
+    mut dst: [u8],
+) {
+    let preds: [i32; 4] = [0; 4]
+    let rst_n: u8 = 0
+    for mcu_y in 0..prep.mcus_y {
+        for mcu_x in 0..prep.mcus_x {
+            let mcu_idx = mcu_y * prep.mcus_x + mcu_x
+            for comp_idx in 0..prep.comp_count {
+                let ch = prep.comp_h[comp_idx].to_u64()
+                let cv = prep.comp_v[comp_idx].to_u64()
+                let dc_id = prep.comp_dc[comp_idx]
+                let ac_id = prep.comp_ac[comp_idx]
+                for bv in 0..cv {
+                    let block_y = mcu_y * cv + bv
+                    for bh in 0..ch {
+                        let block_x = mcu_x * ch + bh
+                        let block = quantize_component_block(prep, comp_idx, block_x, block_y)
+                        if dc_id == 0 && ac_id == 0 {
+                            encode_block_values(mut bw, block, 0, comp_idx, tables.dc0, tables.ac0, mut preds, mut dst)
+                        } else {
+                            encode_block_values(mut bw, block, 0, comp_idx, tables.dc1, tables.ac1, mut preds, mut dst)
+                        }
+                        if bw.error.is_some() {
+                            return
+                        }
+                    }
+                }
+            }
+            if restart_due(mcu_idx, prep.total_mcus, restart) {
+                bw_flush_pad(mut bw, mut dst)
+                bw_write_restart(mut bw, rst_n, mut dst)
+                if bw.error.is_some() {
+                    return
+                }
+                rst_n = (rst_n + 1) & 7
+                preds = [0, 0, 0, 0]
+            }
+        }
+    }
+}
+
+priv fn build_optimized_or_standard(
+    enc: JpegEncoder,
+    prep: Prepared,
+    live_planes: u64,
+) -> (HuffTables, Vec<i16>, u64) fails { Error } {
+    let std_tbl = standard_tables()
+    if !enc.optimized_huffman {
+        return (std_tbl, [], 0)
+    }
+    let (coeffs, coeff_bytes) = collect_flat_coeffs(prep, live_planes, enc.max_memory_bytes)?
+    let freqs = count_frequencies(coeffs.view_of(), prep, enc.restart_interval)
+    let tables = HuffTables {
+        dc0: optimized_table(freqs.dc0, std_tbl.dc0),
+        dc1: optimized_table(freqs.dc1, std_tbl.dc1),
+        ac0: optimized_table(freqs.ac0, std_tbl.ac0),
+        ac1: optimized_table(freqs.ac1, std_tbl.ac1),
+    }
+    (tables, coeffs, coeff_bytes)
+}
+
+priv fn initial_owned_cap(enc: JpegEncoder, prep: Prepared, fixed_working: u64) -> u64 {
+    if fixed_working >= enc.max_memory_bytes || enc.max_output_bytes == 0 {
+        return 0
+    }
+    let mem_room = enc.max_memory_bytes - fixed_working
+    let hard_cap = min_u64(enc.max_output_bytes, mem_room)
+    let est_blocks = if prep.blocks_per_mcu != 0 && prep.total_mcus <= 65536 {
+        prep.total_mcus * prep.blocks_per_mcu
+    } else {
+        4096
+    }
+    let est = min_u64(est_blocks * 12 + 1024, 262144)
+    let capped = min_u64(est, hard_cap)
+    // Skip eager 64 B allocation floor when estimate/budget is smaller than 64 B.
+    if capped < 64 { 0 } else { capped }
+}
+
+priv fn run_encode_stream(
+    mut bw: BitWriter,
+    enc: JpegEncoder,
+    prep: Prepared,
+    tables: HuffTables,
+    coeffs: [i16],
+    mut dst: [u8],
+) {
+    write_headers(mut bw, prep, tables, enc.restart_interval, mut dst)
+    if enc.optimized_huffman {
+        encode_scan_flat(mut bw, coeffs, prep, tables, enc.restart_interval, mut dst)
+    } else {
+        encode_scan_streaming(mut bw, prep, tables, enc.restart_interval, mut dst)
+    }
+    bw_flush_pad(mut bw, mut dst)
+    bw_flush_stage(mut bw, mut dst)
+    bw_write_marker(mut bw, 0xD9, mut dst)
+}
+
+priv fn encode_prepared_owned(enc: JpegEncoder, prep: Prepared) -> Vec<u8> fails { Error } {
+    let live_planes = plane_set_total_bytes(prep.planes)
+    let (tables, coeffs, coeff_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
+    let fixed_working = checked_add_u64(live_planes, coeff_bytes)?
+    let init_cap = initial_owned_cap(enc, prep, fixed_working)
+    let bw = bw_for_owned(init_cap, enc.max_output_bytes, enc.max_memory_bytes, fixed_working)
+    let empty: [u8; 0] = []
+    run_encode_stream(mut bw, enc, prep, tables, coeffs.view_of(), mut empty)
+    bw_finish_owned(move bw)?
+}
+
+priv fn encode_prepared_into(
+    enc: JpegEncoder,
+    prep: Prepared,
+    mut dst: [u8],
+) -> u64 fails { Error } {
+    let live_planes = plane_set_total_bytes(prep.planes)
+    let (tables, coeffs, coeff_bytes) = build_optimized_or_standard(enc, prep, live_planes)?
+    let fixed_working = checked_add_u64(live_planes, coeff_bytes)?
+    let bw = bw_for_slice(enc.max_output_bytes, enc.max_memory_bytes, fixed_working)
+    run_encode_stream(mut bw, enc, prep, tables, coeffs.view_of(), mut dst)
+    bw_finish_slice(bw)?
+}

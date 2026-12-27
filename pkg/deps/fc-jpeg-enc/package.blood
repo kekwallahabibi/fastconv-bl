@@ -1,0 +1,11 @@
+Package {
+    name: "fc.jpeg_enc"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fc.yuv", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "fc.jpeg_dec", caps: [] }
+    ]
+}
