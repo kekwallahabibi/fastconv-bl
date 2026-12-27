@@ -59,25 +59,60 @@ pub fn decode_png_into(
         .Rgba => .Rgba8,
         .Indexed => fail png_decode_err(path, "palette expansion unexpectedly remained indexed"),
     }
+    let meta_bytes = fc.png.Reader.metadata_bytes(reader)
+    let _ = pb.reserve(meta_bytes, "png header metadata")?
     let .Some(needed) = fc.png.Reader.output_buffer_size(reader) else {
+        pb.release(meta_bytes)
         fail png_decode_err(path, "PNG output buffer size overflow")
     }
-    let _ = reset_bytes_exact(mut out, needed, mut pb, "png decode output")?
-    resize_bytes_zero(mut out, needed)
-    // Deduct caller-owned output buffer from the decoder's shared remainder before decoding.
-    fc.png.Reader.set_limits(mut reader, fc.png.Limits { bytes: pb.remaining() })
-    check_cancelled(cancel)?
-    let frame_info = fc.png.Reader.next_frame(mut reader, mut out.slice_mut(0, needed)) catch {
-        err => fail png_decode_err(path, std.text.show(err)),
+    let out_res = try { reset_bytes_exact(mut out, needed, mut pb, "png decode output")? }
+    match out_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            pb.release(meta_bytes)
+            fail err
+        },
     }
-    let expected = checked_frame_bytes(frame_info.width, frame_info.height, format.bpp(), "png frame")?
+    resize_bytes_zero(mut out, needed)
+    // Deduct caller-owned output buffer and metadata from the decoder's shared remainder before decoding.
+    // Pass `pb.remaining() + meta_bytes` so fc.png doesn't double-count `meta_bytes` internally.
+    let dec_rem = match checked_add_u64(pb.remaining(), meta_bytes) {
+        .Some(v) => v,
+        .None => pb.remaining(),
+    }
+    fc.png.Reader.set_limits(mut reader, fc.png.Limits { bytes: dec_rem })
+    let c_res = try { check_cancelled(cancel)? }
+    match c_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            pb.release(meta_bytes)
+            fail err
+        },
+    }
+    let frame_info = fc.png.Reader.next_frame(mut reader, mut out.slice_mut(0, needed)) catch {
+        err => {
+            pb.release(meta_bytes)
+            fail png_decode_err(path, std.text.show(err))
+        },
+    }
+    let expected = checked_frame_bytes(frame_info.width, frame_info.height, format.bpp(), "png frame") catch {
+        err => {
+            pb.release(meta_bytes)
+            fail err
+        },
+    }
     if expected != needed {
+        pb.release(meta_bytes)
         fail png_decode_err(path, "decoded PNG frame size mismatch")
     }
     // Consume trailing chunks and verify CRC without silently ignoring stream corruption.
     fc.png.Reader.finish(mut reader) catch {
-        err => fail png_decode_err(path, std.text.show(err)),
+        err => {
+            pb.release(meta_bytes)
+            fail png_decode_err(path, std.text.show(err))
+        },
     }
+    pb.release(meta_bytes)
     FrameMeta { width: frame_info.width, height: frame_info.height, format: format }
 }
 

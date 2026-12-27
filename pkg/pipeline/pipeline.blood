@@ -244,10 +244,11 @@ pub fn execute_batch(
         },
     }
     let completed = std.sync.Atomic.new(0u64)
-    let retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < worker_budget.max_memory_bytes() {
+    let per_buf_budget = worker_budget.max_memory_bytes() / 5u64
+    let retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
         DEFAULT_SCRATCH_RETAIN_BYTES
     } else {
-        worker_budget.max_memory_bytes() / 5u64
+        per_buf_budget
     }
 
     if eff_w == 1 || n == 1 {

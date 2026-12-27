@@ -294,20 +294,19 @@ pub fn PeakBudget.release(mut pb: PeakBudget, bytes: u64) {
     }
 }
 
-/// Predict `Bytes`/`Vec` capacity after growing past `cur_cap` to hold `want` bytes.
+/// Predict `Bytes`/`Vec` capacity after repeated-doubling growth past `cur_cap` to hold `want` bytes.
 priv fn predict_grow_cap(cur_cap: u64, want: u64) -> Option<u64> {
     if want <= cur_cap {
         return .Some(cur_cap)
     }
-    let doubled = if cur_cap == 0 {
-        if want < 64 { 64 } else { want }
-    } else if cur_cap > MAX_SIGNED_LEN / 2 {
-        want
-    } else {
-        cur_cap * 2
+    let cap = if cur_cap == 0 { 64u64 } else { cur_cap }
+    while (cap < want) {
+        if cap > MAX_SIGNED_LEN / 2 {
+            return if want > MAX_SIGNED_LEN { .None } else { .Some(want) }
+        }
+        cap = cap * 2
     }
-    let pred = if doubled > want { doubled } else { want }
-    if pred > MAX_SIGNED_LEN { .None } else { .Some(pred) }
+    .Some(cap)
 }
 
 /// Ensure `buf` can hold `needed` bytes while charging retained capacity and
@@ -507,7 +506,14 @@ pub fn admit_conversion_scratch(
     let input_charge = if input_aliases_scratch {
         if s.input.cap() > input_len { s.input.cap() } else { input_len }
     } else {
-        input_len
+        match checked_add_u64(s.input.cap(), input_len) {
+            .Some(v) => v,
+            .None => fail .BudgetExceeded {
+                required_bytes: MAX_SIGNED_LEN,
+                limit_bytes: pb.limit(),
+                context: "$context input",
+            },
+        }
     }
     let _ = pb.reserve(input_charge, "$context input")?
 }

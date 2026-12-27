@@ -87,15 +87,14 @@ priv fn predict_emitter_grow(cur_cap: u64, want: u64) -> Option<u64> {
     if want <= cur_cap {
         return .Some(cur_cap)
     }
-    let doubled = if cur_cap == 0 {
-        if want < 64 { 64 } else { want }
-    } else if cur_cap > 9223372036854775807 / 2 {
-        want
-    } else {
-        cur_cap * 2
+    let cap = if cur_cap == 0 { 64u64 } else { cur_cap }
+    while (cap < want) {
+        if cap > 9223372036854775807 / 2 {
+            return if want > 9223372036854775807 { .None } else { .Some(want) }
+        }
+        cap = cap * 2
     }
-    let pred = if doubled > want { doubled } else { want }
-    if pred > 9223372036854775807 { .None } else { .Some(pred) }
+    .Some(cap)
 }
 
 priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails { EncodingError } {

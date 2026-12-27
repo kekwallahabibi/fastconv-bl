@@ -685,7 +685,7 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let big_ico_px: Vec<u8> = Vec.filled(257u64 * 16u64 * 3u64, 0u8)
         let big_ico_res = try { encode_ico_into("big.ico", big_ico_px.view_of(), FrameMeta { width: 257u32, height: 16u32, format: .Rgb8 }, mut out, mut pb, .None)? }
         match big_ico_res {
-            .Err(.EncodeFailed { reason, .. }) => assert reason.contains("256x256"),
+            .Err(.EncodeFailed { reason, .. }) => assert reason == "ICO format supports maximum dimensions of 256x256, got 257x16",
             _ => assert false,
         }
         // Valid 256-pixel boundary control succeeds.
@@ -708,6 +708,13 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let tiny_budget = fastconv.domain.ResourceBudget.from_limits(256u64, 256u64, 1u32)?
         assert (try {
             convert_image_bytes_with_scratch(.Qoi, .Bmp, .Default, "s", "t", [], tiny_budget, .None, .None, mut warm_scratch)?
+        }) is .Err(.BudgetExceeded { .. })
+
+        // Non-aliasing retained scratch.input capacity is charged alongside external input.
+        let warm_in_scratch = CodecScratch.new()
+        warm_in_scratch.input = std.bytes.Bytes.with_capacity(4096u64)
+        assert (try {
+            convert_image_bytes_with_scratch(.Qoi, .Bmp, .Default, "s", "t", [], tiny_budget, .None, .None, mut warm_in_scratch)?
         }) is .Err(.BudgetExceeded { .. })
 
         // PNG encoder workspace is charged before construction.
@@ -751,6 +758,50 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let w_out = convert_wav_bytes(w_hdr.view_of(), .None, test_budget(1024 * 1024, 1u32)?, .None)?
         let w_reader = fc.wav.WavReader.from_bytes(w_out.view_of())?
         assert w_reader.info().channel_mask == .Some(0x60Fu32)
+
+        // WAV 16-bit mono with explicit front-left mask 0x1 retains extensible header.
+        let wm_hdr = std.bytes.Bytes.new()
+        wm_hdr.push_str("RIFF")
+        wm_hdr.push_u32_le(68 - 8 + 4)
+        wm_hdr.push_str("WAVE")
+        wm_hdr.push_str("fmt ")
+        wm_hdr.push_u32_le(40)
+        wm_hdr.push_u16_le(0xFFFE)
+        wm_hdr.push_u16_le(1)
+        wm_hdr.push_u32_le(48000)
+        wm_hdr.push_u32_le(48000 * 2)
+        wm_hdr.push_u16_le(2)
+        wm_hdr.push_u16_le(16)
+        wm_hdr.push_u16_le(22)
+        wm_hdr.push_u16_le(16)
+        wm_hdr.push_u32_le(0x1u32)
+        wm_hdr.push_bytes(pcm_guid)
+        wm_hdr.push_str("data")
+        wm_hdr.push_u32_le(4)
+        for _ in 0u64..4 { wm_hdr.push_byte(0u8) }
+        let wm_out = convert_wav_bytes(wm_hdr.view_of(), .None, test_budget(1024 * 1024, 1u32)?, .None)?
+        let wm_reader = fc.wav.WavReader.from_bytes(wm_out.view_of())?
+        assert wm_reader.info().channel_mask == .Some(0x1u32)
+
+        // Tight PNG emitter cap accounts for repeated-doubling growth (128 -> 16384 for > 8192-byte chunk).
+        let enc_cap_t = fc.png.Encoder.new(64u32, 64u32)
+        fc.png.Encoder.set_color(mut enc_cap_t, .Rgb)
+        fc.png.Encoder.set_depth(mut enc_cap_t, .Eight)
+        let w_cap_t = fc.png.Encoder.write_header(move enc_cap_t)?
+        fc.png.Writer.set_max_output_bytes(mut w_cap_t, 8365u64)
+        let big_idat_px: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 3u64)
+        let lfsr: u32 = 0xACE1u32
+        for _ in 0u64..(64u64 * 64u64 * 3u64) {
+            let bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1u32
+            lfsr = (lfsr >> 1) | (bit << 15)
+            big_idat_px.push((lfsr & 0xFFu32).to_u8())
+        }
+        let cap_err = try { fc.png.Writer.write_image_data(mut w_cap_t, big_idat_px.view_of())? }
+        fc.png.Writer.abort(move w_cap_t)
+        match cap_err {
+            .Err(.Parameter(msg)) => assert msg.contains("memory budget"),
+            _ => assert false,
+        }
 
         // Tight PeakBudget rejects before allocating large frame.
         let tiny_pb = PeakBudget.from_limit(100u64)
