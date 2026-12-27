@@ -268,3 +268,18 @@ test "stream writer roundtrips multi-block image incrementally" {
     assert dw == w && dh == h
     assert_bytes_eq(decoded.view_of(), pview)
 }
+
+test "stream writer rejects extreme row scratch width before allocating" {
+    let enc = Encoder.new(0x7FFF_FFFFu32, 1)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Sixteen)
+    let w = Encoder.write_header(move enc)?
+    let res = try { Writer.stream_writer_with_size(move w, 8192)? }
+    match res {
+        .Ok(sw_ok) => {
+            StreamWriter.abort(move sw_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Parameter(_),
+    }
+}

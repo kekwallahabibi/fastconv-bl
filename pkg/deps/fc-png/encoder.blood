@@ -180,6 +180,36 @@ priv fn expected_data_len(
     }
 }
 
+/// Maximum combined row-scratch and streaming compressor working set (64 MiB).
+/// Rejects pathological extreme-width headers (e.g. `0x7FFF_FFFF x 1` RGBA16) while
+/// leaving ample headroom for ordinary high-resolution streaming rows.
+priv const MAX_STREAM_SCRATCH_BYTES: u64 = 64 * 1024 * 1024
+
+/// Conservative upper bound for `fc.deflate.ZlibEncoder` fixed working buffers
+/// (`pending` 128 KiB + `head` 256 KiB + `prev` 256 KiB + `tokens` 512 KiB + Huffman tables).
+priv const STREAM_ZLIB_SCRATCH_BYTES: u64 = 2 * 1024 * 1024
+
+/// Guard combined row-scratch buffers (plus histogram and optional compressor workspace)
+/// against `MAX_STREAM_SCRATCH_BYTES` using checked arithmetic before allocating.
+priv fn check_row_scratch_budget(row_len: u64, row_buffers: u64, extra_bytes: u64) -> () fails { EncodingError } {
+    let rows_total = match checked_mul_u64(row_len, row_buffers) {
+        .Some(v) => v,
+        .None => fail .Parameter("row scratch exceeds the encoder budget"),
+    }
+    let hist_bytes: u64 = 256 * 8
+    let with_hist = match checked_add_u64(rows_total, hist_bytes) {
+        .Some(v) => v,
+        .None => fail .Parameter("row scratch exceeds the encoder budget"),
+    }
+    let total = match checked_add_u64(with_hist, extra_bytes) {
+        .Some(v) => v,
+        .None => fail .Parameter("row scratch exceeds the encoder budget"),
+    }
+    if total > MAX_STREAM_SCRATCH_BYTES {
+        fail .Parameter("row scratch (${total} bytes) exceeds the ${MAX_STREAM_SCRATCH_BYTES}-byte encoder budget")
+    }
+}
+
 /// Filter one scanline into `scratch.best_row` and return the chosen filter byte.
 priv fn select_filtered_row(
     line: [u8],
@@ -235,6 +265,7 @@ priv fn filter_image(
         .Some(v) => v,
         .None => fail .Format("filtered image overflows"),
     }
+    check_row_scratch_budget(row, 3, 0)?
     let out = std.bytes.Bytes.with_capacity(cap)
     ensure_scratch_len(mut scratch.prev_row, row, true)
     ensure_scratch_len(mut scratch.cand_row, row, false)
@@ -624,6 +655,14 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
     let exp_res = try { expected_data_len(w.width, w.height, w.color, w.depth)? }
     let expected = match exp_res {
         .Ok(v) => v,
+        .Err(err) => {
+            Writer.abort(move w)
+            fail err
+        },
+    }
+    let budget_res = try { check_row_scratch_budget(row_len, 4, STREAM_ZLIB_SCRATCH_BYTES)? }
+    match budget_res {
+        .Ok(_) => (),
         .Err(err) => {
             Writer.abort(move w)
             fail err
