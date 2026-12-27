@@ -141,10 +141,16 @@ pub fn parse_cpuinfo(text: str) -> CpuInfoParsed fails { Error } {
             let .Some(p) = parse_ascii_u64(value) else {
                 fail .InvalidHostInfo { reason: "invalid physical id '$value' in /proc/cpuinfo" }
             }
+            if p > MAX_U32_U64_HOST {
+                fail .InvalidHostInfo { reason: "physical id '$value' exceeds u32 range in /proc/cpuinfo" }
+            }
             cur_phys = .Some(p)
         } else if key == "core id" {
             let .Some(c) = parse_ascii_u64(value) else {
                 fail .InvalidHostInfo { reason: "invalid core id '$value' in /proc/cpuinfo" }
+            }
+            if c > MAX_U32_U64_HOST {
+                fail .InvalidHostInfo { reason: "core id '$value' exceeds u32 range in /proc/cpuinfo" }
             }
             cur_core = .Some(c)
         } else if key == "cpu cores" {

@@ -469,7 +469,8 @@ pub fn validate_output_target(
     allow_overwrite: bool,
 ) -> ValidatedPath needs { std.sys.Fs } fails { Error } {
     validate_non_empty_no_nul(path)?
-    if path == "/" || has_trailing_slash(path) {
+    let (_, last_component) = split_last_component(path)
+    if path == "/" || has_trailing_slash(path) || last_component == "." {
         fail .NotAFile { path: path.clone(), kind: .Dir }
     }
     let st_res = try { std.sys.Fs.lstat(path)? }
