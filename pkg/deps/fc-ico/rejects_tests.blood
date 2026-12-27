@@ -1,0 +1,353 @@
+namespace fc.ico
+
+// Rejection tests for malformed headers, overlapping/aliased spans, invalid BMP
+// DIBs, malformed PNG/APNG streams, and invalid encode arguments.
+
+test "rejects malformed directory headers" {
+    let short5: [u8; 5] = [0, 0, 1, 0, 0]
+    let r_short = try { IconDir.read(short5)? }
+    test_assert_err_format(r_short, "truncated ICO directory header")
+
+    let bad_reserved: [u8; 6] = [1, 0, 1, 0, 0, 0]
+    let r_res = try { IconDir.read(bad_reserved)? }
+    test_assert_err_format(r_res, "ICO reserved field is 1, expected 0")
+
+    let bad_type: [u8; 6] = [0, 0, 3, 0, 0, 0]
+    let r_type = try { IconDir.read(bad_type)? }
+    test_assert_err_format(r_type, "unsupported ICO resource type 3")
+
+    let too_few: [u8; 6] = [0, 0, 1, 0, 2, 0]
+    let r_few = try { IconDir.read(too_few)? }
+    test_assert_err_format(r_few, "ICO directory declares 2 entries but only 6 bytes are present")
+
+    let max_count: [u8; 6] = [0, 0, 1, 0, 0xFF, 0xFF]
+    let r_max = try { IconDir.read(max_count)? }
+    test_assert_err_format(r_max, "ICO directory declares 65535 entries but only 6 bytes are present")
+}
+
+test "container length guard enforces MAX_RESOURCE_BYTES" {
+    assert MAX_RESOURCE_BYTES == 33554432
+    validate_container_len(MAX_RESOURCE_BYTES)?
+    let over = try { validate_container_len(MAX_RESOURCE_BYTES + 1u64)? }
+    test_assert_err_format(over, "ICO container exceeds the 33554432 byte limit")
+
+    // Two independently valid 17 MiB entries combine past 32 MiB and must be rejected on write.
+    let half_bytes: u64 = 17u64 * 1024u64 * 1024u64
+    let dir = IconDir.new(.Icon)
+    dir.add_entry(IconDirEntry {
+        resource_type: .Icon,
+        width: 1u8,
+        height: 1u8,
+        color_count: 0u8,
+        reserved: 0u8,
+        word1: 1u16,
+        word2: 32u16,
+        data: Vec.filled(half_bytes, 0u8),
+    })
+    dir.add_entry(IconDirEntry {
+        resource_type: .Icon,
+        width: 1u8,
+        height: 1u8,
+        color_count: 0u8,
+        reserved: 0u8,
+        word1: 1u16,
+        word2: 32u16,
+        data: Vec.filled(half_bytes, 0u8),
+    })
+    let write_over = try { dir.write()? }
+    test_assert_err_format(write_over, "ICO container exceeds the 33554432 byte limit")
+}
+
+test "rejects bad entry extents and overflows" {
+    let payload: Vec<u8> = Vec.filled(40u64, 0u8)
+
+    // Entry offset points inside the 22-byte header.
+    let inside = test_single_entry_container(1u8, 1u8, 1u16, 32u16, payload.view_of())
+    inside.put_u32_le(18u64, 21u32)
+    let r_inside = try { IconDir.read(inside.view_of())? }
+    test_assert_err_format(r_inside, "ICO entry offset 21 points inside the 22 byte directory header")
+
+    // Entry offset + size extends past container end.
+    let past = test_single_entry_container(1u8, 1u8, 1u16, 32u16, payload.view_of())
+    past.put_u32_le(14u64, 100u32)
+    let r_past = try { IconDir.read(past.view_of())? }
+    test_assert_err_format(r_past, "ICO entry at offset 22 with size 100 extends past the 62 byte container")
+
+    // Entry offset + size overflow in u32.
+    let overflow = test_single_entry_container(1u8, 1u8, 1u16, 32u16, payload.view_of())
+    overflow.put_u32_le(14u64, 0xFFFF_FFFFu32)
+    overflow.put_u32_le(18u64, 0xFFFF_FFFFu32)
+    let r_ovf = try { IconDir.read(overflow.view_of())? }
+    test_assert_err_format(r_ovf, "ICO entry at offset 4294967295 with size 4294967295 extends past the 62 byte container")
+
+    // EntrySpan rejects overflowed u64 sum directly.
+    let r_span_ovf = try { entry_span_new(std.u64.MAX, 1u64, 22u64, 62u64, 0u64)? }
+    test_assert_err_format(r_span_ovf, "ICO entry offset + size overflows")
+
+    // Zero-size entry at boundary is accepted by read but rejected by validate/decode.
+    let zero_container = test_single_entry_container(1u8, 1u8, 1u16, 32u16, b"")
+    let zero_entry = test_first_entry(zero_container.view_of())?
+    let zv = try { zero_entry.validate()? }
+    let zd = try { zero_entry.decode()? }
+    test_assert_err_format(zv, "truncated ICO BMP DIB header")
+    test_assert_err_format(zd, "truncated ICO BMP DIB header")
+}
+
+test "rejects aliased, partially overlapping, contained, and out-of-order overlaps" {
+    let header_len: u32 = 6 + 2 * 16
+    let payload: Vec<u8> = Vec.filled(128u64, 0u8)
+
+    // Exact alias: both entries point at [38, 102).
+    let alias_specs: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+    ]
+    let r_alias = try { IconDir.read(test_multi_entry_container(alias_specs, payload.view_of()).view_of())? }
+    test_assert_err_format(r_alias, "ICO entries 0 (38..102) and 1 (38..102) overlap")
+
+    // Partial overlap: [38, 102) and [70, 134). Total sum 128 == payload.len(),
+    // so only overlap rejection catches this case.
+    let partial_specs: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len + 32 },
+    ]
+    let r_partial = try { IconDir.read(test_multi_entry_container(partial_specs, payload.view_of()).view_of())? }
+    test_assert_err_format(r_partial, "ICO entries 0 (38..102) and 1 (70..134) overlap")
+
+    // Out-of-order partial overlap: [70, 134) declared before [38, 102).
+    let ooo_specs: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len + 32 },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+    ]
+    let r_ooo = try { IconDir.read(test_multi_entry_container(ooo_specs, payload.view_of()).view_of())? }
+    test_assert_err_format(r_ooo, "ICO entries 1 (38..102) and 0 (70..134) overlap")
+
+    // Contained overlap: [38, 102) and [50, 80). Total sum 94 <= 128.
+    let nested_specs: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 30, offset: header_len + 12 },
+    ]
+    let r_nested = try { IconDir.read(test_multi_entry_container(nested_specs, payload.view_of()).view_of())? }
+    test_assert_err_format(r_nested, "ICO entries 0 (38..102) and 1 (50..80) overlap")
+}
+
+test "rejects interior zero-size span but accepts boundary zero-size spans" {
+    let header_len: u32 = 6 + 2 * 16
+    let payload: Vec<u8> = Vec.filled(64u64, 0u8)
+
+    // Interior zero-size span [50, 50) strictly inside [38, 102) must be rejected.
+    let interior_zero: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 0, offset: header_len + 12 },
+    ]
+    let r_interior = try { IconDir.read(test_multi_entry_container(interior_zero, payload.view_of()).view_of())? }
+    test_assert_err_format(r_interior, "ICO entries 0 (38..102) and 1 (50..50) overlap")
+
+    // Boundary zero-size span [38, 38) touching start of [38, 102) is accepted by read.
+    let start_zero: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 0, offset: header_len },
+    ]
+    let d_start = IconDir.read(test_multi_entry_container(start_zero, payload.view_of()).view_of())?
+    assert d_start.entries().len() == 2
+
+    // Boundary zero-size span [102, 102) touching end of [38, 102) is accepted by read.
+    let end_zero: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 64, offset: header_len },
+        TestDirEntrySpec { width: 1, height: 1, word1: 1, word2: 32, size: 0, offset: header_len + 64 },
+    ]
+    let d_end = IconDir.read(test_multi_entry_container(end_zero, payload.view_of()).view_of())?
+    assert d_end.entries().len() == 2
+}
+
+test "rejects malformed bmp payloads" {
+    // biSize must be exactly 40.
+    let bad_size = test_dib_header(1, 2, 32u16, 0u32)
+    bad_size.put_u32_le(0u64, 41u32)
+    let r_size = try { test_decode_entry(1u8, 1u8, bad_size.view_of())? }
+    test_assert_err_format(r_size, "unsupported ICO BMP DIB header size 41 (expected 40)")
+
+    // Negative width and negative height (top-down DIB).
+    let neg_w = test_dib_header(-1, 2, 32u16, 0u32)
+    let r_nw = try { test_validate_entry(1u8, 1u8, neg_w.view_of())? }
+    let r_nwd = try { test_decode_entry(1u8, 1u8, neg_w.view_of())? }
+    test_assert_err_format(r_nw, "ICO BMP has a negative width")
+    test_assert_err_format(r_nwd, "ICO BMP has a negative width")
+
+    let neg_h = test_dib_header(1, -2, 32u16, 0u32)
+    let r_nh = try { test_validate_entry(1u8, 1u8, neg_h.view_of())? }
+    let r_nhd = try { test_decode_entry(1u8, 1u8, neg_h.view_of())? }
+    test_assert_err_format(r_nh, "ICO BMP has a negative height")
+    test_assert_err_format(r_nhd, "ICO BMP has a negative height")
+
+    // Bad plane count (0 and 2).
+    let planes0 = test_dib_header_full(1, 2, 0u16, 32u16, 0u32, 0u32)
+    let planes2 = test_dib_header_full(1, 2, 2u16, 32u16, 0u32, 0u32)
+    let r_p0 = try { test_validate_entry(1u8, 1u8, planes0.view_of())? }
+    let r_p2 = try { test_validate_entry(1u8, 1u8, planes2.view_of())? }
+    test_assert_err_format(r_p0, "unsupported ICO BMP plane count 0 (expected 1)")
+    test_assert_err_format(r_p2, "unsupported ICO BMP plane count 2 (expected 1)")
+
+    // Non-zero compression: BI_RLE8 (1), BI_RLE4 (2), BI_BITFIELDS (3).
+    let rle8 = test_dib_header_full(1, 2, 1u16, 8u16, 1u32, 0u32)
+    let rle4 = test_dib_header_full(1, 2, 1u16, 4u16, 2u32, 0u32)
+    let bitfields = test_dib_header_full(1, 2, 1u16, 32u16, 3u32, 0u32)
+    let r_rle8 = try { test_validate_entry(1u8, 1u8, rle8.view_of())? }
+    let r_rle4 = try { test_validate_entry(1u8, 1u8, rle4.view_of())? }
+    let r_bf = try { test_validate_entry(1u8, 1u8, bitfields.view_of())? }
+    test_assert_err_format(r_rle8, "unsupported ICO BMP compression 1 (expected uncompressed)")
+    test_assert_err_format(r_rle4, "unsupported ICO BMP compression 2 (expected uncompressed)")
+    test_assert_err_format(r_bf, "unsupported ICO BMP compression 3 (expected uncompressed)")
+
+    // Unsupported bit depths (0, 2, 15, 48).
+    let bpps: [u16; 4] = [0u16, 2u16, 15u16, 48u16]
+    for i in 0u64..bpps.len() {
+        let bpp = bpps[i]
+        let bad_bpp = test_dib_header(1, 2, bpp, 0u32)
+        let r_bpp = try { test_decode_entry(1u8, 1u8, bad_bpp.view_of())? }
+        test_assert_err_format(r_bpp, "unsupported ICO BMP bit depth ${bpp}")
+    }
+
+    // XOR bitmap shorter than stride * height.
+    let short_xor = std.bytes.Bytes.from_vec(move test_dib_header(3, 2, 24u16, 0u32))
+    let z8: Vec<u8> = Vec.filled(8u64, 0u8)
+    short_xor.push_bytes(z8.view_of())
+    let r_xor = try { test_decode_entry(3u8, 1u8, short_xor.view_of())? }
+    test_assert_err_format(r_xor, "truncated ICO BMP XOR bitmap")
+
+    // AND mask missing on 24 bpp with biHeight == 2 * height.
+    let no_mask24 = std.bytes.Bytes.from_vec(move test_dib_header(2, 2, 24u16, 0u32))
+    no_mask24.push_bytes(z8.view_of())
+    let r_nm24 = try { test_decode_entry(2u8, 1u8, no_mask24.view_of())? }
+    test_assert_err_format(r_nm24, "truncated ICO BMP AND mask")
+
+    // 32 bpp doubled height with partial (1-byte) AND mask must be rejected.
+    let partial_mask32 = std.bytes.Bytes.from_vec(move test_dib_header(1, 2, 32u16, 0u32))
+    let px4: Vec<u8> = Vec.filled(4u64, 0u8)
+    partial_mask32.push_bytes(px4.view_of())
+    partial_mask32.push_byte(0u8)
+    let r_pm32 = try { test_validate_entry(1u8, 1u8, partial_mask32.view_of())? }
+    test_assert_err_format(r_pm32, "truncated ICO BMP AND mask")
+
+    // Palette index out of range (8 bpp and 4 bpp) rejected by both validate and decode.
+    let oob8 = std.bytes.Bytes.from_vec(move test_dib_header(3, 2, 8u16, 1u32))
+    oob8.push_bytes([0u8, 0u8, 0u8, 0u8])
+    oob8.push_bytes(test_pack_8bpp([5, 0, 0]).view_of())
+    oob8.push_bytes(test_pack_mask([false, false, false]).view_of())
+    let r_oob8_v = try { test_validate_entry(3u8, 1u8, oob8.view_of())? }
+    let r_oob8 = try { test_decode_entry(3u8, 1u8, oob8.view_of())? }
+    test_assert_err_format(r_oob8_v, "ICO BMP palette index 5 is out of range (1 entries)")
+    test_assert_err_format(r_oob8, "ICO BMP palette index 5 is out of range (1 entries)")
+
+    let oob4 = std.bytes.Bytes.from_vec(move test_dib_header(2, 2, 4u16, 3u32))
+    oob4.push_bytes([0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 2u8, 2u8, 2u8, 0u8])
+    oob4.push_bytes(test_pack_4bpp([0, 5]).view_of())
+    oob4.push_bytes(test_pack_mask([false, false]).view_of())
+    let r_oob4_v = try { test_validate_entry(2u8, 1u8, oob4.view_of())? }
+    let r_oob4 = try { test_decode_entry(2u8, 1u8, oob4.view_of())? }
+    test_assert_err_format(r_oob4_v, "ICO BMP palette index 5 is out of range (3 entries)")
+    test_assert_err_format(r_oob4, "ICO BMP palette index 5 is out of range (3 entries)")
+
+    // Truncated palette for declared biClrUsed entries.
+    let trunc_pal = test_dib_header(1, 2, 8u16, 16u32)
+    let r_tp = try { test_decode_entry(1u8, 1u8, trunc_pal.view_of())? }
+    test_assert_err_format(r_tp, "truncated ICO BMP palette")
+
+    // biWidth mismatch and biHeight mismatch.
+    let bad_w = std.bytes.Bytes.from_vec(move test_dib_header(4, 2, 32u16, 0u32))
+    let z20: Vec<u8> = Vec.filled(20u64, 0u8)
+    bad_w.push_bytes(z20.view_of())
+    let r_bw = try { test_decode_entry(3u8, 1u8, bad_w.view_of())? }
+    test_assert_err_format(r_bw, "ICO BMP width 4 does not match the directory entry width 3")
+
+    let bad_h3 = test_dib_header(1, 3, 32u16, 0u32)
+    let r_bh3 = try { test_validate_entry(1u8, 1u8, bad_h3.view_of())? }
+    test_assert_err_format(r_bh3, "ICO BMP height 3 is neither 1 nor 2")
+
+    let bad_h0 = test_dib_header(1, 0, 32u16, 0u32)
+    let r_bh0 = try { test_validate_entry(1u8, 1u8, bad_h0.view_of())? }
+    test_assert_err_format(r_bh0, "ICO BMP height 0 is neither 1 nor 2")
+}
+
+test "rejects malformed png payloads" {
+    // IHDR dimensions disagree with directory entry.
+    let rgb8x8: Vec<u8> = Vec.filled(8u64 * 8u64 * 3u64, 0u8)
+    let png8 = test_png_bytes_8(8u32, 8u32, .Rgb, rgb8x8.view_of())?
+    let r_dim_v = try { test_validate_entry(16u8, 16u8, png8.view_of())? }
+    let r_dim_d = try { test_decode_entry(16u8, 16u8, png8.view_of())? }
+    test_assert_err_format(r_dim_v, "embedded PNG is 8x8 but the ICO entry declares 16x16")
+    test_assert_err_format(r_dim_d, "embedded PNG is 8x8 but the ICO entry declares 16x16")
+
+    // Signature only: no PNG chunks follow.
+    let r_sig_v = try { test_validate_entry(1u8, 1u8, PNG_SIGNATURE)? }
+    let r_sig_d = try { test_decode_entry(1u8, 1u8, PNG_SIGNATURE)? }
+    test_assert_err_contains(r_sig_v, "invalid embedded PNG:")
+    test_assert_err_contains(r_sig_d, "invalid embedded PNG:")
+
+    // IEND carrying nonzero big-endian length is rejected by both validate and decode.
+    let iend_len_be = test_png_bytes_8(1u32, 1u32, .Rgb, [0u8, 0u8, 0u8])?
+    let n_be = iend_len_be.len()
+    iend_len_be.put_u32_be(n_be - 12u64, 1u32)
+    let r_iend_v = try { test_validate_entry(1u8, 1u8, iend_len_be.view_of())? }
+    let r_iend_d = try { test_decode_entry(1u8, 1u8, iend_len_be.view_of())? }
+    test_assert_err_contains(r_iend_v, "invalid embedded PNG trailer:")
+    test_assert_err_contains(r_iend_d, "invalid embedded PNG trailer:")
+
+    // Corrupted IEND CRC is rejected by both validate and decode.
+    let iend_crc = test_png_bytes_8(1u32, 1u32, .Rgb, [0u8, 0u8, 0u8])?
+    let n_crc = iend_crc.len()
+    iend_crc[n_crc - 1u64] = iend_crc[n_crc - 1u64] ^ 0xFF
+    let r_crc_v = try { test_validate_entry(1u8, 1u8, iend_crc.view_of())? }
+    let r_crc_d = try { test_decode_entry(1u8, 1u8, iend_crc.view_of())? }
+    test_assert_err_contains(r_crc_v, "invalid embedded PNG trailer:")
+    test_assert_err_contains(r_crc_d, "invalid embedded PNG trailer:")
+
+    // Corrupted ancillary tRNS CRC is rejected strictly by both validate and decode.
+    let base_rgb = test_png_bytes_8(1u32, 1u32, .Rgb, [0u8, 0u8, 0u8])?
+    let bad_trns = std.bytes.Bytes.with_capacity(base_rgb.len() + 18u64)
+    bad_trns.push_bytes(base_rgb.view_of()[0u64..33u64])
+    bad_trns.push_u32_be(6u32)
+    bad_trns.push_bytes(b"tRNS")
+    bad_trns.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    bad_trns.push_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    bad_trns.push_bytes(base_rgb.view_of()[33u64..base_rgb.len()])
+    let bad_trns_vec = std.bytes.Bytes.into_vec(move bad_trns)
+    let r_trns_v = try { test_validate_entry(1u8, 1u8, bad_trns_vec.view_of())? }
+    let r_trns_d = try { test_decode_entry(1u8, 1u8, bad_trns_vec.view_of())? }
+    test_assert_err_contains(r_trns_v, "invalid embedded PNG:")
+    test_assert_err_contains(r_trns_v, "CRC")
+    test_assert_err_contains(r_trns_d, "invalid embedded PNG:")
+    test_assert_err_contains(r_trns_d, "CRC")
+}
+
+test "rejects invalid encode inputs" {
+    let r_w0 = try { IconDirEntry.encode(IconImage.from_rgba_data(0u32, 16u32, Vec.new()))? }
+    let r_h0 = try { IconDirEntry.encode(IconImage.from_rgba_data(16u32, 0u32, Vec.new()))? }
+    let big_buf: Vec<u8> = Vec.filled(257u64 * 4u64, 0u8)
+    let r_w257 = try { IconDirEntry.encode(IconImage.from_rgba_data(257u32, 1u32, move big_buf))? }
+    let big_buf_h: Vec<u8> = Vec.filled(257u64 * 4u64, 0u8)
+    let r_h257 = try { IconDirEntry.encode(IconImage.from_rgba_data(1u32, 257u32, move big_buf_h))? }
+    let bad_len: Vec<u8> = Vec.filled(10u64, 0u8)
+    let r_len = try { IconDirEntry.encode(IconImage.from_rgba_data(4u32, 4u32, move bad_len))? }
+    test_assert_err_format(r_w0, "ICO dimensions must be 1..=256, got 0")
+    test_assert_err_format(r_h0, "ICO dimensions must be 1..=256, got 0")
+    test_assert_err_format(r_w257, "ICO dimensions must be 1..=256, got 257")
+    test_assert_err_format(r_h257, "ICO dimensions must be 1..=256, got 257")
+    test_assert_err_format(r_len, "ICO RGBA buffer has 10 bytes, expected 64")
+}
+
+test "dib layout rejects malformed offsets systematically across dimensions" {
+    let dims: [u32; 5] = [1u32, 3u32, 7u32, 17u32, 33u32]
+    for i in 0u64..dims.len() {
+        let d = dims[i]
+        // Exact 32-bpp header without XOR payload must fail in both parse and decode.
+        let hdr_only = test_dib_header(d.to_i32(), d.to_i32(), 32u16, 0u32)
+        let r_parse = try { parse_dib_layout(hdr_only.view_of(), d, d)? }
+        let r_dec = try { dib_decode(hdr_only.view_of(), d, d)? }
+        test_assert_err_format(r_parse, "truncated ICO BMP XOR bitmap")
+        test_assert_err_format(r_dec, "truncated ICO BMP XOR bitmap")
+        // Dimension mismatch by +1 must fail.
+        let r_mismatch = try { parse_dib_layout(hdr_only.view_of(), d + 1u32, d)? }
+        test_assert_err_format(r_mismatch, "ICO BMP width ${d} does not match the directory entry width ${d + 1u32}")
+    }
+}

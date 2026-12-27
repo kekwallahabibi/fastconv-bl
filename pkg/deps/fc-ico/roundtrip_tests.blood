@@ -1,0 +1,229 @@
+namespace fc.ico
+
+// Encode -> write -> read -> decode roundtrips, odd-size row padding,
+// multi-entry ordering, cursors, and format-selection heuristics.
+
+test "roundtrip all sizes and alpha modes" {
+    let sizes: [u32; 4] = [1u32, 16u32, 32u32, 256u32]
+    let modes: [TestAlphaMode; 3] = [.Opaque, .Semitransparent, .Transparent]
+    for si in 0u64..sizes.len() {
+        let size = sizes[si]
+        for mi in 0u64..modes.len() {
+            let mode = modes[mi]
+            let source = test_pattern(size, size, mode)
+            let image = IconImage.from_rgba_data(size, size, source.clone())
+            let entry = IconDirEntry.encode(image)?
+            let dir = IconDir.new(.Icon)
+            dir.add_entry(move entry)
+            let bytes = dir.write()?
+            let parsed = IconDir.read(bytes.view_of())?
+            assert parsed.resource_type() == .Icon
+            assert parsed.entries().len() == 1
+            let .Some(parsed_entry) = parsed.entries.get_view(0u64) else {
+                assert false
+                return
+            }
+            parsed_entry.validate()?
+            let decoded = parsed_entry.decode()?
+            assert decoded.width() == size && decoded.height() == size
+            test_assert_bytes_eq(decoded.rgba_data(), source.view_of())
+        }
+    }
+}
+
+test "roundtrip odd sizes verify bmp and png stride padding" {
+    let widths: [u32; 3] = [3u32, 7u32, 17u32]
+    let heights: [u32; 3] = [5u32, 13u32, 19u32]
+    let modes: [TestAlphaMode; 3] = [.Opaque, .Semitransparent, .Transparent]
+    for di in 0u64..widths.len() {
+        let w = widths[di]
+        let h = heights[di]
+        for mi in 0u64..modes.len() {
+            let mode = modes[mi]
+            let source = test_pattern(w, h, mode)
+            let image = IconImage.from_rgba_data(w, h, source.clone())
+            let entry = IconDirEntry.encode(image)?
+            if mode == .Semitransparent {
+                assert entry.is_png()
+            } else {
+                assert !entry.is_png()
+            }
+            let dir = IconDir.new(.Icon)
+            dir.add_entry(move entry)
+            let bytes = dir.write()?
+            let parsed = IconDir.read(bytes.view_of())?
+            let .Some(parsed_entry) = parsed.entries.get_view(0u64) else {
+                assert false
+                return
+            }
+            parsed_entry.validate()?
+            let decoded = parsed_entry.decode()?
+            assert decoded.width() == w && decoded.height() == h
+            test_assert_bytes_eq(decoded.rgba_data(), source.view_of())
+        }
+    }
+}
+
+test "multi entry directory preserves order and exact byte offsets" {
+    let small_px = test_pattern(16u32, 16u32, .Opaque)
+    let large_px = test_pattern(32u32, 32u32, .Semitransparent)
+    let small = IconDirEntry.encode(IconImage.from_rgba_data(16u32, 16u32, move small_px))?
+    let large = IconDirEntry.encode(IconImage.from_rgba_data(32u32, 32u32, move large_px))?
+    let small_data = small.data().to_vec()
+    let large_data = large.data().to_vec()
+    let small_len = small_data.len()
+    let dir = IconDir.new(.Icon)
+    dir.add_entry(move small)
+    dir.add_entry(move large)
+    let bytes = dir.write()?
+
+    let header_len: u32 = 6 + 2 * 16
+    assert std.bytes.load_u32_le(bytes.view_of(), 6u64 + 12u64) == header_len
+    assert std.bytes.load_u32_le(bytes.view_of(), 6u64 + 16u64 + 12u64) == header_len + small_len.to_u32()
+    assert std.bytes.load_u32_le(bytes.view_of(), 6u64 + 8u64) == small_len.to_u32()
+
+    let parsed = IconDir.read(bytes.view_of())?
+    assert parsed.entries().len() == 2
+    let .Some(e0) = parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(e1) = parsed.entries.get_view(1u64) else {
+        assert false
+        return
+    }
+    assert e0.width() == 16 && e1.width() == 32
+    test_assert_bytes_eq(e0.data(), small_data.view_of())
+    test_assert_bytes_eq(e1.data(), large_data.view_of())
+}
+
+test "cursor hotspot roundtrips" {
+    let image = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Opaque))
+    assert image.cursor_hotspot().is_none()
+    image.set_cursor_hotspot(.Some((7u16, 9u16)))
+    assert image.cursor_hotspot() == .Some((7u16, 9u16))
+    let entry = IconDirEntry.encode(image)?
+    let dir = IconDir.new(.Cursor)
+    dir.add_entry(move entry)
+    let bytes = dir.write()?
+
+    let parsed = IconDir.read(bytes.view_of())?
+    assert parsed.resource_type() == .Cursor
+    let .Some(pe) = parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert pe.planes_or_hotspot_x() == 7
+    assert pe.bits_per_pixel() == 9
+    assert std.bytes.load_u16_le(bytes.view_of(), 6u64 + 4u64) == 7
+    assert std.bytes.load_u16_le(bytes.view_of(), 6u64 + 6u64) == 9
+    let decoded = pe.decode()?
+    assert decoded.width() == 16 && decoded.height() == 16
+    assert decoded.cursor_hotspot() == .Some((7u16, 9u16))
+
+    // PNG-backed CUR entries also preserve cursor_hotspot across roundtrips.
+    let png_img = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Semitransparent))
+    png_img.set_cursor_hotspot(.Some((3u16, 11u16)))
+    let png_entry = IconDirEntry.encode(png_img)?
+    assert png_entry.is_png()
+    let png_dir = IconDir.new(.Cursor)
+    png_dir.add_entry(move png_entry)
+    let png_parsed = IconDir.read(png_dir.write()?.view_of())?
+    let .Some(ppe) = png_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    let png_dec = ppe.decode()?
+    assert png_dec.cursor_hotspot() == .Some((3u16, 11u16))
+
+    // Adding an icon without explicit hotspot to a CUR directory uses in-bounds (0, 0), not (1, 32).
+    let no_hs = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Opaque))
+    let no_hs_entry = IconDirEntry.encode(no_hs)?
+    let cur_default = IconDir.new(.Cursor)
+    cur_default.add_entry(move no_hs_entry)
+    let cur_default_bytes = cur_default.write()?
+    let cur_default_parsed = IconDir.read(cur_default_bytes.view_of())?
+    let .Some(def_e) = cur_default_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert def_e.planes_or_hotspot_x() == 0
+    assert def_e.bits_per_pixel() == 0
+    let def_dec = def_e.decode()?
+    assert def_dec.cursor_hotspot() == .Some((0u16, 0u16))
+
+    // Decoding an ICO entry never interprets planes/bpp as a cursor hotspot.
+    let ico_img = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Opaque))
+    ico_img.set_cursor_hotspot(.Some((7u16, 9u16)))
+    let ico_entry = IconDirEntry.encode(ico_img)?
+    let ico_dir = IconDir.new(.Icon)
+    ico_dir.add_entry(move ico_entry)
+    let ico_parsed = IconDir.read(ico_dir.write()?.view_of())?
+    let .Some(ie) = ico_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert ie.planes_or_hotspot_x() == 1
+    assert ie.bits_per_pixel() == 32
+    assert ie.decode()?.cursor_hotspot().is_none()
+}
+
+test "empty directory parses and roundtrips" {
+    let dir = IconDir.new(.Icon)
+    let bytes = dir.write()?
+    assert bytes.len() == 6
+    let parsed = IconDir.read(bytes.view_of())?
+    assert parsed.resource_type() == .Icon
+    assert parsed.entries().len() == 0
+}
+
+test "large icons encode as png and stay compact" {
+    // Opaque alpha (255) isolates the size-based PNG selection predicate.
+    let pixels: Vec<u8> = Vec.filled(256u64 * 256u64 * 4u64, 255u8)
+    let image = IconImage.from_rgba_data(256u32, 256u32, move pixels)
+    let entry = IconDirEntry.encode(image)?
+    assert entry.is_png()
+    assert entry.data().len() < 4096
+    let decoded = entry.decode()?
+    test_assert_bytes_eq(decoded.rgba_data(), image.rgba_data())
+}
+
+test "small non-binary alpha icon encodes as png" {
+    let pixels: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 7u8)
+    let entry = IconDirEntry.encode(IconImage.from_rgba_data(16u32, 16u32, move pixels))?
+    assert entry.is_png()
+}
+
+test "small opaque icon encodes as 32bpp bmp" {
+    let pixels: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 255u8)
+    let entry = IconDirEntry.encode(IconImage.from_rgba_data(16u32, 16u32, move pixels))?
+    assert entry.width() == 16
+    assert entry.height() == 16
+    assert entry.planes_or_hotspot_x() == 1
+    assert entry.bits_per_pixel() == 32
+    assert !entry.is_png()
+}
+
+test "dib_encode zero-alpha mask matches decoded pixels" {
+    let pixels = test_flatten_rgba([
+        [10, 20, 30, 0],
+        [40, 50, 60, 0],
+        [70, 80, 90, 0],
+        [100, 110, 120, 0],
+        [130, 140, 150, 0],
+        [160, 170, 180, 0],
+        [190, 200, 210, 0],
+        [220, 230, 240, 0],
+        [250, 240, 230, 0],
+    ])
+    let dib = dib_encode(9u64, 1u64, pixels.view_of())?
+    let layout = parse_dib_layout(dib.view_of(), 9u32, 1u32)?
+    assert layout.has_mask
+    assert layout.xor_stride == 36
+    assert layout.mask_stride == 4
+    // All 9 pixels have alpha == 0, so first byte is 0xFF and second byte MSB is 0x80.
+    assert dib[layout.mask_offset] == 0xFF
+    assert dib[layout.mask_offset + 1] == 0x80
+    assert dib[layout.mask_offset + 2] == 0x00
+    assert dib[layout.mask_offset + 3] == 0x00
+}

@@ -1,0 +1,346 @@
+namespace fc.ico
+
+// Shared helpers for hand-building ICO/CUR containers, BMP DIB payloads, and
+// PNG payloads inside `fc.ico` tests.
+
+/// Alpha pattern selector for roundtrip tests.
+@derive(Copy, Eq)
+priv enum TestAlphaMode {
+    Opaque,
+    Semitransparent,
+    Transparent,
+}
+
+/// Build a one-entry ICO container with explicit directory header fields.
+priv fn test_single_entry_container(
+    width: u8,
+    height: u8,
+    word1: u16,
+    word2: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(22u64 + payload.len())
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_byte(width)
+    out.push_byte(height)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(word1)
+    out.push_u16_le(word2)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(22u32)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Entry descriptor for hand-crafted multi-entry container tests: `(size, offset)`.
+@derive(Copy, Eq)
+priv struct TestDirEntrySpec {
+    priv width: u8
+    priv height: u8
+    priv word1: u16
+    priv word2: u16
+    priv size: u32
+    priv offset: u32
+}
+
+/// Build a multi-entry ICO container from explicit `(size, offset)` specs and payload bytes.
+priv fn test_multi_entry_container(specs: [TestDirEntrySpec], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64 + specs.len() * 16u64 + payload.len())
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(specs.len().to_u16())
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        out.push_byte(s.width)
+        out.push_byte(s.height)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(s.word1)
+        out.push_u16_le(s.word2)
+        out.push_u32_le(s.size)
+        out.push_u32_le(s.offset)
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read an ICO container and return its first directory entry.
+priv fn test_first_entry(bytes: [u8]) -> IconDirEntry fails { Error } {
+    let dir = IconDir.read(bytes)?
+    dir.entries.get(0u64) catch {
+        NotFound => fail err_format("container has no entries"),
+    }
+}
+
+/// Parse a one-entry container and decode its entry.
+priv fn test_decode_entry(width: u8, height: u8, payload: [u8]) -> IconImage fails { Error } {
+    let container = test_single_entry_container(width, height, 1u16, 32u16, payload)
+    let entry = test_first_entry(container.view_of())?
+    entry.decode()?
+}
+
+/// Parse a one-entry container and validate its entry without decoding pixels.
+priv fn test_validate_entry(width: u8, height: u8, payload: [u8]) -> () fails { Error } {
+    let container = test_single_entry_container(width, height, 1u16, 32u16, payload)
+    let entry = test_first_entry(container.view_of())?
+    entry.validate()?
+}
+
+/// Build a 40-byte `BITMAPINFOHEADER` with full control over header fields.
+priv fn test_dib_header_full(
+    width: i32,
+    stored_height: i32,
+    planes: u16,
+    bpp: u16,
+    compression: u32,
+    clr_used: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    out.push_u32_le(40u32)
+    out.push_u32_le(std.i32.cast_unsigned(width))
+    out.push_u32_le(std.i32.cast_unsigned(stored_height))
+    out.push_u16_le(planes)
+    out.push_u16_le(bpp)
+    out.push_u32_le(compression)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(clr_used)
+    out.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build a standard uncompressed 1-plane 40-byte `BITMAPINFOHEADER`.
+priv fn test_dib_header(width: i32, stored_height: i32, bpp: u16, clr_used: u32) -> Vec<u8> {
+    test_dib_header_full(width, stored_height, 1u16, bpp, 0u32, clr_used)
+}
+
+/// Assert `result` is `Err(.Format(message))` matching `expected` exactly.
+priv fn test_assert_err_format<T>(result: Result<T, Error>, expected: str) {
+    match result {
+        .Err(.Format(message)) => {
+            if message != expected {
+                assert message == expected
+            }
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+/// Assert `result` is `Err(.Format(message))` containing `needle`.
+priv fn test_assert_err_contains<T>(result: Result<T, Error>, needle: str) {
+    match result {
+        .Err(.Format(message)) => assert message.contains(needle),
+        .Ok(_) => assert false,
+    }
+}
+
+/// Build a complete BMP DIB payload with bottom-up XOR and mask rows.
+/// An empty `mask_rows` stores `biHeight == height`.
+priv fn test_dib(
+    width: u32,
+    height: u32,
+    bpp: u16,
+    clr_used: u32,
+    palette: [[u8; 4]],
+    xor_rows: [Vec<u8>],
+    mask_rows: [Vec<u8>],
+) -> Vec<u8> {
+    let stored_height: i32 = if mask_rows.len() == 0 {
+        height.to_i32()
+    } else {
+        (height * 2u32).to_i32()
+    }
+    let header = test_dib_header(width.to_i32(), stored_height, bpp, clr_used)
+    let out = std.bytes.Bytes.from_vec(move header)
+    for i in 0u64..palette.len() {
+        out.push_bytes(palette[i])
+    }
+    for i in 0u64..xor_rows.len() {
+        out.push_bytes(xor_rows[i].view_of())
+    }
+    for i in 0u64..mask_rows.len() {
+        out.push_bytes(mask_rows[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pack palette indices into a stride-padded 1-bpp row (MSB first).
+priv fn test_pack_1bpp(indices: [u8]) -> Vec<u8> {
+    let words = if indices.len() == 0 { 0u64 } else { ((indices.len() - 1) / 32) + 1 }
+    let stride = words * 4
+    let row: Vec<u8> = Vec.filled(stride, 0u8)
+    for x in 0u64..indices.len() {
+        if (indices[x] & 1) == 1 {
+            let bi = x / 8
+            row[bi] = row[bi] | (1u8 << (7 - (x % 8)).to_u8())
+        }
+    }
+    row
+}
+
+/// Pack palette indices into a stride-padded 4-bpp row (high nibble first).
+priv fn test_pack_4bpp(indices: [u8]) -> Vec<u8> {
+    let words = if indices.len() == 0 { 0u64 } else { ((indices.len() - 1) / 8) + 1 }
+    let stride = words * 4
+    let row: Vec<u8> = Vec.filled(stride, 0u8)
+    for x in 0u64..indices.len() {
+        let bi = x / 2
+        if (x % 2) == 0 {
+            row[bi] = row[bi] | ((indices[x] & 0x0F) << 4)
+        } else {
+            row[bi] = row[bi] | (indices[x] & 0x0F)
+        }
+    }
+    row
+}
+
+/// Pack palette indices into a stride-padded 8-bpp row.
+priv fn test_pack_8bpp(indices: [u8]) -> Vec<u8> {
+    let words = if indices.len() == 0 { 0u64 } else { ((indices.len() - 1) / 4) + 1 }
+    let stride = words * 4
+    let row: Vec<u8> = Vec.filled(stride, 0u8)
+    for x in 0u64..indices.len() {
+        row[x] = indices[x]
+    }
+    row
+}
+
+/// Pack an AND-mask row (`true` sets the transparency bit MSB first).
+priv fn test_pack_mask(transparent: [bool]) -> Vec<u8> {
+    let words = if transparent.len() == 0 { 0u64 } else { ((transparent.len() - 1) / 32) + 1 }
+    let stride = words * 4
+    let row: Vec<u8> = Vec.filled(stride, 0u8)
+    for x in 0u64..transparent.len() {
+        if transparent[x] {
+            let bi = x / 8
+            row[bi] = row[bi] | (1u8 << (7 - (x % 8)).to_u8())
+        }
+    }
+    row
+}
+
+/// Pack RGB triples into a stride-padded 24-bpp BGR row.
+priv fn test_pack_bgr24(pixels: [[u8; 3]]) -> Vec<u8> {
+    let raw_len = pixels.len() * 3
+    let words = if raw_len == 0 { 0u64 } else { ((raw_len - 1) / 4) + 1 }
+    let stride = words * 4
+    let out = std.bytes.Bytes.with_capacity(stride)
+    for i in 0u64..pixels.len() {
+        let p = pixels[i]
+        out.push_byte(p[2])
+        out.push_byte(p[1])
+        out.push_byte(p[0])
+    }
+    while (out.len() < stride) {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pack RGBA quads into a 32-bpp BGRA row.
+priv fn test_pack_bgra32(pixels: [[u8; 4]]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pixels.len() * 4)
+    for i in 0u64..pixels.len() {
+        let p = pixels[i]
+        out.push_byte(p[2])
+        out.push_byte(p[1])
+        out.push_byte(p[0])
+        out.push_byte(p[3])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Flatten RGBA pixel quads into a packed byte buffer.
+priv fn test_flatten_rgba(pixels: [[u8; 4]]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pixels.len() * 4)
+    for i in 0u64..pixels.len() {
+        let p = pixels[i]
+        out.push_byte(p[0])
+        out.push_byte(p[1])
+        out.push_byte(p[2])
+        out.push_byte(p[3])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Assert two byte slices have identical length and contents.
+priv fn test_assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    for i in 0u64..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+/// Encode a PNG payload using `fc.png`, properly aborting `Writer` on error.
+priv fn test_png_bytes(
+    width: u32,
+    height: u32,
+    color: fc.png.ColorType,
+    depth: fc.png.BitDepth,
+    pixels: [u8],
+) -> Vec<u8> fails { fc.png.EncodingError } {
+    let enc = fc.png.Encoder.new(width, height)
+    fc.png.Encoder.set_color(mut enc, color)
+    fc.png.Encoder.set_depth(mut enc, depth)
+    let w = fc.png.Encoder.write_header(move enc)?
+    let wr = try { fc.png.Writer.write_image_data(mut w, pixels)? }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            fc.png.Writer.abort(move w)
+            fail err
+        },
+    }
+    fc.png.Writer.finish(move w)?
+}
+
+/// Encode an 8-bit PNG payload using `fc.png`.
+priv fn test_png_bytes_8(
+    width: u32,
+    height: u32,
+    color: fc.png.ColorType,
+    pixels: [u8],
+) -> Vec<u8> fails { fc.png.EncodingError } {
+    test_png_bytes(width, height, color, .Eight, pixels)?
+}
+
+/// Build deterministic RGBA test pixels for any dimensions and alpha mode.
+priv fn test_pattern(width: u32, height: u32, mode: TestAlphaMode) -> Vec<u8> {
+    let count = width.to_u64() * height.to_u64()
+    let out = std.bytes.Bytes.with_capacity(count * 4)
+    for i in 0u64..count {
+        let value = (i % 251).to_u8()
+        let green = std.u8.wrapping_add(value, 37u8)
+        let blue = value ^ 0xFF
+        let alpha: u8 = match mode {
+            .Opaque => 255u8,
+            .Semitransparent => {
+                if (i % 3) == 0 {
+                    0u8
+                } else {
+                    (i & 0xFF).to_u8() | 1u8
+                }
+            },
+            .Transparent => 0u8,
+        }
+        out.push_byte(value)
+        out.push_byte(green)
+        out.push_byte(blue)
+        out.push_byte(alpha)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert an on-disk BGRA palette entry into an opaque RGBA pixel.
+priv fn test_opaque_from_bgra(entry: [u8; 4]) -> [u8; 4] {
+    [entry[2], entry[1], entry[0], 255u8]
+}
+
+/// Convert an on-disk BGRA palette entry into a masked (alpha 0) RGBA pixel.
+priv fn test_masked_from_bgra(entry: [u8; 4]) -> [u8; 4] {
+    [entry[2], entry[1], entry[0], 0u8]
+}
