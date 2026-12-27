@@ -5,6 +5,7 @@ Workspace {
         "pkg/deps/fc-deflate",
         "pkg/deps/fc-png",
         "pkg/deps/fc-lzw",
+        "pkg/deps/fc-resize",
         "pkg/cli",
         "pkg/deps/fc-wav",
         "pkg/deps/fc-yuv",

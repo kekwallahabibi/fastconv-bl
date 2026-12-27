@@ -1,0 +1,1215 @@
+namespace fc.resize
+
+/// Reusable separable image resizer retaining two scratch buffers.
+///
+/// `alpha_buffer` stores the tightly packed premultiplied source when
+/// alpha-aware convolution runs; `convolution_buffer` stores the intermediate
+/// image between the vertical and horizontal passes when both axes change.
+/// Direct column-major vertical passes accumulate per-pixel channels in
+/// registers (`i32` for 8-bit, `i64` for 16-bit) with no row accumulator buffer.
+pub struct Resizer {
+    priv alpha_buffer: Vec<u8>
+    priv convolution_buffer: Vec<u8>
+}
+
+/// Creates a new resizer with zero retained scratch capacity.
+pub fn Resizer.new() -> Resizer {
+    Resizer {
+        alpha_buffer: [],
+        convolution_buffer: [],
+    }
+}
+
+/// Releases all retained scratch buffers immediately so `scratch_capacity() == 0`.
+pub fn Resizer.reset_internal_buffers(mut r: Resizer) {
+    r.alpha_buffer = []
+    r.convolution_buffer = []
+}
+
+/// Returns total retained capacity in bytes across all internal scratch buffers.
+pub fn Resizer.scratch_capacity(r: Resizer) -> u64 {
+    r.alpha_buffer.cap() + r.convolution_buffer.cap()
+}
+
+/// Validates a caller slice is at least `expected` bytes long.
+priv fn validate_buffer_len(actual: u64, expected: u64) fails { Error } {
+    if actual < expected {
+        fail .BufferTooSmall { expected: expected, actual: actual }
+    }
+}
+
+/// Releases retained scratch buffers selectively when retained + live bytes exceed `limit`.
+///
+/// Uses overflow-safe subtraction (`post_total <= limit - other_live`) and drops only
+/// unused or oversized buffers so a single oversized buffer does not force dropping a
+/// right-sized companion buffer.
+priv fn trim_oversized_buffers(
+    mut r: Resizer,
+    other_live: u64,
+    alpha_needed: u64,
+    conv_needed: u64,
+    limit: u64,
+    width: u32,
+    height: u32,
+) fails { Error } {
+    let cur_alpha = r.alpha_buffer.cap()
+    let cur_conv = r.convolution_buffer.cap()
+    let post_alpha = if cur_alpha > alpha_needed { cur_alpha } else { alpha_needed }
+    let post_conv = if cur_conv > conv_needed { cur_conv } else { conv_needed }
+    let post_total = checked_add_u64(post_alpha, post_conv, width, height)?
+    let fits = if other_live <= limit { post_total <= limit - other_live } else { false }
+    if !fits {
+        if alpha_needed == 0 || cur_alpha > alpha_needed {
+            r.alpha_buffer = []
+        }
+        if conv_needed == 0 || cur_conv > conv_needed {
+            r.convolution_buffer = []
+        }
+    }
+    let fresh_total = checked_add_u64(alpha_needed, conv_needed, width, height)?
+    if other_live > limit || fresh_total > limit - other_live {
+        let required = checked_add_u64(other_live, fresh_total, width, height)?
+        fail .MemoryLimitExceeded { required: required, limit: limit }
+    }
+}
+
+/// Resizes `buf` to exactly `needed` bytes without 2x doubling overhead.
+priv fn ensure_exact_buf(mut buf: Vec<u8>, needed: u64) {
+    if buf.cap() < needed {
+        // Drop old backing storage first so old and new buffers never coexist.
+        buf = []
+        buf = Vec.zeroed_u8(needed)
+    } else {
+        buf.resize_u8(needed, 0)
+    }
+}
+
+/// Loads a little-endian `u16` from `buf[off..off+2]`.
+priv fn load_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+/// Stores a little-endian `u16` into `buf[off..off+2]`.
+priv fn store_u16_le(mut buf: [u8], off: u64, value: u16) {
+    buf[off] = (value & 0xFF).to_u8()
+    buf[off + 1] = ((value >> 8) & 0xFF).to_u8()
+}
+
+/// Rounds (`+ 1 << 19`), shifts (`>> 20`), and clamps an 8-bit `i32` accumulator.
+priv fn finish_u8(acc: i32) -> u8 {
+    let rounded = acc + 524288
+    let shifted = if rounded <= 0 { 0 } else { rounded >> 20 }
+    if shifted > 255 { 255 } else { shifted.to_u8() }
+}
+
+/// Rounds (`+ 1 << 19`), shifts (`>> 20`), and clamps a 16-bit `i64` accumulator.
+priv fn finish_u16(acc: i64) -> u16 {
+    let rounded = acc + 524288
+    let shifted = if rounded <= 0 { 0 } else { rounded >> 20 }
+    if shifted > 65535 { 65535 } else { shifted.to_u16() }
+}
+
+/// Copies rows from `src` to `dst`, never reading or writing stride padding bytes.
+priv fn copy_identity(src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, row_bytes: u64, height: u32) {
+    let h = height.to_u64()
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = h * row_bytes
+        let _ = std.slice.copy_bytes(mut dst[0..total], src[0..total])
+        return
+    }
+    for y in 0..h {
+        let sy = y * src_stride
+        let dy = y * dst_stride
+        let _ = std.slice.copy_bytes(mut dst[dy..(dy + row_bytes)], src[sy..(sy + row_bytes)])
+    }
+}
+
+/// Copies pixels using exact `std.u64.Wide` nearest-neighbour indices, preserving stride padding.
+priv fn nearest_copy(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_stride: u64,
+    bpp: u64,
+) {
+    for dst_y in 0..dst_h {
+        let sy = nearest_index(dst_y, src_h, dst_h)
+        let s_row = sy * src_stride
+        let d_row = dst_y.to_u64() * dst_stride
+        for dst_x in 0..dst_w {
+            let sx = nearest_index(dst_x, src_w, dst_w)
+            let so = s_row + sx * bpp
+            let doff = d_row + dst_x.to_u64() * bpp
+            for b in 0..bpp {
+                dst[doff + b] = src[so + b]
+            }
+        }
+    }
+}
+
+/// Premultiplies `U8x2` pixels from strided `src` into tightly packed `dst`.
+priv fn premultiply_u8_2(src: [u8], width: u32, height: u32, src_stride: u64, mut dst: [u8]) {
+    let w = width.to_u64()
+    let dst_stride = w * 2
+    for y in 0..height.to_u64() {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for x in 0..w {
+            let so = s_row + x * 2
+            let doff = d_row + x * 2
+            let a = src[so + 1].to_i64()
+            let c0 = src[so].to_i64()
+            dst[doff] = ((c0 * a + 127) / 255).to_u8()
+            dst[doff + 1] = a.to_u8()
+        }
+    }
+}
+
+/// Premultiplies `U8x4` pixels from strided `src` into tightly packed `dst`.
+priv fn premultiply_u8_4(src: [u8], width: u32, height: u32, src_stride: u64, mut dst: [u8]) {
+    let w = width.to_u64()
+    let dst_stride = w * 4
+    for y in 0..height.to_u64() {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for x in 0..w {
+            let so = s_row + x * 4
+            let doff = d_row + x * 4
+            let a = src[so + 3].to_i64()
+            dst[doff] = ((src[so].to_i64() * a + 127) / 255).to_u8()
+            dst[doff + 1] = ((src[so + 1].to_i64() * a + 127) / 255).to_u8()
+            dst[doff + 2] = ((src[so + 2].to_i64() * a + 127) / 255).to_u8()
+            dst[doff + 3] = a.to_u8()
+        }
+    }
+}
+
+/// Premultiplies `U16x2` little-endian pixels from strided `src` into tightly packed `dst`.
+priv fn premultiply_u16_2(src: [u8], width: u32, height: u32, src_stride: u64, mut dst: [u8]) {
+    let w = width.to_u64()
+    let dst_stride = w * 4
+    for y in 0..height.to_u64() {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for x in 0..w {
+            let so = s_row + x * 4
+            let doff = d_row + x * 4
+            let a = load_u16_le(src, so + 2).to_i64()
+            let c0 = load_u16_le(src, so).to_i64()
+            store_u16_le(mut dst, doff, ((c0 * a + 32767) / 65535).to_u16())
+            store_u16_le(mut dst, doff + 2, a.to_u16())
+        }
+    }
+}
+
+/// Premultiplies `U16x4` little-endian pixels from strided `src` into tightly packed `dst`.
+priv fn premultiply_u16_4(src: [u8], width: u32, height: u32, src_stride: u64, mut dst: [u8]) {
+    let w = width.to_u64()
+    let dst_stride = w * 8
+    for y in 0..height.to_u64() {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for x in 0..w {
+            let so = s_row + x * 8
+            let doff = d_row + x * 8
+            let a = load_u16_le(src, so + 6).to_i64()
+            store_u16_le(mut dst, doff, ((load_u16_le(src, so).to_i64() * a + 32767) / 65535).to_u16())
+            store_u16_le(mut dst, doff + 2, ((load_u16_le(src, so + 2).to_i64() * a + 32767) / 65535).to_u16())
+            store_u16_le(mut dst, doff + 4, ((load_u16_le(src, so + 4).to_i64() * a + 32767) / 65535).to_u16())
+            store_u16_le(mut dst, doff + 6, a.to_u16())
+        }
+    }
+}
+
+/// Undoes `premultiply_u8_2` in place, respecting `dst_stride`.
+priv fn unpremultiply_u8_2(mut dst: [u8], width: u32, height: u32, dst_stride: u64) {
+    let w = width.to_u64()
+    for y in 0..height.to_u64() {
+        let row = y * dst_stride
+        for x in 0..w {
+            let off = row + x * 2
+            let a = dst[off + 1].to_i64()
+            if a == 0 {
+                dst[off] = 0
+            } else {
+                let v = (dst[off].to_i64() * 255 + a / 2) / a
+                dst[off] = if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+    }
+}
+
+/// Undoes `premultiply_u8_4` in place, respecting `dst_stride`.
+priv fn unpremultiply_u8_4(mut dst: [u8], width: u32, height: u32, dst_stride: u64) {
+    let w = width.to_u64()
+    for y in 0..height.to_u64() {
+        let row = y * dst_stride
+        for x in 0..w {
+            let off = row + x * 4
+            let a = dst[off + 3].to_i64()
+            if a == 0 {
+                dst[off] = 0
+                dst[off + 1] = 0
+                dst[off + 2] = 0
+            } else {
+                let half = a / 2
+                let r = (dst[off].to_i64() * 255 + half) / a
+                let g = (dst[off + 1].to_i64() * 255 + half) / a
+                let b = (dst[off + 2].to_i64() * 255 + half) / a
+                dst[off] = if r > 255 { 255 } else { r.to_u8() }
+                dst[off + 1] = if g > 255 { 255 } else { g.to_u8() }
+                dst[off + 2] = if b > 255 { 255 } else { b.to_u8() }
+            }
+        }
+    }
+}
+
+/// Undoes `premultiply_u16_2` in place, respecting `dst_stride`.
+priv fn unpremultiply_u16_2(mut dst: [u8], width: u32, height: u32, dst_stride: u64) {
+    let w = width.to_u64()
+    for y in 0..height.to_u64() {
+        let row = y * dst_stride
+        for x in 0..w {
+            let off = row + x * 4
+            let a = load_u16_le(dst, off + 2).to_i64()
+            if a == 0 {
+                store_u16_le(mut dst, off, 0)
+            } else {
+                let v = (load_u16_le(dst, off).to_i64() * 65535 + a / 2) / a
+                store_u16_le(mut dst, off, if v > 65535 { 65535 } else { v.to_u16() })
+            }
+        }
+    }
+}
+
+/// Undoes `premultiply_u16_4` in place, respecting `dst_stride`.
+priv fn unpremultiply_u16_4(mut dst: [u8], width: u32, height: u32, dst_stride: u64) {
+    let w = width.to_u64()
+    for y in 0..height.to_u64() {
+        let row = y * dst_stride
+        for x in 0..w {
+            let off = row + x * 8
+            let a = load_u16_le(dst, off + 6).to_i64()
+            if a == 0 {
+                store_u16_le(mut dst, off, 0)
+                store_u16_le(mut dst, off + 2, 0)
+                store_u16_le(mut dst, off + 4, 0)
+            } else {
+                let half = a / 2
+                let r = (load_u16_le(dst, off).to_i64() * 65535 + half) / a
+                let g = (load_u16_le(dst, off + 2).to_i64() * 65535 + half) / a
+                let b = (load_u16_le(dst, off + 4).to_i64() * 65535 + half) / a
+                store_u16_le(mut dst, off, if r > 65535 { 65535 } else { r.to_u16() })
+                store_u16_le(mut dst, off + 2, if g > 65535 { 65535 } else { g.to_u16() })
+                store_u16_le(mut dst, off + 4, if b > 65535 { 65535 } else { b.to_u16() })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Candidate A: direct column-major vertical passes (for dst_y, for x, for tap)
+// specialized per sample depth and channel count (1..=4), zero row accumulator.
+// ============================================================================
+
+/// Column-major vertical convolution pass for `U8` (1 channel).
+priv fn pass_v_u8_1(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let acc: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = (src_start + t) * src_stride + x
+                acc += src[so].to_i32() * w
+            }
+            dst[d_row + x] = finish_u8(acc)
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U8x2` (2 channels).
+priv fn pass_v_u8_2(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x2 = x * 2
+            let a0: i32 = 0
+            let a1: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = (src_start + t) * src_stride + x2
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+            }
+            let doff = d_row + x2
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U8x3` (3 channels).
+priv fn pass_v_u8_3(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x3 = x * 3
+            let a0: i32 = 0
+            let a1: i32 = 0
+            let a2: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = (src_start + t) * src_stride + x3
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+                a2 += src[so + 2].to_i32() * w
+            }
+            let doff = d_row + x3
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+            dst[doff + 2] = finish_u8(a2)
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U8x4` (4 channels).
+priv fn pass_v_u8_4(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x4 = x * 4
+            let a0: i32 = 0
+            let a1: i32 = 0
+            let a2: i32 = 0
+            let a3: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = (src_start + t) * src_stride + x4
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+                a2 += src[so + 2].to_i32() * w
+                a3 += src[so + 3].to_i32() * w
+            }
+            let doff = d_row + x4
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+            dst[doff + 2] = finish_u8(a2)
+            dst[doff + 3] = finish_u8(a3)
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U16` (1 channel, little-endian).
+priv fn pass_v_u16_1(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x2 = x * 2
+            let acc: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = (src_start + t) * src_stride + x2
+                acc += load_u16_le(src, so).to_i64() * w
+            }
+            store_u16_le(mut dst, d_row + x2, finish_u16(acc))
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U16x2` (2 channels, little-endian).
+priv fn pass_v_u16_2(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x4 = x * 4
+            let a0: i64 = 0
+            let a1: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = (src_start + t) * src_stride + x4
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+            }
+            let doff = d_row + x4
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U16x3` (3 channels, little-endian).
+priv fn pass_v_u16_3(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x6 = x * 6
+            let a0: i64 = 0
+            let a1: i64 = 0
+            let a2: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = (src_start + t) * src_stride + x6
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+                a2 += load_u16_le(src, so + 4).to_i64() * w
+            }
+            let doff = d_row + x6
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+            store_u16_le(mut dst, doff + 4, finish_u16(a2))
+        }
+    }
+}
+
+/// Column-major vertical convolution pass for `U16x4` (4 channels, little-endian).
+priv fn pass_v_u16_4(src: [u8], src_w: u64, src_stride: u64, mut dst: [u8], dst_h: u64, dst_stride: u64, table: CoefficientTable) {
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let w_start = table.starts[dst_y].to_u64()
+        let w_end = table.starts[dst_y + 1].to_u64()
+        let count = w_end - w_start
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x8 = x * 8
+            let a0: i64 = 0
+            let a1: i64 = 0
+            let a2: i64 = 0
+            let a3: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = (src_start + t) * src_stride + x8
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+                a2 += load_u16_le(src, so + 4).to_i64() * w
+                a3 += load_u16_le(src, so + 6).to_i64() * w
+            }
+            let doff = d_row + x8
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+            store_u16_le(mut dst, doff + 4, finish_u16(a2))
+            store_u16_le(mut dst, doff + 6, finish_u16(a3))
+        }
+    }
+}
+
+// ============================================================================
+// Horizontal convolution passes specialized per sample depth and channels.
+// ============================================================================
+
+/// Horizontal convolution pass for `U8` (1 channel).
+priv fn pass_h_u8_1(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let acc: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                acc += src[s_row + src_start + t].to_i32() * w
+            }
+            dst[d_row + dst_x] = finish_u8(acc)
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U8x2` (2 channels).
+priv fn pass_h_u8_2(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i32 = 0
+            let a1: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = s_row + (src_start + t) * 2
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+            }
+            let doff = d_row + dst_x * 2
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U8x3` (3 channels).
+priv fn pass_h_u8_3(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i32 = 0
+            let a1: i32 = 0
+            let a2: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = s_row + (src_start + t) * 3
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+                a2 += src[so + 2].to_i32() * w
+            }
+            let doff = d_row + dst_x * 3
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+            dst[doff + 2] = finish_u8(a2)
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U8x4` (4 channels).
+priv fn pass_h_u8_4(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i32 = 0
+            let a1: i32 = 0
+            let a2: i32 = 0
+            let a3: i32 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t]
+                let so = s_row + (src_start + t) * 4
+                a0 += src[so].to_i32() * w
+                a1 += src[so + 1].to_i32() * w
+                a2 += src[so + 2].to_i32() * w
+                a3 += src[so + 3].to_i32() * w
+            }
+            let doff = d_row + dst_x * 4
+            dst[doff] = finish_u8(a0)
+            dst[doff + 1] = finish_u8(a1)
+            dst[doff + 2] = finish_u8(a2)
+            dst[doff + 3] = finish_u8(a3)
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U16` (1 channel, little-endian).
+priv fn pass_h_u16_1(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let acc: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = s_row + (src_start + t) * 2
+                acc += load_u16_le(src, so).to_i64() * w
+            }
+            store_u16_le(mut dst, d_row + dst_x * 2, finish_u16(acc))
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U16x2` (2 channels, little-endian).
+priv fn pass_h_u16_2(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i64 = 0
+            let a1: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = s_row + (src_start + t) * 4
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+            }
+            let doff = d_row + dst_x * 4
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U16x3` (3 channels, little-endian).
+priv fn pass_h_u16_3(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i64 = 0
+            let a1: i64 = 0
+            let a2: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = s_row + (src_start + t) * 6
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+                a2 += load_u16_le(src, so + 4).to_i64() * w
+            }
+            let doff = d_row + dst_x * 6
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+            store_u16_le(mut dst, doff + 4, finish_u16(a2))
+        }
+    }
+}
+
+/// Horizontal convolution pass for `U16x4` (4 channels, little-endian).
+priv fn pass_h_u16_4(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_w: u64, dst_stride: u64, table: CoefficientTable) {
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let w_start = table.starts[dst_x].to_u64()
+            let w_end = table.starts[dst_x + 1].to_u64()
+            let count = w_end - w_start
+            let a0: i64 = 0
+            let a1: i64 = 0
+            let a2: i64 = 0
+            let a3: i64 = 0
+            for t in 0..count {
+                let w = table.weights[w_start + t].to_i64()
+                let so = s_row + (src_start + t) * 8
+                a0 += load_u16_le(src, so).to_i64() * w
+                a1 += load_u16_le(src, so + 2).to_i64() * w
+                a2 += load_u16_le(src, so + 4).to_i64() * w
+                a3 += load_u16_le(src, so + 6).to_i64() * w
+            }
+            let doff = d_row + dst_x * 8
+            store_u16_le(mut dst, doff, finish_u16(a0))
+            store_u16_le(mut dst, doff + 2, finish_u16(a1))
+            store_u16_le(mut dst, doff + 4, finish_u16(a2))
+            store_u16_le(mut dst, doff + 6, finish_u16(a3))
+        }
+    }
+}
+
+/// Dispatches the specialized vertical pass for `pt`.
+priv fn dispatch_vertical(
+    pt: PixelType,
+    src: [u8],
+    src_w: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_h: u64,
+    dst_stride: u64,
+    table: CoefficientTable,
+) {
+    match pt {
+        .U8 => pass_v_u8_1(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U8x2 => pass_v_u8_2(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U8x3 => pass_v_u8_3(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U8x4 => pass_v_u8_4(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U16 => pass_v_u16_1(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U16x2 => pass_v_u16_2(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U16x3 => pass_v_u16_3(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+        .U16x4 => pass_v_u16_4(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
+    }
+}
+
+/// Dispatches the specialized horizontal pass for `pt`.
+priv fn dispatch_horizontal(
+    pt: PixelType,
+    src: [u8],
+    src_h: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_w: u64,
+    dst_stride: u64,
+    table: CoefficientTable,
+) {
+    match pt {
+        .U8 => pass_h_u8_1(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U8x2 => pass_h_u8_2(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U8x3 => pass_h_u8_3(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U8x4 => pass_h_u8_4(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U16 => pass_h_u16_1(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U16x2 => pass_h_u16_2(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U16x3 => pass_h_u16_3(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+        .U16x4 => pass_h_u16_4(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
+    }
+}
+
+/// Dispatches premultiplication from strided `src` into tight `dst`.
+priv fn dispatch_premultiply(pt: PixelType, src: [u8], w: u32, h: u32, src_stride: u64, mut dst: [u8]) {
+    match pt {
+        .U8x2 => premultiply_u8_2(src, w, h, src_stride, mut dst),
+        .U8x4 => premultiply_u8_4(src, w, h, src_stride, mut dst),
+        .U16x2 => premultiply_u16_2(src, w, h, src_stride, mut dst),
+        .U16x4 => premultiply_u16_4(src, w, h, src_stride, mut dst),
+        .U8 | .U8x3 | .U16 | .U16x3 => (),
+    }
+}
+
+/// Dispatches unpremultiplication in place on strided `dst`.
+priv fn dispatch_unpremultiply(pt: PixelType, mut dst: [u8], w: u32, h: u32, dst_stride: u64) {
+    match pt {
+        .U8x2 => unpremultiply_u8_2(mut dst, w, h, dst_stride),
+        .U8x4 => unpremultiply_u8_4(mut dst, w, h, dst_stride),
+        .U16x2 => unpremultiply_u16_2(mut dst, w, h, dst_stride),
+        .U16x4 => unpremultiply_u16_4(mut dst, w, h, dst_stride),
+        .U8 | .U8x3 | .U16 | .U16x3 => (),
+    }
+}
+
+/// Executes separable passes for a validated plane using prebuilt coefficient tables.
+priv fn run_plane_with_tables(
+    mut r: Resizer,
+    src: [u8],
+    src_spec: ImageSpec,
+    mut dst: [u8],
+    dst_spec: ImageSpec,
+    v_table: Option<CoefficientTable>,
+    h_table: Option<CoefficientTable>,
+    do_alpha: bool,
+    conv_bytes: u64,
+) {
+    let pt = src_spec.pixel_type()
+    let sw_u64 = src_spec.width().to_u64()
+    let sh_u64 = src_spec.height().to_u64()
+    let dw_u64 = dst_spec.width().to_u64()
+    let dh_u64 = dst_spec.height().to_u64()
+    let conv_stride = src_spec.row_bytes()
+    match (v_table, h_table) {
+        (.Some(vt), .Some(ht)) => {
+            ensure_exact_buf(mut r.convolution_buffer, conv_bytes)
+            if do_alpha {
+                let eff = r.alpha_buffer.view_of()
+                let conv = r.convolution_buffer.view_of_mut()
+                dispatch_vertical(pt, eff, sw_u64, conv_stride, mut conv, dh_u64, conv_stride, vt)
+            } else {
+                let conv = r.convolution_buffer.view_of_mut()
+                dispatch_vertical(pt, src, sw_u64, src_spec.stride(), mut conv, dh_u64, conv_stride, vt)
+            }
+            let conv_ro = r.convolution_buffer.view_of()
+            dispatch_horizontal(pt, conv_ro, dh_u64, conv_stride, mut dst, dw_u64, dst_spec.stride(), ht)
+        },
+        (.Some(vt), .None) => {
+            if do_alpha {
+                let eff = r.alpha_buffer.view_of()
+                dispatch_vertical(pt, eff, sw_u64, conv_stride, mut dst, dh_u64, dst_spec.stride(), vt)
+            } else {
+                dispatch_vertical(pt, src, sw_u64, src_spec.stride(), mut dst, dh_u64, dst_spec.stride(), vt)
+            }
+        },
+        (.None, .Some(ht)) => {
+            if do_alpha {
+                let eff = r.alpha_buffer.view_of()
+                dispatch_horizontal(pt, eff, sh_u64, conv_stride, mut dst, dw_u64, dst_spec.stride(), ht)
+            } else {
+                dispatch_horizontal(pt, src, sh_u64, src_spec.stride(), mut dst, dw_u64, dst_spec.stride(), ht)
+            }
+        },
+        (.None, .None) => {
+            if do_alpha {
+                let eff = r.alpha_buffer.view_of()
+                copy_identity(eff, conv_stride, mut dst, dst_spec.stride(), src_spec.row_bytes(), src_spec.height())
+            } else {
+                copy_identity(src, src_spec.stride(), mut dst, dst_spec.stride(), src_spec.row_bytes(), src_spec.height())
+            }
+        },
+    }
+}
+
+/// Runs validated separable convolution using the vertical pass first.
+priv fn run_convolution(
+    mut r: Resizer,
+    src: [u8],
+    src_spec: ImageSpec,
+    mut dst: [u8],
+    dst_spec: ImageSpec,
+    filter: FilterType,
+    use_alpha: bool,
+    breakdown: PeakBreakdown,
+    max_bytes: u64,
+) fails { Error } {
+    let pt = src_spec.pixel_type()
+    let sw = src_spec.width()
+    let sh = src_spec.height()
+    let dw = dst_spec.width()
+    let dh = dst_spec.height()
+    let need_v = sh != dh
+    let need_h = sw != dw
+    let do_alpha = use_alpha && pt.has_alpha()
+
+    // Release oversized/unused retained scratch before constructing coefficient tables
+    // so old buffers and new tables never coexist above `max_bytes`.
+    trim_oversized_buffers(mut r, breakdown.base_bytes, breakdown.alpha_bytes, breakdown.conv_bytes, max_bytes, sw, dh)?
+
+    let v_table: Option<CoefficientTable> = if need_v {
+        .Some(build_coefficient_table(sh, dh, filter)?)
+    } else {
+        .None
+    }
+    let h_table: Option<CoefficientTable> = if need_h {
+        .Some(build_coefficient_table(sw, dw, filter)?)
+    } else {
+        .None
+    }
+
+    if do_alpha {
+        ensure_exact_buf(mut r.alpha_buffer, breakdown.alpha_bytes)
+        let alpha_dst = r.alpha_buffer.view_of_mut()
+        dispatch_premultiply(pt, src, sw, sh, src_spec.stride(), mut alpha_dst)
+    }
+
+    run_plane_with_tables(mut r, src, src_spec, mut dst, dst_spec, v_table, h_table, do_alpha, breakdown.conv_bytes)
+
+    if do_alpha {
+        dispatch_unpremultiply(pt, mut dst, dw, dh, dst_spec.stride())
+    }
+}
+
+/// Runs one non-alpha convolution plane so its coefficient tables drop on return.
+priv fn run_convolution_plane_no_alpha(
+    mut r: Resizer,
+    src: [u8],
+    src_spec: ImageSpec,
+    mut dst: [u8],
+    dst_spec: ImageSpec,
+    filter: FilterType,
+    conv_bytes: u64,
+) fails { Error } {
+    let need_v = src_spec.height() != dst_spec.height()
+    let need_h = src_spec.width() != dst_spec.width()
+    let v_table: Option<CoefficientTable> = if need_v {
+        .Some(build_coefficient_table(src_spec.height(), dst_spec.height(), filter)?)
+    } else {
+        .None
+    }
+    let h_table: Option<CoefficientTable> = if need_h {
+        .Some(build_coefficient_table(src_spec.width(), dst_spec.width(), filter)?)
+    } else {
+        .None
+    }
+    run_plane_with_tables(mut r, src, src_spec, mut dst, dst_spec, v_table, h_table, false, conv_bytes)
+}
+
+/// Resizes packed image `src` into `dst` according to validated specs and `options`.
+///
+/// Validates pixel types, buffer lengths, and preflight peak memory before
+/// allocating or touching `dst`. Preserves stride padding bytes on every path.
+pub fn Resizer.resize(
+    mut r: Resizer,
+    src: [u8],
+    src_spec: ImageSpec,
+    mut dst: [u8],
+    dst_spec: ImageSpec,
+    options: Options,
+) fails { Error } {
+    if src_spec.pixel_type() != dst_spec.pixel_type() {
+        fail .PixelTypeMismatch {
+            source: src_spec.pixel_type(),
+            destination: dst_spec.pixel_type(),
+        }
+    }
+    validate_buffer_len(src.len, src_spec.required_bytes())?
+    validate_buffer_len(dst.len, dst_spec.required_bytes())?
+    let breakdown = compute_peak_breakdown(src_spec, dst_spec, options)?
+    if breakdown.total_bytes > options.max_bytes() {
+        fail .MemoryLimitExceeded {
+            required: breakdown.total_bytes,
+            limit: options.max_bytes(),
+        }
+    }
+    if src_spec.width() == dst_spec.width() && src_spec.height() == dst_spec.height() {
+        trim_oversized_buffers(mut r, breakdown.base_bytes, 0, 0, options.max_bytes(), src_spec.width(), src_spec.height())?
+        copy_identity(src, src_spec.stride(), mut dst, dst_spec.stride(), src_spec.row_bytes(), src_spec.height())
+        return
+    }
+    match options.alg() {
+        .Nearest | .Convolution(.Nearest) => {
+            trim_oversized_buffers(mut r, breakdown.base_bytes, 0, 0, options.max_bytes(), src_spec.width(), src_spec.height())?
+            nearest_copy(
+                src,
+                src_spec.width(),
+                src_spec.height(),
+                src_spec.stride(),
+                mut dst,
+                dst_spec.width(),
+                dst_spec.height(),
+                dst_spec.stride(),
+                src_spec.pixel_type().size(),
+            )
+        },
+        .Convolution(filter) => {
+            run_convolution(mut r, src, src_spec, mut dst, dst_spec, filter, options.uses_alpha(), breakdown, options.max_bytes())?
+        },
+    }
+}
+
+/// Computes the combined preflight peak bytes for planar YUV420p across all three planes.
+///
+/// Charges `max(y_tables, uv_tables)` because Y's tables are dropped before chroma tables are built.
+/// Also checks `max_total_taps <= u32.MAX` on both Y and chroma tables via `compute_peak_breakdown`.
+priv fn check_yuv420p_preflight(
+    mut r: Resizer,
+    sy_spec: ImageSpec,
+    suv_spec: ImageSpec,
+    dy_spec: ImageSpec,
+    duv_spec: ImageSpec,
+    chroma_opts: Options,
+) -> (PeakBreakdown, PeakBreakdown) fails { Error } {
+    let y_b = compute_peak_breakdown(sy_spec, dy_spec, chroma_opts)?
+    let uv_b = compute_peak_breakdown(suv_spec, duv_spec, chroma_opts)?
+    let sw = sy_spec.width()
+    let sh = sy_spec.height()
+    let src_all = checked_add_u64(
+        checked_image_bytes(sw, sh, .U8)?,
+        checked_mul_u64(2, checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8)?, sw, sh)?,
+        sw,
+        sh,
+    )?
+    let dst_all = checked_add_u64(
+        checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?,
+        checked_mul_u64(2, checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8)?, sw, sh)?,
+        sw,
+        sh,
+    )?
+    let y_io = checked_add_u64(checked_image_bytes(sw, sh, .U8)?, checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?, sw, sh)?
+    let uv_io = checked_add_u64(
+        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8)?,
+        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8)?,
+        sw,
+        sh,
+    )?
+    let y_tables = y_b.base_bytes - y_io
+    let uv_tables = uv_b.base_bytes - uv_io
+    let tables = if y_tables >= uv_tables { y_tables } else { uv_tables }
+    let max_conv = if y_b.conv_bytes >= uv_b.conv_bytes { y_b.conv_bytes } else { uv_b.conv_bytes }
+    let base_all = checked_add_u64(checked_add_u64(src_all, dst_all, sw, sh)?, tables, sw, sh)?
+    let total = checked_add_u64(base_all, max_conv, sw, sh)?
+    if total > chroma_opts.max_bytes() {
+        fail .MemoryLimitExceeded { required: total, limit: chroma_opts.max_bytes() }
+    }
+    trim_oversized_buffers(mut r, base_all, 0, max_conv, chroma_opts.max_bytes(), sw, sh)?
+    (y_b, uv_b)
+}
+
+/// Resizes planar `YUV420p` (Y, U, V) planes without alpha premultiplication.
+///
+/// Validates layouts, even dimensions, all six buffer lengths, and the combined
+/// peak across all three planes before modifying any destination plane. Builds
+/// chroma coefficient tables once and reuses them for both U and V planes.
+pub fn Resizer.resize_yuv420p(
+    mut r: Resizer,
+    src_y: [u8],
+    src_u: [u8],
+    src_v: [u8],
+    src_spec: Yuv420Spec,
+    mut dst_y: [u8],
+    mut dst_u: [u8],
+    mut dst_v: [u8],
+    dst_spec: Yuv420Spec,
+    options: Options,
+) fails { Error } {
+    if src_spec.layout() != .Yuv420p || dst_spec.layout() != .Yuv420p {
+        fail .PixelTypeMismatch {
+            source: chroma_pixel_type(src_spec.layout()),
+            destination: chroma_pixel_type(dst_spec.layout()),
+        }
+    }
+    validate_yuv420_dimensions(src_spec.width(), src_spec.height())?
+    validate_yuv420_dimensions(dst_spec.width(), dst_spec.height())?
+    validate_buffer_len(src_y.len, src_spec.y_bytes())?
+    validate_buffer_len(src_u.len, src_spec.chroma_bytes())?
+    validate_buffer_len(src_v.len, src_spec.chroma_bytes())?
+    validate_buffer_len(dst_y.len, dst_spec.y_bytes())?
+    validate_buffer_len(dst_u.len, dst_spec.chroma_bytes())?
+    validate_buffer_len(dst_v.len, dst_spec.chroma_bytes())?
+
+    let sy_spec = ImageSpec.strided(src_spec.width(), src_spec.height(), src_spec.y_stride(), .U8)?
+    let suv_spec = ImageSpec.strided(src_spec.width() / 2, src_spec.height() / 2, src_spec.uv_stride(), .U8)?
+    let dy_spec = ImageSpec.strided(dst_spec.width(), dst_spec.height(), dst_spec.y_stride(), .U8)?
+    let duv_spec = ImageSpec.strided(dst_spec.width() / 2, dst_spec.height() / 2, dst_spec.uv_stride(), .U8)?
+    let chroma_opts = options.with_alpha(false)
+
+    let (y_b, uv_b) = check_yuv420p_preflight(mut r, sy_spec, suv_spec, dy_spec, duv_spec, chroma_opts)?
+    if sy_spec.width() == dy_spec.width() && sy_spec.height() == dy_spec.height() {
+        copy_identity(src_y, sy_spec.stride(), mut dst_y, dy_spec.stride(), sy_spec.row_bytes(), sy_spec.height())
+        copy_identity(src_u, suv_spec.stride(), mut dst_u, duv_spec.stride(), suv_spec.row_bytes(), suv_spec.height())
+        copy_identity(src_v, suv_spec.stride(), mut dst_v, duv_spec.stride(), suv_spec.row_bytes(), suv_spec.height())
+        return
+    }
+    match chroma_opts.alg() {
+        .Nearest | .Convolution(.Nearest) => {
+            nearest_copy(src_y, sy_spec.width(), sy_spec.height(), sy_spec.stride(), mut dst_y, dy_spec.width(), dy_spec.height(), dy_spec.stride(), 1)
+            nearest_copy(src_u, suv_spec.width(), suv_spec.height(), suv_spec.stride(), mut dst_u, duv_spec.width(), duv_spec.height(), duv_spec.stride(), 1)
+            nearest_copy(src_v, suv_spec.width(), suv_spec.height(), suv_spec.stride(), mut dst_v, duv_spec.width(), duv_spec.height(), duv_spec.stride(), 1)
+        },
+        .Convolution(filter) => {
+            // Build and release Y's tables before building chroma tables so peak table
+            // memory equals `max(y_tables, uv_tables)`. U and V share chroma tables directly.
+            run_convolution_plane_no_alpha(mut r, src_y, sy_spec, mut dst_y, dy_spec, filter, y_b.conv_bytes)?
+            let c_need_v = suv_spec.height() != duv_spec.height()
+            let c_need_h = suv_spec.width() != duv_spec.width()
+            let c_vt: Option<CoefficientTable> = if c_need_v {
+                .Some(build_coefficient_table(suv_spec.height(), duv_spec.height(), filter)?)
+            } else {
+                .None
+            }
+            let c_ht: Option<CoefficientTable> = if c_need_h {
+                .Some(build_coefficient_table(suv_spec.width(), duv_spec.width(), filter)?)
+            } else {
+                .None
+            }
+            run_plane_with_tables(mut r, src_u, suv_spec, mut dst_u, duv_spec, c_vt, c_ht, false, uv_b.conv_bytes)
+            run_plane_with_tables(mut r, src_v, suv_spec, mut dst_v, duv_spec, c_vt, c_ht, false, uv_b.conv_bytes)
+        },
+    }
+}
+
+/// Computes the combined preflight peak bytes for semi-planar NV12 across Y and UV planes.
+///
+/// Charges `max(y_tables, uv_tables)` because Y's tables are dropped before UV tables are built.
+/// Also checks `max_total_taps <= u32.MAX` on both Y and UV tables via `compute_peak_breakdown`.
+priv fn check_nv12_preflight(
+    mut r: Resizer,
+    sy_spec: ImageSpec,
+    suv_spec: ImageSpec,
+    dy_spec: ImageSpec,
+    duv_spec: ImageSpec,
+    chroma_opts: Options,
+) -> (PeakBreakdown, PeakBreakdown) fails { Error } {
+    let y_b = compute_peak_breakdown(sy_spec, dy_spec, chroma_opts)?
+    let uv_b = compute_peak_breakdown(suv_spec, duv_spec, chroma_opts)?
+    let sw = sy_spec.width()
+    let sh = sy_spec.height()
+    let src_all = checked_add_u64(
+        checked_image_bytes(sw, sh, .U8)?,
+        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8x2)?,
+        sw,
+        sh,
+    )?
+    let dst_all = checked_add_u64(
+        checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?,
+        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8x2)?,
+        sw,
+        sh,
+    )?
+    let y_io = checked_add_u64(checked_image_bytes(sw, sh, .U8)?, checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?, sw, sh)?
+    let uv_io = checked_add_u64(
+        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8x2)?,
+        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8x2)?,
+        sw,
+        sh,
+    )?
+    let y_tables = y_b.base_bytes - y_io
+    let uv_tables = uv_b.base_bytes - uv_io
+    let tables = if y_tables >= uv_tables { y_tables } else { uv_tables }
+    let max_conv = if y_b.conv_bytes >= uv_b.conv_bytes { y_b.conv_bytes } else { uv_b.conv_bytes }
+    let base_all = checked_add_u64(checked_add_u64(src_all, dst_all, sw, sh)?, tables, sw, sh)?
+    let total = checked_add_u64(base_all, max_conv, sw, sh)?
+    if total > chroma_opts.max_bytes() {
+        fail .MemoryLimitExceeded { required: total, limit: chroma_opts.max_bytes() }
+    }
+    trim_oversized_buffers(mut r, base_all, 0, max_conv, chroma_opts.max_bytes(), sw, sh)?
+    (y_b, uv_b)
+}
+
+/// Resizes semi-planar `NV12` (Y and interleaved UV) planes without alpha premultiplication.
+///
+/// Validates layouts, even dimensions, all four buffer lengths, and the combined
+/// peak across Y and UV before modifying any destination plane.
+pub fn Resizer.resize_nv12(
+    mut r: Resizer,
+    src_y: [u8],
+    src_uv: [u8],
+    src_spec: Yuv420Spec,
+    mut dst_y: [u8],
+    mut dst_uv: [u8],
+    dst_spec: Yuv420Spec,
+    options: Options,
+) fails { Error } {
+    if src_spec.layout() != .Nv12 || dst_spec.layout() != .Nv12 {
+        fail .PixelTypeMismatch {
+            source: chroma_pixel_type(src_spec.layout()),
+            destination: chroma_pixel_type(dst_spec.layout()),
+        }
+    }
+    validate_yuv420_dimensions(src_spec.width(), src_spec.height())?
+    validate_yuv420_dimensions(dst_spec.width(), dst_spec.height())?
+    validate_buffer_len(src_y.len, src_spec.y_bytes())?
+    validate_buffer_len(src_uv.len, src_spec.chroma_bytes())?
+    validate_buffer_len(dst_y.len, dst_spec.y_bytes())?
+    validate_buffer_len(dst_uv.len, dst_spec.chroma_bytes())?
+
+    let sy_spec = ImageSpec.strided(src_spec.width(), src_spec.height(), src_spec.y_stride(), .U8)?
+    let suv_spec = ImageSpec.strided(src_spec.width() / 2, src_spec.height() / 2, src_spec.uv_stride(), .U8x2)?
+    let dy_spec = ImageSpec.strided(dst_spec.width(), dst_spec.height(), dst_spec.y_stride(), .U8)?
+    let duv_spec = ImageSpec.strided(dst_spec.width() / 2, dst_spec.height() / 2, dst_spec.uv_stride(), .U8x2)?
+    let chroma_opts = options.with_alpha(false)
+
+    let (y_b, uv_b) = check_nv12_preflight(mut r, sy_spec, suv_spec, dy_spec, duv_spec, chroma_opts)?
+    if sy_spec.width() == dy_spec.width() && sy_spec.height() == dy_spec.height() {
+        copy_identity(src_y, sy_spec.stride(), mut dst_y, dy_spec.stride(), sy_spec.row_bytes(), sy_spec.height())
+        copy_identity(src_uv, suv_spec.stride(), mut dst_uv, duv_spec.stride(), suv_spec.row_bytes(), suv_spec.height())
+        return
+    }
+    match chroma_opts.alg() {
+        .Nearest | .Convolution(.Nearest) => {
+            nearest_copy(src_y, sy_spec.width(), sy_spec.height(), sy_spec.stride(), mut dst_y, dy_spec.width(), dy_spec.height(), dy_spec.stride(), 1)
+            nearest_copy(src_uv, suv_spec.width(), suv_spec.height(), suv_spec.stride(), mut dst_uv, duv_spec.width(), duv_spec.height(), duv_spec.stride(), 2)
+        },
+        .Convolution(filter) => {
+            // Build and release Y's tables before building UV tables so peak table
+            // memory equals `max(y_tables, uv_tables)`.
+            run_convolution_plane_no_alpha(mut r, src_y, sy_spec, mut dst_y, dy_spec, filter, y_b.conv_bytes)?
+            run_convolution_plane_no_alpha(mut r, src_uv, suv_spec, mut dst_uv, duv_spec, filter, uv_b.conv_bytes)?
+        },
+    }
+}

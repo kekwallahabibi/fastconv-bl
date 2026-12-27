@@ -1,0 +1,528 @@
+namespace fc.resize
+
+/// Fractional bits of the fixed-point convolution weights.
+///
+/// 20 bits keeps a weight for a 1-in-1M downscale representable (131072 equal
+/// taps still receive an exact weight of 8), while the largest `i32`
+/// accumulator for 8-bit samples stays far below `std.i32.MAX`.
+pub const QUANT_SHIFT: u32 = 20
+
+/// Fixed-point scale for quantized convolution weights (`1 << QUANT_SHIFT`).
+pub const QUANT: i64 = 1048576
+
+/// Default upper bound on peak simultaneously live resize bytes (512 MiB).
+pub const MAX_RESIZE_BYTES: u64 = 512 * 1024 * 1024
+
+/// Packed pixel layout in a byte buffer.
+///
+/// `U16` samples are stored little-endian.
+@derive(Copy, Eq, Hash)
+pub enum PixelType {
+    /// One 8-bit channel.
+    U8,
+    /// Two 8-bit channels (last is alpha).
+    U8x2,
+    /// Three 8-bit channels.
+    U8x3,
+    /// Four 8-bit channels (last is alpha).
+    U8x4,
+    /// One 16-bit little-endian channel.
+    U16,
+    /// Two 16-bit little-endian channels (last is alpha).
+    U16x2,
+    /// Three 16-bit little-endian channels.
+    U16x3,
+    /// Four 16-bit little-endian channels (last is alpha).
+    U16x4,
+}
+
+/// Bytes occupied by one pixel.
+pub fn PixelType.size(pt: PixelType) -> u64 {
+    match pt {
+        .U8 => 1,
+        .U8x2 | .U16 => 2,
+        .U8x3 => 3,
+        .U8x4 | .U16x2 => 4,
+        .U16x3 => 6,
+        .U16x4 => 8,
+    }
+}
+
+/// Number of channels in one pixel.
+pub fn PixelType.channels(pt: PixelType) -> u64 {
+    match pt {
+        .U8 | .U16 => 1,
+        .U8x2 | .U16x2 => 2,
+        .U8x3 | .U16x3 => 3,
+        .U8x4 | .U16x4 => 4,
+    }
+}
+
+/// Whether the pixel layout carries an alpha channel in the last lane.
+pub fn PixelType.has_alpha(pt: PixelType) -> bool {
+    match pt {
+        .U8x2 | .U8x4 | .U16x2 | .U16x4 => true,
+        .U8 | .U8x3 | .U16 | .U16x3 => false,
+    }
+}
+
+/// Convolution kernel selected by `Alg.Convolution`.
+@derive(Copy, Eq, Hash)
+pub enum FilterType {
+    /// Nearest neighbour (handled without convolution tables).
+    Nearest,
+    /// Box filter (support 0.5).
+    Box,
+    /// Bilinear / triangle filter (support 1.0).
+    Bilinear,
+    /// Hamming windowed sinc (support 1.0).
+    Hamming,
+    /// Catmull-Rom bicubic, B=0, C=0.5 (support 2.0).
+    CatmullRom,
+    /// Mitchell bicubic, B=1/3, C=1/3 (support 2.0).
+    Mitchell,
+    /// Lanczos with three lobes (support 3.0).
+    Lanczos3,
+}
+
+/// Kernel radius in kernel units.
+pub fn FilterType.support(f: FilterType) -> f64 {
+    match f {
+        .Nearest | .Box => 0.5,
+        .Bilinear | .Hamming => 1.0,
+        .CatmullRom | .Mitchell => 2.0,
+        .Lanczos3 => 3.0,
+    }
+}
+
+/// Resize algorithm selected in `Options`.
+@derive(Copy, Eq, Hash)
+pub enum Alg {
+    /// Nearest neighbour sampling.
+    Nearest,
+    /// Separable convolution with the given filter kernel.
+    Convolution(FilterType),
+}
+
+/// Planar/semi-planar 4:2:0 YUV layout.
+@derive(Copy, Eq, Hash)
+pub enum Yuv420Layout {
+    /// Three separate planes: Y (`U8`), U (`U8` half-size), V (`U8` half-size).
+    Yuv420p,
+    /// Two planes: Y (`U8`) and interleaved UV (`U8x2` half-size).
+    Nv12,
+}
+
+/// Typed errors raised while validating or executing a resize.
+@derive(Copy, Eq)
+pub enum Error {
+    /// A width or height was zero.
+    ZeroDimension { width: u32, height: u32 },
+    /// A 4:2:0 YUV width or height was odd.
+    OddYuvDimensions { width: u32, height: u32 },
+    /// A row stride was smaller than the packed row width.
+    InvalidStride { stride: u64, min_row_bytes: u64 },
+    /// A caller-supplied buffer was shorter than its declared geometry requires.
+    BufferTooSmall { expected: u64, actual: u64 },
+    /// Source and destination pixel types or YUV layouts differed.
+    PixelTypeMismatch { source: PixelType, destination: PixelType },
+    /// Geometry, stride, or coefficient table calculation overflowed bounds.
+    DimensionOverflow { width: u32, height: u32 },
+    /// Projected peak live bytes exceeded the configured memory limit.
+    MemoryLimitExceeded { required: u64, limit: u64 },
+    /// Configured memory budget was zero or exceeded `std.i64.MAX`.
+    InvalidBudget { limit: u64 },
+}
+
+/// Options for one resize operation.
+///
+/// Defaults to `Convolution(.Lanczos3)`, `use_alpha: false`, and
+/// `max_bytes: MAX_RESIZE_BYTES`.
+@derive(Copy, Eq)
+pub struct Options {
+    priv alg: Alg
+    priv use_alpha: bool
+    priv max_bytes: u64
+}
+
+/// Creates default resize options (`Lanczos3`, no alpha premultiplication, 512 MiB cap).
+pub fn Options.new() -> Options {
+    Options {
+        alg: .Convolution(.Lanczos3),
+        use_alpha: false,
+        max_bytes: MAX_RESIZE_BYTES,
+    }
+}
+
+/// Returns a copy of `options` with the given resize algorithm.
+pub fn Options.with_alg(options: Options, alg: Alg) -> Options {
+    Options {
+        alg: alg,
+        use_alpha: options.use_alpha,
+        max_bytes: options.max_bytes,
+    }
+}
+
+/// Returns a copy of `options` enabling or disabling premultiplied-alpha convolution.
+pub fn Options.with_alpha(options: Options, use_alpha: bool) -> Options {
+    Options {
+        alg: options.alg,
+        use_alpha: use_alpha,
+        max_bytes: options.max_bytes,
+    }
+}
+
+/// Returns a copy of `options` with the given memory limit in bytes.
+///
+/// Rejects `0` and values greater than `std.i64.MAX` with `Error.InvalidBudget`.
+pub fn Options.with_max_bytes(options: Options, max_bytes: u64) -> Options fails { Error } {
+    if max_bytes == 0 || max_bytes > std.i64.MAX.to_u64() {
+        fail .InvalidBudget { limit: max_bytes }
+    }
+    Options {
+        alg: options.alg,
+        use_alpha: options.use_alpha,
+        max_bytes: max_bytes,
+    }
+}
+
+/// Returns the selected resize algorithm.
+pub fn Options.alg(options: Options) -> Alg {
+    options.alg
+}
+
+/// Returns whether premultiplied-alpha convolution is enabled.
+pub fn Options.uses_alpha(options: Options) -> bool {
+    options.use_alpha
+}
+
+/// Returns the configured memory limit in bytes.
+pub fn Options.max_bytes(options: Options) -> u64 {
+    options.max_bytes
+}
+
+/// Validated geometry and row stride for a packed image buffer.
+@derive(Copy, Eq)
+pub struct ImageSpec {
+    priv width: u32
+    priv height: u32
+    priv stride: u64
+    priv row_bytes: u64
+    priv required_bytes: u64
+    priv pixel_type: PixelType
+}
+
+/// Constructs a validated tightly packed image specification.
+pub fn ImageSpec.tight(width: u32, height: u32, pixel_type: PixelType) -> ImageSpec fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension { width: width, height: height }
+    }
+    let rb = checked_row_bytes(width, pixel_type)?
+    let req = checked_strided_bytes(width, height, rb, pixel_type)?
+    ImageSpec {
+        width: width,
+        height: height,
+        stride: rb,
+        row_bytes: rb,
+        required_bytes: req,
+        pixel_type: pixel_type,
+    }
+}
+
+/// Constructs a validated strided image specification.
+pub fn ImageSpec.strided(width: u32, height: u32, stride: u64, pixel_type: PixelType) -> ImageSpec fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension { width: width, height: height }
+    }
+    let rb = checked_row_bytes(width, pixel_type)?
+    let req = checked_strided_bytes(width, height, stride, pixel_type)?
+    ImageSpec {
+        width: width,
+        height: height,
+        stride: stride,
+        row_bytes: rb,
+        required_bytes: req,
+        pixel_type: pixel_type,
+    }
+}
+
+/// Image width in pixels.
+pub fn ImageSpec.width(s: ImageSpec) -> u32 { s.width }
+
+/// Image height in pixels.
+pub fn ImageSpec.height(s: ImageSpec) -> u32 { s.height }
+
+/// Byte distance between consecutive row starts.
+pub fn ImageSpec.stride(s: ImageSpec) -> u64 { s.stride }
+
+/// Packed pixel layout.
+pub fn ImageSpec.pixel_type(s: ImageSpec) -> PixelType { s.pixel_type }
+
+/// Active pixel bytes per row (`width * pixel_type.size()`).
+pub fn ImageSpec.row_bytes(s: ImageSpec) -> u64 { s.row_bytes }
+
+/// Minimum buffer length in bytes (`(height - 1) * stride + row_bytes`).
+pub fn ImageSpec.required_bytes(s: ImageSpec) -> u64 { s.required_bytes }
+
+/// Validated geometry and strides for a 4:2:0 YUV image (`Yuv420p` or `Nv12`).
+@derive(Copy, Eq)
+pub struct Yuv420Spec {
+    priv width: u32
+    priv height: u32
+    priv y_stride: u64
+    priv uv_stride: u64
+    priv y_bytes: u64
+    priv chroma_bytes: u64
+    priv layout: Yuv420Layout
+}
+
+/// Returns the pixel type representing a chroma plane or layout tag.
+priv fn chroma_pixel_type(layout: Yuv420Layout) -> PixelType {
+    match layout {
+        .Yuv420p => .U8,
+        .Nv12 => .U8x2,
+    }
+}
+
+/// Constructs a validated tightly packed 4:2:0 YUV specification.
+pub fn Yuv420Spec.tight(width: u32, height: u32, layout: Yuv420Layout) -> Yuv420Spec fails { Error } {
+    validate_yuv420_dimensions(width, height)?
+    let y_stride = width.to_u64()
+    let uv_stride = match layout {
+        .Yuv420p => (width / 2).to_u64(),
+        .Nv12 => width.to_u64(),
+    }
+    Yuv420Spec.strided(width, height, y_stride, uv_stride, layout)?
+}
+
+/// Constructs a validated strided 4:2:0 YUV specification.
+///
+/// For `Yuv420p`, `uv_stride >= width / 2`. For `Nv12`, `uv_stride >= width`.
+pub fn Yuv420Spec.strided(
+    width: u32,
+    height: u32,
+    y_stride: u64,
+    uv_stride: u64,
+    layout: Yuv420Layout,
+) -> Yuv420Spec fails { Error } {
+    validate_yuv420_dimensions(width, height)?
+    let y_spec = ImageSpec.strided(width, height, y_stride, .U8)?
+    let uv_spec = ImageSpec.strided(width / 2, height / 2, uv_stride, chroma_pixel_type(layout))?
+    Yuv420Spec {
+        width: width,
+        height: height,
+        y_stride: y_stride,
+        uv_stride: uv_stride,
+        y_bytes: y_spec.required_bytes(),
+        chroma_bytes: uv_spec.required_bytes(),
+        layout: layout,
+    }
+}
+
+/// Luma width in pixels (guaranteed non-zero and even).
+pub fn Yuv420Spec.width(s: Yuv420Spec) -> u32 { s.width }
+
+/// Luma height in pixels (guaranteed non-zero and even).
+pub fn Yuv420Spec.height(s: Yuv420Spec) -> u32 { s.height }
+
+/// Luma row stride in bytes.
+pub fn Yuv420Spec.y_stride(s: Yuv420Spec) -> u64 { s.y_stride }
+
+/// Chroma row stride in bytes (per U/V plane for `Yuv420p`, interleaved UV plane for `Nv12`).
+pub fn Yuv420Spec.uv_stride(s: Yuv420Spec) -> u64 { s.uv_stride }
+
+/// 4:2:0 plane layout.
+pub fn Yuv420Spec.layout(s: Yuv420Spec) -> Yuv420Layout { s.layout }
+
+/// Minimum required luma plane size in bytes.
+pub fn Yuv420Spec.y_bytes(s: Yuv420Spec) -> u64 { s.y_bytes }
+
+/// Minimum required chroma plane size in bytes (per U or V plane for `Yuv420p`, or interleaved UV for `Nv12`).
+pub fn Yuv420Spec.chroma_bytes(s: Yuv420Spec) -> u64 { s.chroma_bytes }
+
+/// Checked `u64` multiplication returning `DimensionOverflow` on overflow.
+priv fn checked_mul_u64(a: u64, b: u64, width: u32, height: u32) -> u64 fails { Error } {
+    std.u64.checked_mul(a, b) catch {
+        std.Overflow => fail .DimensionOverflow { width: width, height: height },
+    }
+}
+
+/// Checked `u64` addition returning `DimensionOverflow` on overflow.
+priv fn checked_add_u64(a: u64, b: u64, width: u32, height: u32) -> u64 fails { Error } {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow => fail .DimensionOverflow { width: width, height: height },
+    }
+}
+
+/// Computes `width * pixel_type.size()` with zero, overflow, and `std.i64.MAX` checks.
+pub fn checked_row_bytes(width: u32, pixel_type: PixelType) -> u64 fails { Error } {
+    if width == 0 {
+        fail .ZeroDimension { width: width, height: 1 }
+    }
+    let rb = checked_mul_u64(width.to_u64(), pixel_type.size(), width, 1)?
+    if rb > std.i64.MAX.to_u64() {
+        fail .DimensionOverflow { width: width, height: 1 }
+    }
+    rb
+}
+
+/// Computes `width * height * pixel_type.size()` with zero, overflow, and `std.i64.MAX` checks.
+pub fn checked_image_bytes(width: u32, height: u32, pixel_type: PixelType) -> u64 fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension { width: width, height: height }
+    }
+    let pixels = checked_mul_u64(width.to_u64(), height.to_u64(), width, height)?
+    let bytes = checked_mul_u64(pixels, pixel_type.size(), width, height)?
+    if bytes > std.i64.MAX.to_u64() {
+        fail .DimensionOverflow { width: width, height: height }
+    }
+    bytes
+}
+
+/// Computes `(height - 1) * stride + row_bytes` with zero, stride, overflow, and `std.i64.MAX` checks.
+pub fn checked_strided_bytes(width: u32, height: u32, stride: u64, pixel_type: PixelType) -> u64 fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension { width: width, height: height }
+    }
+    let rb = checked_row_bytes(width, pixel_type)?
+    if stride < rb {
+        fail .InvalidStride { stride: stride, min_row_bytes: rb }
+    }
+    let prior_rows = checked_mul_u64((height - 1).to_u64(), stride, width, height)?
+    let total = checked_add_u64(prior_rows, rb, width, height)?
+    if total > std.i64.MAX.to_u64() {
+        fail .DimensionOverflow { width: width, height: height }
+    }
+    total
+}
+
+/// Rejects zero or odd dimensions required to be even for 4:2:0 YUV formats.
+pub fn validate_yuv420_dimensions(width: u32, height: u32) fails { Error } {
+    if width == 0 || height == 0 {
+        fail .ZeroDimension { width: width, height: height }
+    }
+    if (width & 1) != 0 || (height & 1) != 0 {
+        fail .OddYuvDimensions { width: width, height: height }
+    }
+}
+
+/// Upper bound on taps per output pixel for a non-identity axis.
+priv fn axis_max_taps(in_size: u32, out_size: u32, filter: FilterType) -> u64 fails { Error } {
+    if in_size == 0 || out_size == 0 {
+        fail .ZeroDimension { width: in_size, height: out_size }
+    }
+    let in_f = in_size.to_f64()
+    let out_f = out_size.to_f64()
+    let scale = in_f / out_f
+    let stretch = if scale > 1.0 { scale } else { 1.0 }
+    let radius = filter.support() * stretch
+    if !radius.is_finite() || radius < 0.0 {
+        fail .DimensionOverflow { width: in_size, height: out_size }
+    }
+    let twice = 2.0 * radius
+    if !twice.is_finite() {
+        fail .DimensionOverflow { width: in_size, height: out_size }
+    }
+    let ceiled = std.f64.ceil(twice)
+    if !ceiled.is_finite() || ceiled < 0.0 {
+        fail .DimensionOverflow { width: in_size, height: out_size }
+    }
+    let in_u64 = in_size.to_u64()
+    // Guard float-to-int cast: if ceiled >= in_f then ceil(2*radius) + 4 >= in_size.
+    if ceiled >= in_f {
+        return in_u64
+    }
+    let raw = checked_add_u64(ceiled.to_u64(), 4, in_size, out_size)?
+    if raw < in_u64 { raw } else { in_u64 }
+}
+
+/// Upper bound on bytes needed for one non-identity axis' coefficient table and transient scratch.
+priv fn axis_table_bytes(in_size: u32, out_size: u32, filter: FilterType) -> u64 fails { Error } {
+    let max_taps = axis_max_taps(in_size, out_size, filter)?
+    let out_u64 = out_size.to_u64()
+    let max_total_taps = checked_mul_u64(out_u64, max_taps, in_size, out_size)?
+    if max_total_taps > std.u32.MAX.to_u64() {
+        fail .DimensionOverflow { width: in_size, height: out_size }
+    }
+    let starts_bytes = checked_mul_u64(out_u64 + 1, 4, in_size, out_size)?
+    let src_starts_bytes = checked_mul_u64(out_u64, 4, in_size, out_size)?
+    let weights_bytes = checked_mul_u64(max_total_taps, 4, in_size, out_size)?
+    let scratch_bytes = checked_mul_u64(max_taps, 8, in_size, out_size)?
+    let s1 = checked_add_u64(starts_bytes, src_starts_bytes, in_size, out_size)?
+    let s2 = checked_add_u64(weights_bytes, scratch_bytes, in_size, out_size)?
+    checked_add_u64(s1, s2, in_size, out_size)?
+}
+
+/// Returns whether the selected algorithm performs nearest-neighbour sampling.
+priv fn is_nearest_alg(alg: Alg) -> bool {
+    match alg {
+        .Nearest | .Convolution(.Nearest) => true,
+        .Convolution(.Box | .Bilinear | .Hamming | .CatmullRom | .Mitchell | .Lanczos3) => false,
+    }
+}
+
+/// Internal breakdown of live bytes for one packed resize (excluding retained slack).
+@derive(Copy)
+priv struct PeakBreakdown {
+    priv base_bytes: u64
+    priv alpha_bytes: u64
+    priv conv_bytes: u64
+    priv total_bytes: u64
+}
+
+/// Computes the checked peak-byte breakdown for a single packed resize.
+priv fn compute_peak_breakdown(src: ImageSpec, dst: ImageSpec, opts: Options) -> PeakBreakdown fails { Error } {
+    if src.pixel_type() != dst.pixel_type() {
+        fail .PixelTypeMismatch { source: src.pixel_type(), destination: dst.pixel_type() }
+    }
+    let pt = src.pixel_type()
+    let sw = src.width()
+    let sh = src.height()
+    let dw = dst.width()
+    let dh = dst.height()
+    let src_logical = checked_image_bytes(sw, sh, pt)?
+    let dst_logical = checked_image_bytes(dw, dh, pt)?
+    let io_bytes = checked_add_u64(src_logical, dst_logical, sw, sh)?
+    let identity = sw == dw && sh == dh
+    let nearest = is_nearest_alg(opts.alg())
+    if identity || nearest {
+        return PeakBreakdown {
+            base_bytes: io_bytes,
+            alpha_bytes: 0,
+            conv_bytes: 0,
+            total_bytes: io_bytes,
+        }
+    }
+    let filter: FilterType = match opts.alg() {
+        .Convolution(f) => f,
+        .Nearest => .Nearest,
+    }
+    let alpha_bytes = if opts.uses_alpha() && pt.has_alpha() { src_logical } else { 0 }
+    let need_v = sh != dh
+    let need_h = sw != dw
+    let conv_bytes = if need_v && need_h { checked_image_bytes(sw, dh, pt)? } else { 0 }
+    let v_table = if need_v { axis_table_bytes(sh, dh, filter)? } else { 0 }
+    let h_table = if need_h { axis_table_bytes(sw, dw, filter)? } else { 0 }
+    let table_bytes = checked_add_u64(v_table, h_table, sw, dh)?
+    let base_bytes = checked_add_u64(io_bytes, table_bytes, sw, dh)?
+    let scratch = checked_add_u64(alpha_bytes, conv_bytes, sw, dh)?
+    let total_bytes = checked_add_u64(base_bytes, scratch, sw, dh)?
+    PeakBreakdown {
+        base_bytes: base_bytes,
+        alpha_bytes: alpha_bytes,
+        conv_bytes: conv_bytes,
+        total_bytes: total_bytes,
+    }
+}
+
+/// Computes and checks an upper bound on all simultaneously live bytes before allocating.
+///
+/// Charges `src_logical + dst_logical + alpha_bytes + conv_bytes + table_bytes` against
+/// `options.max_bytes()` and fails `Error.MemoryLimitExceeded` if over budget.
+pub fn preflight_peak_bytes(src: ImageSpec, dst: ImageSpec, options: Options) -> u64 fails { Error } {
+    let b = compute_peak_breakdown(src, dst, options)?
+    if b.total_bytes > options.max_bytes() {
+        fail .MemoryLimitExceeded { required: b.total_bytes, limit: options.max_bytes() }
+    }
+    b.total_bytes
+}

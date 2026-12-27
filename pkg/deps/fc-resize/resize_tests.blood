@@ -1,0 +1,744 @@
+namespace fc.resize
+
+priv fn resize_tight(
+    src: [u8],
+    sw: u32,
+    sh: u32,
+    pt: PixelType,
+    dw: u32,
+    dh: u32,
+    opts: Options,
+) -> Vec<u8> fails { Error } {
+    let src_spec = ImageSpec.tight(sw, sh, pt)?
+    let dst_spec = ImageSpec.tight(dw, dh, pt)?
+    let dst = Vec.zeroed_u8(dst_spec.required_bytes())
+    let r = Resizer.new()
+    r.resize(src, src_spec, mut dst.view_of_mut(), dst_spec, opts)?
+    dst
+}
+
+priv fn repeat_pattern(pat: [u8], count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pat.len * count)
+    for _ in 0..count {
+        for i in 0..pat.len {
+            out.push(pat[i])
+        }
+    }
+    out
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn get_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn abs_diff_u16(a: u16, b: u16) -> u16 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len == expected.len
+    for i in 0..actual.len {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_padding_untouched(buf: [u8], row_bytes: u64, stride: u64, height: u32, sentinel: u8) {
+    for y in 0..height.to_u64() {
+        let base = y * stride
+        for x in row_bytes..stride {
+            assert buf[base + x] == sentinel
+        }
+    }
+}
+
+priv fn fill_strided(src: [u8], row_bytes: u64, stride: u64, height: u32, sentinel: u8) -> Vec<u8> {
+    let req = if height == 0 { 0 } else { (height.to_u64() - 1) * stride + row_bytes }
+    let total = if height == 0 { 0 } else { height.to_u64() * stride }
+    let out = Vec.filled<u8>(total, sentinel)
+    assert out.len() >= req
+    for y in 0..height.to_u64() {
+        let sy = y * row_bytes
+        let dy = y * stride
+        for x in 0..row_bytes {
+            out[dy + x] = src[sy + x]
+        }
+    }
+    out
+}
+
+priv fn extract_strided(buf: [u8], row_bytes: u64, stride: u64, height: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(height.to_u64() * row_bytes)
+    for y in 0..height.to_u64() {
+        let base = y * stride
+        for x in 0..row_bytes {
+            out.push(buf[base + x])
+        }
+    }
+    out
+}
+
+test "1 constant image exact under every filter" {
+    let pixel: Vec<u8> = [10, 128, 250]
+    let src_down = repeat_pattern(pixel.view_of(), 16)
+    let want_down = repeat_pattern(pixel.view_of(), 4)
+    let src_up = repeat_pattern(pixel.view_of(), 4)
+    let want_up = repeat_pattern(pixel.view_of(), 16)
+    let algs: Vec<Alg> = [
+        .Convolution(.Box),
+        .Convolution(.Bilinear),
+        .Convolution(.Hamming),
+        .Convolution(.CatmullRom),
+        .Convolution(.Mitchell),
+        .Convolution(.Lanczos3),
+        .Convolution(.Nearest),
+        .Nearest,
+    ]
+    for i in 0..algs.len() {
+        let opts = Options.new().with_alg(algs[i]).with_alpha(false)
+        let down = resize_tight(src_down.view_of(), 4, 4, .U8x3, 2, 2, opts)?
+        assert_bytes_eq(down.view_of(), want_down.view_of())
+        let up = resize_tight(src_up.view_of(), 2, 2, .U8x3, 4, 4, opts)?
+        assert_bytes_eq(up.view_of(), want_up.view_of())
+    }
+}
+
+test "2 identity resize exact copy packed and strided" {
+    let src: Vec<u8> = [3, 200, 55, 99, 0, 255, 17, 42, 88, 123, 234, 7]
+    let opts = Options.new().with_alg(.Convolution(.Lanczos3)).with_alpha(false)
+    let r = Resizer.new()
+    let dst = resize_tight(src.view_of(), 2, 2, .U8x3, 2, 2, opts)?
+    assert_bytes_eq(dst.view_of(), src.view_of())
+
+    let s_spec = ImageSpec.strided(2, 2, 10, .U8x3)?
+    let d_spec = ImageSpec.strided(2, 2, 12, .U8x3)?
+    let s_buf = fill_strided(src.view_of(), 6, 10, 2, 0xAA)
+    let d_buf = Vec.filled<u8>(2 * 12, 0x55)
+    r.resize(s_buf.view_of(), s_spec, mut d_buf.view_of_mut(), d_spec, opts)?
+    assert_bytes_eq(extract_strided(d_buf.view_of(), 6, 12, 2).view_of(), src.view_of())
+    assert_padding_untouched(d_buf.view_of(), 6, 12, 2, 0x55)
+    assert r.scratch_capacity() == 0
+}
+
+test "3 nearest picks hand computed indices" {
+    let src_down: Vec<u8> = [10, 20, 30, 40]
+    let down = resize_tight(
+        src_down.view_of(),
+        4,
+        1,
+        .U8,
+        2,
+        1,
+        Options.new().with_alg(.Nearest).with_alpha(false),
+    )?
+    let want_down: Vec<u8> = [20, 40]
+    assert_bytes_eq(down.view_of(), want_down.view_of())
+
+    let src_up: Vec<u8> = [10, 20]
+    let up = resize_tight(
+        src_up.view_of(),
+        2,
+        1,
+        .U8,
+        4,
+        1,
+        Options.new().with_alg(.Convolution(.Nearest)).with_alpha(false),
+    )?
+    let want_up: Vec<u8> = [10, 10, 20, 20]
+    assert_bytes_eq(up.view_of(), want_up.view_of())
+}
+
+test "4 catmull rom and mitchell match reference kernels" {
+    let xs: Vec<f64> = [0.0, 0.5, 1.0, 1.5]
+    let catmulls: Vec<f64> = [1.0, 0.5625, 0.0, -0.0625]
+    let mitchells: Vec<f64> = [8.0 / 9.0, 0.5347222222222222, 1.0 / 18.0, -0.03472222222222222]
+    for i in 0..xs.len() {
+        assert std.f64.abs(kernel_weight(.CatmullRom, xs[i]) - catmulls[i]) < 1e-12
+        assert std.f64.abs(kernel_weight(.Mitchell, xs[i]) - mitchells[i]) < 1e-12
+    }
+}
+
+test "5 bicubic filters reproduce a linear ramp" {
+    let src = Vec.with_capacity<u8>(16)
+    for i in 0..16 {
+        src.push(i.to_u8())
+    }
+    let filters: Vec<FilterType> = [.CatmullRom, .Mitchell]
+    for fi in 0..filters.len() {
+        let opts = Options.new().with_alg(.Convolution(filters[fi])).with_alpha(false)
+        let dst = resize_tight(src.view_of(), 16, 1, .U8, 8, 1, opts)?
+        for x in 1..7 {
+            let center = 2.0 * x.to_f64() + 0.5
+            assert std.f64.abs(dst[x].to_f64() - center) <= 1.0
+        }
+    }
+}
+
+test "6 large box window averages both phases" {
+    let n: u64 = 131072
+    let even = Vec.with_capacity<u8>(n)
+    let odd = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        if (i & 1) == 0 {
+            even.push(255)
+            odd.push(0)
+        } else {
+            even.push(0)
+            odd.push(255)
+        }
+    }
+    let opts = Options.new().with_alg(.Convolution(.Box)).with_alpha(false)
+    let d_even = resize_tight(even.view_of(), 131072, 1, .U8, 1, 1, opts)?
+    let d_odd = resize_tight(odd.view_of(), 131072, 1, .U8, 1, 1, opts)?
+    let want: Vec<u8> = [128]
+    assert_bytes_eq(d_even.view_of(), want.view_of())
+    assert_bytes_eq(d_odd.view_of(), want.view_of())
+}
+
+test "7 box shared boundary exact integer membership" {
+    let opts = Options.new().with_alg(.Convolution(.Box)).with_alpha(false)
+    let src3: Vec<u8> = [0, 255, 0]
+    let dst3 = resize_tight(src3.view_of(), 3, 1, .U8, 2, 1, opts)?
+    let want3: Vec<u8> = [128, 0]
+    assert_bytes_eq(dst3.view_of(), want3.view_of())
+
+    let src15 = Vec.zeroed_u8(15)
+    src15[7] = 255
+    let dst15 = resize_tight(src15.view_of(), 15, 1, .U8, 14, 1, opts)?
+    assert dst15[6] == 128
+    assert dst15[7] == 0
+}
+
+test "8 box averages pairs" {
+    let src: Vec<u8> = [0, 100, 200, 255]
+    let dst = resize_tight(
+        src.view_of(),
+        4,
+        1,
+        .U8,
+        2,
+        1,
+        Options.new().with_alg(.Convolution(.Box)).with_alpha(false),
+    )?
+    let want: Vec<u8> = [50, 228]
+    assert_bytes_eq(dst.view_of(), want.view_of())
+}
+
+test "9 bilinear midpoints" {
+    let src: Vec<u8> = [0, 200]
+    let dst = resize_tight(
+        src.view_of(),
+        2,
+        1,
+        .U8,
+        4,
+        1,
+        Options.new().with_alg(.Convolution(.Bilinear)).with_alpha(false),
+    )?
+    let want: Vec<u8> = [0, 50, 150, 200]
+    assert_bytes_eq(dst.view_of(), want.view_of())
+}
+
+test "10 step edge sanity across filters" {
+    let src: Vec<u8> = [0, 0, 0, 0, 255, 255, 255, 255]
+    let filters: Vec<FilterType> = [.Lanczos3, .CatmullRom, .Mitchell, .Hamming]
+    for i in 0..filters.len() {
+        let opts = Options.new().with_alg(.Convolution(filters[i])).with_alpha(false)
+        let dst = resize_tight(src.view_of(), 8, 1, .U8, 16, 1, opts)?
+        assert dst[0] == 0
+        assert dst[15] == 255
+        assert dst[2] == 0
+        assert dst[13] == 255
+        assert dst[7] < dst[8]
+        assert dst[7] <= 210 && dst[8] >= 45
+    }
+}
+
+test "11 non uniform 2d gradient asymmetric and single axis paths" {
+    let sw: u32 = 7
+    let sh: u32 = 5
+    let src = Vec.with_capacity<u8>((sw * sh).to_u64())
+    for y in 0..sh {
+        for x in 0..sw {
+            let v = (x * 25 + y * 20).to_u8()
+            src.push(v)
+        }
+    }
+    let opts = Options.new().with_alg(.Convolution(.Bilinear)).with_alpha(false)
+    // Both axes upscale/downscale asymmetric (7x5 -> 11x3).
+    let both = resize_tight(src.view_of(), sw, sh, .U8, 11, 3, opts)?
+    assert both.len() == 33
+    assert both[0] <= both[10]
+    assert both[0] <= both[22]
+
+    // Reverse both axes (11x3 -> 7x5).
+    let rev = resize_tight(both.view_of(), 11, 3, .U8, 7, 5, opts)?
+    assert rev.len() == 35
+    assert rev[0] < rev[34]
+
+    // Vertical-only (7x5 -> 7x9): top-left stays smaller than bottom-left.
+    let v_only = resize_tight(src.view_of(), sw, sh, .U8, 7, 9, opts)?
+    assert v_only.len() == 63
+    assert v_only[0] == 0
+    assert v_only[8 * 7] == 80
+
+    // Horizontal-only (7x5 -> 13x5): each row strictly monotonic.
+    let h_only = resize_tight(src.view_of(), sw, sh, .U8, 13, 5, opts)?
+    assert h_only.len() == 65
+    for y in 0..5 {
+        let base = y * 13
+        assert h_only[base] < h_only[base + 12]
+    }
+}
+
+test "12 alpha premultiplication u8x4 u8x2 u16x4" {
+    // Constant (200, 0, 0, 128) survives resize.
+    let pat: Vec<u8> = [200, 0, 0, 128]
+    let src = repeat_pattern(pat.view_of(), 16)
+    let opts_l3 = Options.new().with_alg(.Convolution(.Lanczos3)).with_alpha(true)
+    let dst = resize_tight(src.view_of(), 4, 4, .U8x4, 3, 3, opts_l3)?
+    for i in 0..9 {
+        let o = i * 4
+        assert abs_diff_u8(dst[o], 200) <= 1
+        assert dst[o + 1] == 0
+        assert dst[o + 2] == 0
+        assert dst[o + 3] == 128
+    }
+
+    // Transparent red + opaque blue Box 2->1 leaks no red.
+    let pair: Vec<u8> = [255, 0, 0, 0, 0, 0, 255, 255]
+    let opts_box = Options.new().with_alg(.Convolution(.Box)).with_alpha(true)
+    let merged = resize_tight(pair.view_of(), 2, 1, .U8x4, 1, 1, opts_box)?
+    assert merged[0] == 0
+    assert merged[2] >= 254
+    assert abs_diff_u8(merged[3], 128) <= 1
+
+    // U8x2 alpha path: transparent 255 + opaque 100 -> 100 (no bleed from transparent pixel).
+    let pair_la: Vec<u8> = [255, 0, 100, 255]
+    let merged_la = resize_tight(pair_la.view_of(), 2, 1, .U8x2, 1, 1, opts_box)?
+    assert abs_diff_u8(merged_la[0], 100) <= 1
+    assert abs_diff_u8(merged_la[1], 128) <= 1
+
+    // U16x4 alpha path: transparent red + opaque blue Box 2->1 leaks no red.
+    let pair16 = Vec.with_capacity<u8>(16)
+    push_u16_le(mut pair16, 65535)
+    push_u16_le(mut pair16, 0)
+    push_u16_le(mut pair16, 0)
+    push_u16_le(mut pair16, 0)
+    push_u16_le(mut pair16, 0)
+    push_u16_le(mut pair16, 0)
+    push_u16_le(mut pair16, 60000)
+    push_u16_le(mut pair16, 65535)
+    let merged16 = resize_tight(pair16.view_of(), 2, 1, .U16x4, 1, 1, opts_box)?
+    assert get_u16_le(merged16.view_of(), 0) == 0
+    assert abs_diff_u16(get_u16_le(merged16.view_of(), 4), 60000) <= 2
+    assert abs_diff_u16(get_u16_le(merged16.view_of(), 6), 32768) <= 1
+}
+
+test "13 u16x3 constant roundtrip and u16 gradient" {
+    let src = Vec.with_capacity<u8>(16 * 6)
+    for _ in 0..16 {
+        push_u16_le(mut src, 1000)
+        push_u16_le(mut src, 40000)
+        push_u16_le(mut src, 65535)
+    }
+    let want = Vec.with_capacity<u8>(4 * 6)
+    for _ in 0..4 {
+        push_u16_le(mut want, 1000)
+        push_u16_le(mut want, 40000)
+        push_u16_le(mut want, 65535)
+    }
+    let opts = Options.new().with_alg(.Convolution(.Lanczos3)).with_alpha(false)
+    let dst = resize_tight(src.view_of(), 4, 4, .U16x3, 2, 2, opts)?
+    assert_bytes_eq(dst.view_of(), want.view_of())
+
+    // U16 gradient upscale and downscale.
+    let grad = Vec.with_capacity<u8>(4 * 2)
+    push_u16_le(mut grad, 0)
+    push_u16_le(mut grad, 20000)
+    push_u16_le(mut grad, 40000)
+    push_u16_le(mut grad, 60000)
+    let bi = Options.new().with_alg(.Convolution(.Bilinear)).with_alpha(false)
+    let up = resize_tight(grad.view_of(), 4, 1, .U16, 8, 1, bi)?
+    assert up.len() == 16
+    assert get_u16_le(up.view_of(), 0) == 0
+    assert get_u16_le(up.view_of(), 14) == 60000
+    let down = resize_tight(up.view_of(), 8, 1, .U16, 2, 1, bi)?
+    assert get_u16_le(down.view_of(), 0) < get_u16_le(down.view_of(), 2)
+}
+
+test "14 strided padding untouched across all paths and invalid stride rejected" {
+    let bad = try { ImageSpec.strided(4, 2, 11, .U8x3)? }
+    assert bad is .Err(.InvalidStride { stride: 11, min_row_bytes: 12 })
+
+    let src_tight = Vec.with_capacity<u8>(4 * 4 * 4)
+    for y in 0..4 {
+        for x in 0..4 {
+            src_tight.push((x * 50).to_u8())
+            src_tight.push((y * 50).to_u8())
+            src_tight.push(((x + y) * 30).to_u8())
+            src_tight.push(128)
+        }
+    }
+    let s_stride: u64 = 24
+    let src_strided = fill_strided(src_tight.view_of(), 16, s_stride, 4, 0xAA)
+    let s_spec = ImageSpec.strided(4, 4, s_stride, .U8x4)?
+
+    // Check identity, nearest, vertical-only, horizontal-only, both-axes, and alpha paths.
+    let dws: Vec<u32> = [4, 2, 4, 6, 3, 3]
+    let dhs: Vec<u32> = [4, 2, 2, 4, 2, 2]
+    let algs: Vec<Alg> = [
+        .Convolution(.Lanczos3),
+        .Nearest,
+        .Convolution(.Bilinear),
+        .Convolution(.Bilinear),
+        .Convolution(.CatmullRom),
+        .Convolution(.Box),
+    ]
+    let alphas: Vec<bool> = [false, false, false, false, false, true]
+    for i in 0..6 {
+        let dw = dws[i]
+        let dh = dhs[i]
+        let d_rb = dw.to_u64() * 4
+        let d_stride = d_rb + 9
+        let opts = Options.new().with_alg(algs[i]).with_alpha(alphas[i])
+        let r = Resizer.new()
+        let d_spec = ImageSpec.strided(dw, dh, d_stride, .U8x4)?
+        let d_strided = Vec.filled<u8>(dh.to_u64() * d_stride, 0x55)
+        r.resize(src_strided.view_of(), s_spec, mut d_strided.view_of_mut(), d_spec, opts)?
+        assert_padding_untouched(d_strided.view_of(), d_rb, d_stride, dh, 0x55)
+        let ref_out = resize_tight(src_tight.view_of(), 4, 4, .U8x4, dw, dh, opts)?
+        assert_bytes_eq(extract_strided(d_strided.view_of(), d_rb, d_stride, dh).view_of(), ref_out.view_of())
+    }
+}
+
+test "15 yuv420p and nv12 resize chroma not premultiplied and odd rejected" {
+    let odd_w = try { Yuv420Spec.tight(5, 4, .Yuv420p)? }
+    assert odd_w is .Err(.OddYuvDimensions { width: 5, height: 4 })
+    let odd_h = try { Yuv420Spec.tight(4, 5, .Nv12)? }
+    assert odd_h is .Err(.OddYuvDimensions { width: 4, height: 5 })
+    let odd_both = try { Yuv420Spec.tight(3, 3, .Yuv420p)? }
+    assert odd_both is .Err(.OddYuvDimensions { width: 3, height: 3 })
+
+    // Invalid stride for NV12 (must be >= width, not width/2).
+    let nv12_bad_stride = try { Yuv420Spec.strided(4, 4, 4, 2, .Nv12)? }
+    assert nv12_bad_stride is .Err(.InvalidStride { stride: 2, min_row_bytes: 4 })
+
+    // YUV420p identity + upscale + downscale + strided with use_alpha = true.
+    let s420 = Yuv420Spec.strided(4, 4, 8, 5, .Yuv420p)?
+    let d420 = Yuv420Spec.strided(6, 6, 10, 7, .Yuv420p)?
+    let sy = fill_strided(Vec.filled<u8>(16, 120).view_of(), 4, 8, 4, 0xAA)
+    let su = fill_strided(Vec.filled<u8>(4, 200).view_of(), 2, 5, 2, 0xAA)
+    let sv = fill_strided(Vec.filled<u8>(4, 50).view_of(), 2, 5, 2, 0xAA)
+    let dy = Vec.filled<u8>(6 * 10, 0x55)
+    let du = Vec.filled<u8>(3 * 7, 0x55)
+    let dv = Vec.filled<u8>(3 * 7, 0x55)
+    let opts = Options.new().with_alg(.Convolution(.Bilinear)).with_alpha(true)
+    let r = Resizer.new()
+    r.resize_yuv420p(
+        sy.view_of(), su.view_of(), sv.view_of(), s420,
+        mut dy.view_of_mut(), mut du.view_of_mut(), mut dv.view_of_mut(), d420, opts,
+    )?
+    assert_padding_untouched(dy.view_of(), 6, 10, 6, 0x55)
+    assert_padding_untouched(du.view_of(), 3, 7, 3, 0x55)
+    assert_padding_untouched(dv.view_of(), 3, 7, 3, 0x55)
+    assert_bytes_eq(extract_strided(dy.view_of(), 6, 10, 6).view_of(), Vec.filled<u8>(36, 120).view_of())
+    assert_bytes_eq(extract_strided(du.view_of(), 3, 7, 3).view_of(), Vec.filled<u8>(9, 200).view_of())
+    assert_bytes_eq(extract_strided(dv.view_of(), 3, 7, 3).view_of(), Vec.filled<u8>(9, 50).view_of())
+
+    // NV12: chroma pair (200, 0) + (0, 255) Box 2x1->1x1 MUST NOT premultiply U by V=0!
+    let snv = Yuv420Spec.tight(4, 2, .Nv12)?
+    let dnv = Yuv420Spec.tight(2, 2, .Nv12)?
+    let n_sy = Vec.filled<u8>(8, 100)
+    let n_suv: Vec<u8> = [200, 0, 0, 255]
+    let n_dy = Vec.filled<u8>(4, 0x55)
+    let n_duv = Vec.filled<u8>(2, 0x55)
+    let box_alpha = Options.new().with_alg(.Convolution(.Box)).with_alpha(true)
+    r.resize_nv12(
+        n_sy.view_of(), n_suv.view_of(), snv,
+        mut n_dy.view_of_mut(), mut n_duv.view_of_mut(), dnv, box_alpha,
+    )?
+    // Without premultiplication, U averages (200 + 0) / 2 = 100 (premultiplying by V=0 would give 0!).
+    assert n_duv[0] == 100
+    assert abs_diff_u8(n_duv[1], 128) <= 1
+
+    // Layout mismatch rejected.
+    let mismatch = try {
+        r.resize_nv12(
+            sy.view_of(), su.view_of(), s420,
+            mut n_dy.view_of_mut(), mut n_duv.view_of_mut(), dnv, opts,
+        )?
+    }
+    assert mismatch is .Err(.PixelTypeMismatch { source: .U8, destination: .U8x2 })
+
+    // Combined YUV preflight rejects before modifying any destination plane.
+    let cap_dy = Vec.filled<u8>(6 * 10, 0x55)
+    let cap_du = Vec.filled<u8>(3 * 7, 0x55)
+    let cap_dv = Vec.filled<u8>(3 * 7, 0x55)
+    let tiny_yuv = opts.with_max_bytes(16)?
+    let e_yuv = try {
+        r.resize_yuv420p(
+            sy.view_of(), su.view_of(), sv.view_of(), s420,
+            mut cap_dy.view_of_mut(), mut cap_du.view_of_mut(), mut cap_dv.view_of_mut(), d420, tiny_yuv,
+        )?
+    }
+    assert e_yuv is .Err(.MemoryLimitExceeded { .. })
+    assert cap_dy[0] == 0x55 && cap_du[0] == 0x55 && cap_dv[0] == 0x55
+
+    // Short chroma dst fails atomically without modifying dst_y (YUV420p).
+    let atomic_dy = Vec.filled<u8>(6 * 10, 0x55)
+    let short_du = Vec.zeroed_u8(0)
+    let atomic_dv = Vec.filled<u8>(3 * 7, 0x55)
+    let e_short_u = try {
+        r.resize_yuv420p(
+            sy.view_of(), su.view_of(), sv.view_of(), s420,
+            mut atomic_dy.view_of_mut(), mut short_du.view_of_mut(), mut atomic_dv.view_of_mut(), d420, opts,
+        )?
+    }
+    assert e_short_u is .Err(.BufferTooSmall { .. })
+    assert atomic_dy[0] == 0x55
+
+    // Short chroma dst fails atomically without modifying dst_y (NV12).
+    let atomic_nv_dy = Vec.filled<u8>(4, 0x55)
+    let short_nv_duv = Vec.zeroed_u8(0)
+    let e_short_uv = try {
+        r.resize_nv12(
+            n_sy.view_of(), n_suv.view_of(), snv,
+            mut atomic_nv_dy.view_of_mut(), mut short_nv_duv.view_of_mut(), dnv, box_alpha,
+        )?
+    }
+    assert e_short_uv is .Err(.BufferTooSmall { .. })
+    assert atomic_nv_dy[0] == 0x55
+
+    // YUV420p charges max(y_tables, uv_tables) so 100000x2 -> 99998x2 fits under 6 MiB.
+    let s_wide = Yuv420Spec.tight(100000, 2, .Yuv420p)?
+    let d_wide = Yuv420Spec.tight(99998, 2, .Yuv420p)?
+    let w_sy = Vec.filled<u8>(s_wide.y_bytes(), 120)
+    let w_su = Vec.filled<u8>(s_wide.chroma_bytes(), 100)
+    let w_sv = Vec.filled<u8>(s_wide.chroma_bytes(), 140)
+    let w_dy = Vec.zeroed_u8(d_wide.y_bytes())
+    let w_du = Vec.zeroed_u8(d_wide.chroma_bytes())
+    let w_dv = Vec.zeroed_u8(d_wide.chroma_bytes())
+    let wide_opts = Options.new().with_alg(.Convolution(.Lanczos3)).with_max_bytes(6 * 1024 * 1024)?
+    r.resize_yuv420p(
+        w_sy.view_of(), w_su.view_of(), w_sv.view_of(), s_wide,
+        mut w_dy.view_of_mut(), mut w_du.view_of_mut(), mut w_dv.view_of_mut(), d_wide, wide_opts,
+    )?
+    assert w_dy[0] == 120 && w_du[0] == 100 && w_dv[0] == 140
+}
+
+test "16 512 mib cap rejections and scratch stays empty" {
+    let default_opts = Options.new()
+    // 16384x16384 U8x4 (1 GiB src + 1 GiB dst) rejected pre-allocation.
+    let s1 = ImageSpec.tight(16384, 16384, .U8x4)?
+    let e1 = try { preflight_peak_bytes(s1, s1, default_opts)? }
+    assert e1 is .Err(.MemoryLimitExceeded { .. })
+
+    // 8192x8192 -> 4096x4096 U8x4 with alpha (~704 MiB) rejected.
+    let s2 = ImageSpec.tight(8192, 8192, .U8x4)?
+    let d2 = ImageSpec.tight(4096, 4096, .U8x4)?
+    let e2 = try { preflight_peak_bytes(s2, d2, default_opts.with_alpha(true))? }
+    assert e2 is .Err(.MemoryLimitExceeded { .. })
+
+    // Huge table-only 10_000_000x1 -> 9_999_999x1 U8 Lanczos3 (~540 MB) rejected.
+    let s3 = ImageSpec.tight(10000000, 1, .U8)?
+    let d3 = ImageSpec.tight(9999999, 1, .U8)?
+    let e3 = try { preflight_peak_bytes(s3, d3, default_opts)? }
+    assert e3 is .Err(.MemoryLimitExceeded { .. })
+
+    // 131072x1 U8 -> 1x1 U8 Box fits comfortably (~1.6 MiB << 512 MiB).
+    let s_box = ImageSpec.tight(131072, 1, .U8)?
+    let d_box = ImageSpec.tight(1, 1, .U8)?
+    let p_box = preflight_peak_bytes(s_box, d_box, default_opts.with_alg(.Convolution(.Box)))?
+    assert p_box < 2 * 1024 * 1024
+
+    // 4K RGBA -> 8K RGBA fits comfortably (~222 MiB << 512 MiB).
+    let s4k = ImageSpec.tight(3840, 2160, .U8x4)?
+    let d8k = ImageSpec.tight(7680, 4320, .U8x4)?
+    let p4k = preflight_peak_bytes(s4k, d8k, default_opts)?
+    assert p4k < MAX_RESIZE_BYTES
+
+    // Custom cap rejection leaves scratch_capacity() == 0.
+    let tiny_opts = default_opts.with_max_bytes(64)?
+    let r = Resizer.new()
+    let s_small = ImageSpec.tight(8, 8, .U8x4)?
+    let d_small = ImageSpec.tight(4, 4, .U8x4)?
+    let src_small = Vec.zeroed_u8(256)
+    let dst_small = Vec.zeroed_u8(64)
+    let e_tiny = try { r.resize(src_small.view_of(), s_small, mut dst_small.view_of_mut(), d_small, tiny_opts)? }
+    assert e_tiny is .Err(.MemoryLimitExceeded { .. })
+    assert r.scratch_capacity() == 0
+
+    // InvalidBudget for 0 and > i64.MAX.
+    let b0 = try { default_opts.with_max_bytes(0)? }
+    assert b0 is .Err(.InvalidBudget { limit: 0 })
+    let b_hi = try { default_opts.with_max_bytes(std.i64.MAX.to_u64() + 1)? }
+    assert b_hi is .Err(.InvalidBudget { .. })
+}
+
+test "17 bounds validation errors and pixel type metadata" {
+    assert PixelType.U8.size() == 1
+    assert PixelType.U8x2.size() == 2
+    assert PixelType.U8x3.size() == 3
+    assert PixelType.U8x4.size() == 4
+    assert PixelType.U16.size() == 2
+    assert PixelType.U16x2.size() == 4
+    assert PixelType.U16x3.size() == 6
+    assert PixelType.U16x4.size() == 8
+    assert PixelType.U8.channels() == 1
+    assert PixelType.U8x2.channels() == 2
+    assert PixelType.U8x3.channels() == 3
+    assert PixelType.U8x4.channels() == 4
+    assert PixelType.U16.channels() == 1
+    assert PixelType.U16x2.channels() == 2
+    assert PixelType.U16x3.channels() == 3
+    assert PixelType.U16x4.channels() == 4
+    assert !PixelType.U8.has_alpha()
+    assert PixelType.U8x2.has_alpha()
+    assert !PixelType.U8x3.has_alpha()
+    assert PixelType.U8x4.has_alpha()
+    assert !PixelType.U16.has_alpha()
+    assert PixelType.U16x2.has_alpha()
+    assert !PixelType.U16x3.has_alpha()
+    assert PixelType.U16x4.has_alpha()
+
+    let z = try { ImageSpec.tight(0, 4, .U8)? }
+    assert z is .Err(.ZeroDimension { width: 0, height: 4 })
+
+    let ov = try { checked_strided_bytes(2, 3, std.i64.MAX.to_u64(), .U8)? }
+    assert ov is .Err(.DimensionOverflow { width: 2, height: 3 })
+
+    let r = Resizer.new()
+    let s = ImageSpec.tight(4, 4, .U8)?
+    let d = ImageSpec.tight(2, 2, .U8)?
+    let short_src = Vec.zeroed_u8(10)
+    let ok_dst = Vec.zeroed_u8(4)
+    let e_src = try { r.resize(short_src.view_of(), s, mut ok_dst.view_of_mut(), d, Options.new())? }
+    assert e_src is .Err(.BufferTooSmall { expected: 16, actual: 10 })
+
+    let ok_src = Vec.zeroed_u8(16)
+    let short_dst = Vec.zeroed_u8(3)
+    let e_dst = try { r.resize(ok_src.view_of(), s, mut short_dst.view_of_mut(), d, Options.new())? }
+    assert e_dst is .Err(.BufferTooSmall { expected: 4, actual: 3 })
+
+    let d_rgb = ImageSpec.tight(2, 2, .U8x3)?
+    let ok_rgb = Vec.zeroed_u8(12)
+    let e_pt = try { r.resize(ok_src.view_of(), s, mut ok_rgb.view_of_mut(), d_rgb, Options.new())? }
+    assert e_pt is .Err(.PixelTypeMismatch { source: .U8, destination: .U8x3 })
+}
+
+test "18 reset internal buffers releases retained capacity" {
+    let r = Resizer.new()
+    let s = ImageSpec.tight(4, 4, .U8x4)?
+    let d = ImageSpec.tight(2, 2, .U8x4)?
+    let src = Vec.zeroed_u8(64)
+    let dst = Vec.zeroed_u8(16)
+    let opts = Options.new().with_alpha(true)
+    r.resize(src.view_of(), s, mut dst.view_of_mut(), d, opts)?
+    assert r.scratch_capacity() > 0
+    r.reset_internal_buffers()
+    assert r.scratch_capacity() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_identity_zero_alloc(mut r: Resizer, src: [u8], s: ImageSpec, mut dst: [u8], d: ImageSpec, options: Options) fails { Error } {
+    r.resize(src, s, mut dst, d, options)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_nearest_zero_alloc(mut r: Resizer, src: [u8], s: ImageSpec, mut dst: [u8], d: ImageSpec, options: Options) fails { Error } {
+    r.resize(src, s, mut dst, d, options)?
+}
+
+test "19 repeated identity nearest and steady state reuse allocate nothing" {
+    let r = Resizer.new()
+    let s = ImageSpec.tight(8, 8, .U8x4)?
+    let d_near = ImageSpec.tight(4, 4, .U8x4)?
+    let src = Vec.zeroed_u8(256)
+    let dst_id = Vec.zeroed_u8(256)
+    let dst_near = Vec.zeroed_u8(64)
+    let opts_id = Options.new()
+    let opts_near = Options.new().with_alg(.Nearest)
+
+    run_identity_zero_alloc(mut r, src.view_of(), s, mut dst_id.view_of_mut(), s, opts_id)?
+    run_nearest_zero_alloc(mut r, src.view_of(), s, mut dst_near.view_of_mut(), d_near, opts_near)?
+
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..4 {
+        r.resize(src.view_of(), s, mut dst_id.view_of_mut(), s, opts_id)?
+        r.resize(src.view_of(), s, mut dst_near.view_of_mut(), d_near, opts_near)?
+    }
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert r.scratch_capacity() == 0
+
+    // Steady-state convolution reuse keeps scratch_capacity() flat.
+    let opts_conv = Options.new().with_alpha(true)
+    r.resize(src.view_of(), s, mut dst_near.view_of_mut(), d_near, opts_conv)?
+    let cap_first = r.scratch_capacity()
+    assert cap_first > 0
+    r.resize(src.view_of(), s, mut dst_near.view_of_mut(), d_near, opts_conv)?
+    assert r.scratch_capacity() == cap_first
+}
+
+test "oversized retained scratch is released when a smaller resize runs under a tight budget" {
+    let s_big = ImageSpec.tight(64, 64, .U8x4)?
+    let d_big = ImageSpec.tight(32, 32, .U8x4)?
+    let src_big = Vec.zeroed_u8(s_big.required_bytes())
+    let dst_big = Vec.zeroed_u8(d_big.required_bytes())
+    let s_sm = ImageSpec.tight(4, 4, .U8x4)?
+    let d_sm = ImageSpec.tight(2, 2, .U8x4)?
+    let src_sm = Vec.zeroed_u8(64)
+    let dst_id = Vec.zeroed_u8(64)
+    let dst_sm = Vec.zeroed_u8(16)
+    let big_opts = Options.new().with_alpha(true)
+
+    // Convolution trims oversized retained scratch before allocating tables.
+    let r_conv = Resizer.new()
+    r_conv.resize(src_big.view_of(), s_big, mut dst_big.view_of_mut(), d_big, big_opts)?
+    let big_cap = r_conv.scratch_capacity()
+    assert big_cap >= s_big.required_bytes() + 64 * 32 * 4
+    let tight_conv = Options.new().with_alg(.Convolution(.Box)).with_max_bytes(4096)?
+    r_conv.resize(src_sm.view_of(), s_sm, mut dst_sm.view_of_mut(), d_sm, tight_conv)?
+    assert r_conv.scratch_capacity() < big_cap
+    assert r_conv.scratch_capacity() <= 4096
+
+    // Identity trims oversized retained scratch under a tight budget.
+    let r_id = Resizer.new()
+    r_id.resize(src_big.view_of(), s_big, mut dst_big.view_of_mut(), d_big, big_opts)?
+    assert r_id.scratch_capacity() >= big_cap
+    let tight_small = Options.new().with_max_bytes(256)?
+    r_id.resize(src_sm.view_of(), s_sm, mut dst_id.view_of_mut(), s_sm, tight_small)?
+    assert r_id.scratch_capacity() == 0
+
+    // Nearest trims oversized retained scratch under a tight budget.
+    let r_near = Resizer.new()
+    r_near.resize(src_big.view_of(), s_big, mut dst_big.view_of_mut(), d_big, big_opts)?
+    assert r_near.scratch_capacity() >= big_cap
+    let tight_near = Options.new().with_alg(.Nearest).with_max_bytes(256)?
+    r_near.resize(src_sm.view_of(), s_sm, mut dst_sm.view_of_mut(), d_sm, tight_near)?
+    assert r_near.scratch_capacity() == 0
+}
+
+test "20 wide arithmetic handles u32 max without overflow" {
+    let m = std.u32.MAX
+    assert box_weight(m, m, m, m) == 1.0
+    assert box_weight(0, 0, m, m) == 1.0
+    assert box_weight(0, m - 1, m, m) == 0.0
+    assert box_weight(m - 1, m - 1, m, m) == 1.0
+    assert box_weight(0, 1, 2, m) == 1.0
+
+    assert nearest_index(m - 1, m, m) == (m - 1).to_u64()
+    assert nearest_index(0, m, m) == 0
+    assert nearest_index(m, 10, m) == 9
+    assert nearest_index(m, m, 1) == (m - 1).to_u64()
+    assert nearest_index(1, m, 2) == 3221225471
+}
