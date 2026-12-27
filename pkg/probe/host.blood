@@ -1,0 +1,380 @@
+namespace fastconv.probe
+
+// Pure parsers and effect-typed host probe for CPU count, RAM (`/proc/meminfo`),
+// hostname, and validated `BLOOD_THREADS` overrides. Zero silent fallback defaults:
+// missing or invalid host topology files return explicit `Error` variants.
+
+/// Parsed CPU topology fields extracted from Linux `/proc/cpuinfo`.
+@derive(Eq)
+pub struct CpuInfoParsed {
+    pub logical_cpus: u32
+    pub physical_cores: Option<u32>
+    pub model_name: Option<str>
+}
+
+/// Parsed memory counters extracted from Linux `/proc/meminfo` (in bytes).
+@derive(Copy, Eq)
+pub struct MemInfoParsed {
+    pub total_bytes: u64
+    pub available_bytes: Option<u64>
+}
+
+/// Validated host capability summary used to construct a `ResourceBudget`.
+@derive(Eq)
+pub struct HostInfo {
+    pub logical_cpus: u32
+    pub physical_cores: Option<u32>
+    pub model_name: Option<str>
+    pub total_ram_bytes: u64
+    pub available_ram_bytes: Option<u64>
+    pub hostname: Option<str>
+    pub threads_override: Option<u32>
+    pub recommended_budget: fastconv.domain.ResourceBudget
+}
+
+/// Upper bound on logical CPU entries accepted from `/proc/cpuinfo`.
+pub const MAX_LOGICAL_CPUS: u64 = 65535
+
+priv const PROC_CPUINFO_PATH: str = "/proc/cpuinfo"
+priv const PROC_MEMINFO_PATH: str = "/proc/meminfo"
+priv const THREADS_ENV_NAME: str = "BLOOD_THREADS"
+priv const MAX_U32_U64_HOST: u64 = 4294967295
+
+/// Parse a strict non-empty ASCII decimal `u64` with checked overflow.
+priv fn parse_ascii_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let mul10 = match checked_mul_u64(val, 10) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        val = match checked_add_u64(mul10, (b - '0').to_u64()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    }
+    .Some(val)
+}
+
+/// Split `line` once at the first `:` byte, returning `(trimmed_key, trimmed_value)`.
+priv fn split_colon_kv(line: str) -> Option<(str, str)> {
+    let idx = line.find(":") catch { std.NotFound { .. } => return .None }
+    let key = line[0..idx].trim()
+    let value = line[(idx + 1)..line.len()].trim()
+    .Some((key, value))
+}
+
+/// Count unique sorted entries in a `Vec<u64>` without pulling in `std.sys.Random`.
+priv fn count_unique_u64(mut values: Vec<u64>) -> u64 {
+    if values.is_empty() {
+        return 0
+    }
+    values.sort()
+    let count: u64 = 1
+    let prev = values[0]
+    for i in 1u64..values.len() {
+        let cur = values[i]
+        if cur != prev {
+            count += 1
+            prev = cur
+        }
+    }
+    count
+}
+
+/// Parse Linux `/proc/cpuinfo` into unique logical CPU count, optional physical core
+/// count (clamped to `<= logical_cpus`), and optional model name.
+///
+/// Duplicate `processor` entries are deduplicated so malformed text cannot inflate
+/// the reported CPU count; zero or non-numeric entries fail `Error.InvalidHostInfo`.
+pub fn parse_cpuinfo(text: str) -> CpuInfoParsed fails { Error } {
+    let processor_ids: Vec<u64> = []
+    let core_keys: Vec<u64> = []
+    let max_cpu_cores: Option<u64> = .None
+    let model_name: Option<str> = .None
+    let hardware: Option<str> = .None
+    let processor_label: Option<str> = .None
+    let cur_phys: Option<u64> = .None
+    let cur_core: Option<u64> = .None
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            if cur_phys is .Some(p) && cur_core is .Some(c) {
+                if p <= MAX_U32_U64_HOST && c <= MAX_U32_U64_HOST {
+                    core_keys.push((p << 32) | c)
+                }
+            }
+            cur_phys = .None
+            cur_core = .None
+            continue
+        }
+        let .Some((key, value)) = split_colon_kv(line) else {
+            continue
+        }
+        if key == "processor" {
+            if cur_phys is .Some(p) && cur_core is .Some(c) {
+                if p <= MAX_U32_U64_HOST && c <= MAX_U32_U64_HOST {
+                    core_keys.push((p << 32) | c)
+                }
+            }
+            cur_phys = .None
+            cur_core = .None
+            let .Some(pid) = parse_ascii_u64(value) else {
+                fail .InvalidHostInfo { reason: "invalid processor id '$value' in /proc/cpuinfo" }
+            }
+            processor_ids.push(pid)
+        } else if key == "model name" && model_name.is_none() && !value.is_empty() {
+            model_name = .Some(value.clone())
+        } else if key == "Hardware" && hardware.is_none() && !value.is_empty() {
+            hardware = .Some(value.clone())
+        } else if key == "Processor" && processor_label.is_none() && !value.is_empty() {
+            processor_label = .Some(value.clone())
+        } else if key == "physical id" {
+            let .Some(p) = parse_ascii_u64(value) else {
+                fail .InvalidHostInfo { reason: "invalid physical id '$value' in /proc/cpuinfo" }
+            }
+            cur_phys = .Some(p)
+        } else if key == "core id" {
+            let .Some(c) = parse_ascii_u64(value) else {
+                fail .InvalidHostInfo { reason: "invalid core id '$value' in /proc/cpuinfo" }
+            }
+            cur_core = .Some(c)
+        } else if key == "cpu cores" {
+            let .Some(cnt) = parse_ascii_u64(value) else {
+                fail .InvalidHostInfo { reason: "invalid cpu cores '$value' in /proc/cpuinfo" }
+            }
+            if cnt == 0 {
+                fail .InvalidHostInfo { reason: "cpu cores must be >= 1 in /proc/cpuinfo" }
+            }
+            max_cpu_cores = match max_cpu_cores {
+                .Some(prev) => .Some(if cnt > prev { cnt } else { prev }),
+                .None => .Some(cnt),
+            }
+        }
+    }
+    if cur_phys is .Some(p) && cur_core is .Some(c) {
+        if p <= MAX_U32_U64_HOST && c <= MAX_U32_U64_HOST {
+            core_keys.push((p << 32) | c)
+        }
+    }
+    let logical_u64 = count_unique_u64(mut processor_ids)
+    if logical_u64 == 0 {
+        fail .InvalidHostInfo { reason: "no logical processors found in /proc/cpuinfo" }
+    }
+    if logical_u64 > MAX_LOGICAL_CPUS {
+        fail .InvalidHostInfo { reason: "logical processor count exceeds $MAX_LOGICAL_CPUS" }
+    }
+    let logical_cpus = logical_u64.to_u32()
+    let unique_cores = count_unique_u64(mut core_keys)
+    let raw_physical: Option<u64> = if unique_cores > 0 {
+        .Some(unique_cores)
+    } else {
+        max_cpu_cores
+    }
+    let physical_cores: Option<u32> = match raw_physical {
+        .Some(raw) => {
+            let clamped = if raw > logical_u64 { logical_u64 } else { raw }
+            if clamped > 0 { .Some(clamped.to_u32()) } else { .None }
+        },
+        .None => .None,
+    }
+    let resolved_model: Option<str> = match model_name {
+        .Some(m) => .Some(m),
+        .None => match hardware {
+            .Some(h) => .Some(h),
+            .None => processor_label,
+        },
+    }
+    CpuInfoParsed {
+        logical_cpus: logical_cpus,
+        physical_cores: physical_cores,
+        model_name: resolved_model,
+    }
+}
+
+/// Split an ASCII line value into non-empty whitespace-delimited tokens.
+priv fn split_ws_tokens(value: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = value.len()
+    let i: u64 = 0
+    while (i < n) {
+        while (i < n && (value.byte(i) == ' ' || value.byte(i) == '\t')) {
+            i += 1
+        }
+        let start = i
+        while (i < n && value.byte(i) != ' ' && value.byte(i) != '\t') {
+            i += 1
+        }
+        if i > start {
+            tokens.push(value[start..i].clone())
+        }
+    }
+    tokens
+}
+
+/// Parse a `/proc/meminfo` size value expecting `<decimal> kB` with checked `u64` scaling.
+priv fn parse_meminfo_kb_bytes(field: str, value: str) -> u64 fails { Error } {
+    let tokens = split_ws_tokens(value)
+    if tokens.len() != 2 || tokens[1] != "kB" {
+        fail .InvalidHostInfo { reason: "$field must use '<number> kB' format, got '$value'" }
+    }
+    let .Some(kb) = parse_ascii_u64(tokens[0]) else {
+        fail .InvalidHostInfo { reason: "invalid $field numeric value '${tokens[0]}'" }
+    }
+    let bytes = std.u64.checked_mul(kb, 1024u64) catch {
+        std.Overflow => fail .InvalidHostInfo { reason: "$field byte count overflows u64" },
+    }
+    bytes
+}
+
+/// Parse Linux `/proc/meminfo` for required `MemTotal` and optional `MemAvailable`.
+/// Strictly validates the `kB` unit and rejects duplicates, zero `MemTotal`, overflow,
+/// and `MemAvailable > MemTotal`.
+pub fn parse_meminfo(text: str) -> MemInfoParsed fails { Error } {
+    let total_opt: Option<u64> = .None
+    let avail_opt: Option<u64> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let .Some((key, value)) = split_colon_kv(line) else {
+            continue
+        }
+        if key == "MemTotal" {
+            if total_opt.is_some() {
+                fail .InvalidHostInfo { reason: "duplicate MemTotal entry in /proc/meminfo" }
+            }
+            let bytes = parse_meminfo_kb_bytes("MemTotal", value)?
+            if bytes == 0 {
+                fail .InvalidHostInfo { reason: "MemTotal must be greater than zero" }
+            }
+            total_opt = .Some(bytes)
+        } else if key == "MemAvailable" {
+            if avail_opt.is_some() {
+                fail .InvalidHostInfo { reason: "duplicate MemAvailable entry in /proc/meminfo" }
+            }
+            let bytes = parse_meminfo_kb_bytes("MemAvailable", value)?
+            avail_opt = .Some(bytes)
+        }
+    }
+    let .Some(total_bytes) = total_opt else {
+        fail .InvalidHostInfo { reason: "missing MemTotal in /proc/meminfo" }
+    }
+    if avail_opt is .Some(avail) && avail > total_bytes {
+        fail .InvalidHostInfo { reason: "MemAvailable ($avail) exceeds MemTotal ($total_bytes)" }
+    }
+    MemInfoParsed {
+        total_bytes: total_bytes,
+        available_bytes: avail_opt,
+    }
+}
+
+/// Strictly validate a `BLOOD_THREADS` environment override in `1..=MAX_WORKERS`.
+pub fn parse_threads_env(raw: str) -> u32 fails { Error } {
+    let trimmed = raw.trim()
+    let .Some(val) = parse_ascii_u64(trimmed) else {
+        fail .InvalidThreadsEnv { raw: raw.clone(), reason: "must be a positive decimal integer" }
+    }
+    if val == 0 {
+        fail .InvalidThreadsEnv { raw: raw.clone(), reason: "must be at least 1" }
+    }
+    if val > fastconv.domain.MAX_WORKERS.to_u64() {
+        fail .InvalidThreadsEnv {
+            raw: raw.clone(),
+            reason: "exceeds MAX_WORKERS (${fastconv.domain.MAX_WORKERS})",
+        }
+    }
+    val.to_u32()
+}
+
+/// Read a `/proc` pseudo-file via `ReadNonBlockNoFollow` + `fd_read_capped` (`LIMIT + 1`).
+priv fn read_proc_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let input = open_source(path) catch {
+        err => fail .HostProbeUnavailable {
+            path: path.clone(),
+            detail: error_message(err),
+        },
+    }
+    let read_res = try { fd_read_capped(input.fd, path, MAX_PROC_FILE_BYTES)? }
+    input.close()
+    let (bytes, exceeded) = match read_res {
+        .Ok(pair) => pair,
+        .Err(err) => fail .HostProbeUnavailable {
+            path: path.clone(),
+            detail: error_message(err),
+        },
+    }
+    if exceeded {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "proc file exceeds $MAX_PROC_FILE_BYTES byte limit" }
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail .InvalidHostInfo { reason: "non-UTF-8 content in '$path'" },
+    }
+}
+
+/// Return true if an I/O error reports an unsupported platform/sandbox operation.
+priv fn is_unsupported_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP,
+        _ => false,
+    }
+}
+
+/// Probe host CPU topology, RAM, hostname, `BLOOD_THREADS`, and recommended `ResourceBudget`.
+/// Fails explicitly if `/proc/cpuinfo` or `/proc/meminfo` cannot be read or fails validation.
+pub fn probe_host() -> HostInfo needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let cpu_text = read_proc_text(PROC_CPUINFO_PATH)?
+    let mem_text = read_proc_text(PROC_MEMINFO_PATH)?
+    let cpu = parse_cpuinfo(cpu_text)?
+    let mem = parse_meminfo(mem_text)?
+    let threads_override: Option<u32> = match std.sys.Env.var(THREADS_ENV_NAME) {
+        .Some(raw) => .Some(parse_threads_env(raw)?),
+        .None => .None,
+    }
+    let hostname_res = try { std.sys.Env.hostname()? }
+    let hostname: Option<str> = match hostname_res {
+        .Ok(name) => if name.is_empty() { .None } else { .Some(name) },
+        .Err(err) => {
+            if err.kind == .NotFound || is_unsupported_io(err) {
+                .None
+            } else {
+                fail .HostProbeUnavailable {
+                    path: "hostname",
+                    detail: std.sys.IoKind.message(err.kind),
+                }
+            }
+        },
+    }
+    let effective_workers: u32 = match threads_override {
+        .Some(w) => w,
+        .None => {
+            if cpu.logical_cpus > fastconv.domain.MAX_WORKERS {
+                fastconv.domain.MAX_WORKERS
+            } else {
+                cpu.logical_cpus
+            }
+        },
+    }
+    let budget = fastconv.domain.ResourceBudget.desktop_default(effective_workers) catch {
+        err => fail .InvalidDomain { err: err },
+    }
+    HostInfo {
+        logical_cpus: cpu.logical_cpus,
+        physical_cores: cpu.physical_cores,
+        model_name: cpu.model_name,
+        total_ram_bytes: mem.total_bytes,
+        available_ram_bytes: mem.available_bytes,
+        hostname: hostname,
+        threads_override: threads_override,
+        recommended_budget: budget,
+    }
+}

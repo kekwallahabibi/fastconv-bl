@@ -625,6 +625,15 @@ priv fn extract_dep_names(stripped: str) -> Vec<str> {
                     j += 1
                     while (j < n && depth > 0) {
                         let cb = stripped.byte(j)
+                        if cb == '\'' {
+                            j = skip_char_literal(stripped, j)
+                            continue
+                        }
+                        if cb == '"' {
+                            let d2: u64 = 0
+                            j = skip_string_literal(stripped, j, mut d2)
+                            continue
+                        }
                         if cb == '{' { depth += 1 }
                         else if cb == '}' { depth -= 1 }
                         else if depth == 1 && matches_ascii_at(stripped, j, "name") {

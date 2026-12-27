@@ -1,0 +1,1006 @@
+namespace fastconv.probe
+
+// Comprehensive MemFs + Env.Fixed/Env.Empty tests covering path safety,
+// magic sniffing, bounded header probing for all Phase 1 formats, leaf-reuse
+// validation parity (fc.png, fc.jpeg_dec, fc.ico, fc.wav), and host probing.
+
+priv fn append_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v)
+}
+
+priv fn append_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+priv fn append_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+priv fn append_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_be(v)
+}
+
+priv fn append_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_be(v)
+}
+
+priv fn make_png_bytes(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    include_actl: bool,
+    include_trns: bool,
+    include_idat: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(fc.png.SIGNATURE)
+    // IHDR (13 bytes)
+    append_u32_be(mut b, 13u32)
+    b.push_str("IHDR")
+    append_u32_be(mut b, width)
+    append_u32_be(mut b, height)
+    b.push_byte(bit_depth)
+    b.push_byte(color_type)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    append_u32_be(mut b, 0u32)
+    if include_actl {
+        append_u32_be(mut b, 8u32)
+        b.push_str("acTL")
+        append_u32_be(mut b, 4u32)
+        append_u32_be(mut b, 0u32)
+        append_u32_be(mut b, 0u32)
+    }
+    if include_trns {
+        if color_type == 0u8 {
+            append_u32_be(mut b, 2u32)
+            b.push_str("tRNS")
+            b.push_byte(0u8)
+            b.push_byte(0u8)
+            append_u32_be(mut b, 0u32)
+        } else if color_type == 2u8 {
+            append_u32_be(mut b, 6u32)
+            b.push_str("tRNS")
+            for _ in 0u64..6 { b.push_byte(0u8) }
+            append_u32_be(mut b, 0u32)
+        }
+    }
+    if include_idat {
+        append_u32_be(mut b, 1u32)
+        b.push_str("IDAT")
+        b.push_byte(0u8)
+        append_u32_be(mut b, 0u32)
+    }
+    append_u32_be(mut b, 0u32)
+    b.push_str("IEND")
+    append_u32_be(mut b, 0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_jpeg_bytes(sof_marker: u8, precision: u8, width: u16, height: u16, components: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // SOI
+    b.push_byte(0xFF)
+    b.push_byte(0xD8)
+    // APP0 segment (skipped)
+    b.push_byte(0xFF)
+    b.push_byte(0xE0)
+    append_u16_be(mut b, 4u16)
+    b.push_byte(0x01)
+    b.push_byte(0x02)
+    // Fill bytes + standalone RST0 marker
+    b.push_byte(0xFF)
+    b.push_byte(0xFF)
+    b.push_byte(0xD0)
+    // DHT segment (0xC4 must NOT be mistaken for SOF)
+    b.push_byte(0xFF)
+    b.push_byte(0xC4)
+    append_u16_be(mut b, 3u16)
+    b.push_byte(0x00)
+    // SOF
+    b.push_byte(0xFF)
+    b.push_byte(sof_marker)
+    let seg_len = (8u16 + components.to_u16() * 3u16)
+    append_u16_be(mut b, seg_len)
+    b.push_byte(precision)
+    append_u16_be(mut b, height)
+    append_u16_be(mut b, width)
+    b.push_byte(components)
+    for c in 0u8..components {
+        b.push_byte(c + 1u8)
+        b.push_byte(0x11)
+        b.push_byte(0x00)
+    }
+    // EOI
+    b.push_byte(0xFF)
+    b.push_byte(0xD9)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_bmp_bytes(
+    width: i32,
+    height: i32,
+    bpp: u16,
+    compression: u32,
+    colors_used: u32,
+    palette_bytes: u64,
+    extra_masks: [u32; 4],
+    include_alpha_mask: bool,
+    payload_bytes: u64,
+) -> Vec<u8> {
+    let dib_size: u32 = if include_alpha_mask { 56u32 } else { 40u32 }
+    let mask_bytes: u64 = if compression == 3u32 || compression == 6u32 {
+        if include_alpha_mask { 16u64 } else { 12u64 }
+    } else {
+        0u64
+    }
+    let pixel_offset = 14u64 + dib_size.to_u64() + (if include_alpha_mask { 0u64 } else { mask_bytes }) + palette_bytes
+    let file_size = pixel_offset + payload_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_byte('B')
+    b.push_byte('M')
+    append_u32_le(mut b, file_size.to_u32())
+    append_u16_le(mut b, 0u16)
+    append_u16_le(mut b, 0u16)
+    append_u32_le(mut b, pixel_offset.to_u32())
+    append_u32_le(mut b, dib_size)
+    append_u32_le(mut b, width.cast_unsigned())
+    append_u32_le(mut b, height.cast_unsigned())
+    append_u16_le(mut b, 1u16)
+    append_u16_le(mut b, bpp)
+    append_u32_le(mut b, compression)
+    append_u32_le(mut b, payload_bytes.to_u32())
+    append_u32_le(mut b, 0u32)
+    append_u32_le(mut b, 0u32)
+    append_u32_le(mut b, colors_used)
+    append_u32_le(mut b, 0u32)
+    if compression == 3u32 || compression == 6u32 {
+        append_u32_le(mut b, extra_masks[0])
+        append_u32_le(mut b, extra_masks[1])
+        append_u32_le(mut b, extra_masks[2])
+        if include_alpha_mask {
+            append_u32_le(mut b, extra_masks[3])
+        }
+    }
+    for _ in 0u64..palette_bytes { b.push_byte(0u8) }
+    for _ in 0u64..payload_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_qoi_bytes(width: u32, height: u32, channels: u8, colorspace: u8, stream_len: u64, valid_end: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("qoif")
+    append_u32_be(mut b, width)
+    append_u32_be(mut b, height)
+    b.push_byte(channels)
+    b.push_byte(colorspace)
+    for _ in 0u64..stream_len { b.push_byte(0xFE) }
+    for _ in 0u64..7 { b.push_byte(0u8) }
+    b.push_byte(if valid_end { 1u8 } else { 2u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_ico_dib_payload(w: u32, h: u32, bpp: u16, include_mask: bool) -> Vec<u8> {
+    let row_bits = w.to_u64() * bpp.to_u64()
+    let xor_stride = ((row_bits + 31) / 32) * 4
+    let xor_len = xor_stride * h.to_u64()
+    let mask_stride = ((w.to_u64() + 31) / 32) * 4
+    let mask_len = if include_mask { mask_stride * h.to_u64() } else { 0u64 }
+    let pal_len: u64 = if bpp <= 8 { (1u64 << bpp.to_u64()) * 4 } else { 0u64 }
+    let b = std.bytes.Bytes.new()
+    append_u32_le(mut b, 40u32)
+    append_u32_le(mut b, w)
+    append_u32_le(mut b, h * 2u32)
+    append_u16_le(mut b, 1u16)
+    append_u16_le(mut b, bpp)
+    append_u32_le(mut b, 0u32)
+    append_u32_le(mut b, (xor_len + mask_len).to_u32())
+    for _ in 0u64..16 { b.push_byte(0u8) }
+    for _ in 0u64..(pal_len + xor_len + mask_len) { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_ico_bytes(resource_type: u16, w_byte: u8, h_byte: u8, bpp: u16, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    append_u16_le(mut b, 0u16)
+    append_u16_le(mut b, resource_type)
+    append_u16_le(mut b, 1u16)
+    b.push_byte(w_byte)
+    b.push_byte(h_byte)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    append_u16_le(mut b, 1u16)
+    append_u16_le(mut b, bpp)
+    append_u32_le(mut b, payload.len().to_u32())
+    append_u32_le(mut b, 22u32)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_riff_wav(format_tag: u16, channels: u16, sample_rate: u32, bits: u16, sample_bytes: u32, with_odd_junk: bool) -> Vec<u8> {
+    let block_align = (channels.to_u32() * (bits.to_u32() / 8u32)).to_u16()
+    let byte_rate = sample_rate * block_align.to_u32()
+    let junk_bytes: u32 = if with_odd_junk { 12u32 } else { 0u32 }
+    let riff_size = 4u32 + 24u32 + junk_bytes + 8u32 + sample_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    append_u32_le(mut b, riff_size)
+    b.push_str("WAVE")
+    if with_odd_junk {
+        b.push_str("JUNK")
+        append_u32_le(mut b, 3u32)
+        b.push_byte('a')
+        b.push_byte('b')
+        b.push_byte('c')
+        b.push_byte(0u8)
+    }
+    b.push_str("fmt ")
+    append_u32_le(mut b, 16u32)
+    append_u16_le(mut b, format_tag)
+    append_u16_le(mut b, channels)
+    append_u32_le(mut b, sample_rate)
+    append_u32_le(mut b, byte_rate)
+    append_u16_le(mut b, block_align)
+    append_u16_le(mut b, bits)
+    b.push_str("data")
+    append_u32_le(mut b, sample_bytes)
+    for _ in 0u32..sample_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_extensible_wav(channels: u16, sample_rate: u32, container_bits: u16, valid_bits: u16, is_float: bool, sample_bytes: u32) -> Vec<u8> {
+    let bps = container_bits / 8u16
+    let block_align = channels * bps
+    let byte_rate = sample_rate * block_align.to_u32()
+    let riff_size = 4u32 + 48u32 + 8u32 + sample_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    append_u32_le(mut b, riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    append_u32_le(mut b, 40u32)
+    append_u16_le(mut b, fc.wav.WAVE_FORMAT_EXTENSIBLE)
+    append_u16_le(mut b, channels)
+    append_u32_le(mut b, sample_rate)
+    append_u32_le(mut b, byte_rate)
+    append_u16_le(mut b, block_align)
+    append_u16_le(mut b, container_bits)
+    append_u16_le(mut b, 22u16)
+    append_u16_le(mut b, valid_bits)
+    append_u32_le(mut b, 3u32)
+    b.push_byte(if is_float { 0x03 } else { 0x01 })
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x10)
+    b.push_byte(0x00)
+    b.push_byte(0x80)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0xAA)
+    b.push_byte(0x00)
+    b.push_byte(0x38)
+    b.push_byte(0x9B)
+    b.push_byte(0x71)
+    b.push_str("data")
+    append_u32_le(mut b, sample_bytes)
+    for _ in 0u32..sample_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_rf64_wav(include_ds64: bool, sample_rate: u32, channels: u16, bits: u16, data_bytes: u64) -> Vec<u8> {
+    let bps = (bits / 8u16).to_u64()
+    let block_align = (channels.to_u64() * bps).to_u16()
+    let byte_rate = sample_rate * block_align.to_u32()
+    let frame_count = data_bytes / block_align.to_u64()
+    let ds64_total: u64 = if include_ds64 { 36u64 } else { 0u64 }
+    let riff_size: u64 = 4u64 + ds64_total + 24u64 + 8u64 + data_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RF64")
+    append_u32_le(mut b, fc.wav.RF64_SIZE_SENTINEL)
+    b.push_str("WAVE")
+    if include_ds64 {
+        b.push_str("ds64")
+        append_u32_le(mut b, 28u32)
+        append_u64_le(mut b, riff_size)
+        append_u64_le(mut b, data_bytes)
+        append_u64_le(mut b, frame_count)
+        append_u32_le(mut b, 0u32)
+    }
+    b.push_str("fmt ")
+    append_u32_le(mut b, 16u32)
+    append_u16_le(mut b, 1u16)
+    append_u16_le(mut b, channels)
+    append_u32_le(mut b, sample_rate)
+    append_u32_le(mut b, byte_rate)
+    append_u16_le(mut b, block_align)
+    append_u16_le(mut b, bits)
+    b.push_str("data")
+    append_u32_le(mut b, fc.wav.RF64_SIZE_SENTINEL)
+    for _ in 0u64..data_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "png and apng header validation and error cases" {
+    let valid_rgb = make_png_bytes(32u32, 24u32, 8u8, 2u8, false, false, true)
+    let p_rgb = probe_png_bytes(valid_rgb.view_of(), "a.png")?
+    assert p_rgb.format == .Png
+    assert p_rgb.dimensions.width() == 32u32
+    assert p_rgb.dimensions.height() == 24u32
+    assert !p_rgb.has_alpha
+    assert !p_rgb.is_animated
+
+    let apng = make_png_bytes(16u32, 8u32, 8u8, 6u8, true, false, true)
+    let p_apng = probe_png_bytes(apng.view_of(), "anim.png")?
+    assert p_apng.has_alpha
+    assert p_apng.is_animated
+
+    let trns_rgb = make_png_bytes(4u32, 4u32, 8u8, 2u8, false, true, true)
+    let p_trns = probe_png_bytes(trns_rgb.view_of(), "trns.png")?
+    assert p_trns.has_alpha
+
+    // Invalid color_type=2 / bit_depth=4 rejected via fc.png.valid_color_depth.
+    let bad_combo = make_png_bytes(4u32, 4u32, 4u8, 2u8, false, false, true)
+    let r_combo = try { probe_png_bytes(bad_combo.view_of(), "bad.png")? }
+    assert r_combo is .Err(.InvalidImage { .. })
+
+    // Zero dimension rejected via fastconv.domain.Dimensions.from_wh.
+    let zero_dim = make_png_bytes(0u32, 4u32, 8u8, 2u8, false, false, true)
+    let r_zero = try { probe_png_bytes(zero_dim.view_of(), "zero.png")? }
+    assert r_zero is .Err(.InvalidDomain { err: .InvalidDimensions })
+
+    // Over-65535 dimension rejected.
+    let huge_dim = make_png_bytes(70000u32, 1u32, 8u8, 2u8, false, false, true)
+    let r_huge = try { probe_png_bytes(huge_dim.view_of(), "huge.png")? }
+    assert r_huge is .Err(.InvalidDomain { err: .InvalidDimensions })
+
+    // Missing IDAT before IEND rejected.
+    let no_idat = make_png_bytes(4u32, 4u32, 8u8, 2u8, false, false, false)
+    let r_no_idat = try { probe_png_bytes(no_idat.view_of(), "noidat.png")? }
+    assert r_no_idat is .Err(.InvalidImage { .. })
+
+    // Truncated PNG rejected.
+    let r_trunc = try { probe_png_bytes(fc.png.SIGNATURE, "trunc.png")? }
+    assert r_trunc is .Err(.InvalidImage { .. })
+}
+
+test "jpeg SOF0/SOF2 marker scanning skips fill bytes, DHT, and rejects EOI before SOF" {
+    let sof0 = make_jpeg_bytes(0xC0, 8u8, 640u16, 480u16, 3u8)
+    let p0 = probe_jpeg_bytes(sof0.view_of(), "a.jpg")?
+    assert p0.format == .Jpeg
+    assert p0.dimensions.width() == 640u32
+    assert p0.dimensions.height() == 480u32
+    assert !p0.has_alpha
+
+    let sof2 = make_jpeg_bytes(0xC2, 12u8, 128u16, 64u16, 1u8)
+    let p2 = probe_jpeg_bytes(sof2.view_of(), "p.jpg")?
+    assert p2.dimensions.width() == 128u32
+    assert p2.dimensions.height() == 64u32
+
+    let sof3 = make_jpeg_bytes(0xC3, 16u8, 10u16, 10u16, 3u8)
+    let p3 = probe_jpeg_bytes(sof3.view_of(), "lossless.jpg")?
+    assert p3.dimensions.width() == 10u32
+
+    // Zero width rejected.
+    let zero = make_jpeg_bytes(0xC0, 8u8, 0u16, 10u16, 3u8)
+    let r_zero = try { probe_jpeg_bytes(zero.view_of(), "z.jpg")? }
+    assert r_zero is .Err(.InvalidDomain { err: .InvalidDimensions })
+
+    // EOI before SOF rejected.
+    let eoi_early: [u8; 4] = [0xFF, 0xD8, 0xFF, 0xD9]
+    let r_eoi = try { probe_jpeg_bytes(eoi_early, "eoi.jpg")? }
+    assert r_eoi is .Err(.InvalidImage { .. })
+
+    // SOS before SOF rejected.
+    let sos_early: [u8; 8] = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]
+    let r_sos = try { probe_jpeg_bytes(sos_early, "sos.jpg")? }
+    assert r_sos is .Err(.InvalidImage { .. })
+
+    // Bad precision rejected.
+    let bad_prec = make_jpeg_bytes(0xC0, 1u8, 10u16, 10u16, 3u8)
+    let r_prec = try { probe_jpeg_bytes(bad_prec.view_of(), "bp.jpg")? }
+    assert r_prec is .Err(.InvalidImage { .. })
+}
+
+test "jpeg fd cursor handles >= 8 KiB fill bytes and rejects fill-byte bomb" {
+    provide { std.sys.MemFs } {
+        // >= 8 KiB of 0xFF fill bytes before SOF0 must succeed via buffered cursor.
+        let padded = std.bytes.Bytes.with_capacity(8500u64)
+        padded.push_byte(0xFF)
+        padded.push_byte(0xD8)
+        for _ in 0u64..8400u64 {
+            padded.push_byte(0xFF)
+        }
+        padded.push_byte(0xC0)
+        append_u16_be(mut padded, 17u16)
+        padded.push_byte(8u8)
+        append_u16_be(mut padded, 32u16)
+        append_u16_be(mut padded, 64u16)
+        padded.push_byte(3u8)
+        for c in 0u8..3u8 {
+            padded.push_byte(c + 1u8)
+            padded.push_byte(0x11)
+            padded.push_byte(0x00)
+        }
+        padded.push_byte(0xFF)
+        padded.push_byte(0xD9)
+        std.sys.Fs.write("/padded.jpg", std.bytes.Bytes.into_vec(move padded))?
+        let ok = probe_image("/padded.jpg")?
+        assert ok.format == .Jpeg
+        assert ok.dimensions.width() == 64u32
+        assert ok.dimensions.height() == 32u32
+
+        // All-0xFF fill-byte bomb exceeding MAX_JPEG_SCAN_BYTES must fail ScanBudgetExceeded.
+        let bomb_len = MAX_JPEG_SCAN_BYTES + 16u64
+        let bomb = std.bytes.Bytes.with_capacity(bomb_len)
+        bomb.push_byte(0xFF)
+        bomb.push_byte(0xD8)
+        for _ in 2u64..bomb_len {
+            bomb.push_byte(0xFF)
+        }
+        std.sys.Fs.write("/bomb.jpg", std.bytes.Bytes.into_vec(move bomb))?
+        let r_bomb = try { probe_image("/bomb.jpg")? }
+        assert r_bomb is .Err(.ScanBudgetExceeded { .. })
+    }
+}
+
+test "bmp validation covers 1/8/24/32 bpp, BITFIELDS, RLE, negative height, and rejects i32.MIN" {
+    let b1 = make_bmp_bytes(8i32, 1i32, 1u16, 0u32, 2u32, 8u64, [0, 0, 0, 0], false, 4u64)
+    let p1 = probe_bmp_bytes(b1.view_of(), "1.bmp")?
+    assert p1.dimensions.width() == 8u32
+    assert !p1.has_alpha
+
+    let b8 = make_bmp_bytes(4i32, 2i32, 8u16, 0u32, 4u32, 16u64, [0, 0, 0, 0], false, 8u64)
+    let p8 = probe_bmp_bytes(b8.view_of(), "8.bmp")?
+    assert p8.dimensions.height() == 2u32
+
+    // Negative top-down height.
+    let b24 = make_bmp_bytes(2i32, -3i32, 24u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 24u64)
+    let p24 = probe_bmp_bytes(b24.view_of(), "24.bmp")?
+    assert p24.dimensions.width() == 2u32
+    assert p24.dimensions.height() == 3u32
+    assert !p24.has_alpha
+
+    let b32 = make_bmp_bytes(2i32, 2i32, 32u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 16u64)
+    let p32 = probe_bmp_bytes(b32.view_of(), "32.bmp")?
+    assert p32.has_alpha
+
+    // 16-bit BITFIELDS with alpha mask (V3 56-byte DIB).
+    let bf16 = make_bmp_bytes(2i32, 2i32, 16u16, 3u32, 0u32, 0u64, [0x0F00u32, 0x00F0u32, 0x000Fu32, 0xF000u32], true, 8u64)
+    let pbf = probe_bmp_bytes(bf16.view_of(), "bf16.bmp")?
+    assert pbf.has_alpha
+
+    // BI_ALPHABITFIELDS (compression == 6) 16-bit ARGB4444.
+    let abf16 = make_bmp_bytes(4i32, 4i32, 16u16, 6u32, 0u32, 0u64, [0x0F00u32, 0x00F0u32, 0x000Fu32, 0xF000u32], true, 32u64)
+    let pabf = probe_bmp_bytes(abf16.view_of(), "abf16.bmp")?
+    assert pabf.has_alpha
+
+    // RLE8 with valid >= 2-byte EOF payload succeeds; 0-byte and 1-byte RLE8/RLE4 fail.
+    let rle8 = make_bmp_bytes(100i32, 100i32, 8u16, 1u32, 2u32, 8u64, [0, 0, 0, 0], false, 2u64)
+    let prle = probe_bmp_bytes(rle8.view_of(), "rle.bmp")?
+    assert prle.dimensions.width() == 100u32
+    let rle8_0 = make_bmp_bytes(4i32, 4i32, 8u16, 1u32, 2u32, 8u64, [0, 0, 0, 0], false, 0u64)
+    assert (try { probe_bmp_bytes(rle8_0.view_of(), "rle8_0.bmp")? }) is .Err(.InvalidImage { .. })
+    let rle8_1 = make_bmp_bytes(4i32, 4i32, 8u16, 1u32, 2u32, 8u64, [0, 0, 0, 0], false, 1u64)
+    assert (try { probe_bmp_bytes(rle8_1.view_of(), "rle8_1.bmp")? }) is .Err(.InvalidImage { .. })
+    let rle4_1 = make_bmp_bytes(4i32, 4i32, 4u16, 2u32, 2u32, 8u64, [0, 0, 0, 0], false, 1u64)
+    assert (try { probe_bmp_bytes(rle4_1.view_of(), "rle4_1.bmp")? }) is .Err(.InvalidImage { .. })
+
+    // Reject planes != 1.
+    let bad_planes = make_bmp_bytes(2i32, 2i32, 24u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 16u64)
+    bad_planes[26] = 2u8
+    bad_planes[27] = 0u8
+    assert (try { probe_bmp_bytes(bad_planes.view_of(), "planes.bmp")? }) is .Err(.InvalidImage { .. })
+
+    // i32.MIN height rejected without trap!
+    let imin = make_bmp_bytes(2i32, -2147483648i32, 24u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 16u64)
+    let r_imin = try { probe_bmp_bytes(imin.view_of(), "imin.bmp")? }
+    assert r_imin is .Err(.InvalidImage { .. })
+
+    // Overlapping BITFIELDS masks rejected.
+    let bad_mask = make_bmp_bytes(2i32, 2i32, 32u16, 3u32, 0u32, 0u64, [0x00FF0000u32, 0x0001FF00u32, 0x000000FFu32, 0u32], false, 16u64)
+    let r_mask = try { probe_bmp_bytes(bad_mask.view_of(), "badm.bmp")? }
+    assert r_mask is .Err(.InvalidImage { .. })
+
+    // 16-bit mask exceeding 16 bits rejected.
+    let wide_mask = make_bmp_bytes(2i32, 2i32, 16u16, 3u32, 0u32, 0u64, [0x00010000u32, 0x000000F0u32, 0x0000000Fu32, 0u32], false, 8u64)
+    let r_wmask = try { probe_bmp_bytes(wide_mask.view_of(), "wmask.bmp")? }
+    assert r_wmask is .Err(.InvalidImage { .. })
+
+    // Truncated pixel payload rejected.
+    let short_bmp = make_bmp_bytes(4i32, 4i32, 24u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 4u64)
+    let r_short = try { probe_bmp_bytes(short_bmp.view_of(), "short.bmp")? }
+    assert r_short is .Err(.InvalidImage { .. })
+}
+
+test "qoi validation checks channels, colorspace, minimum stream length, and end marker" {
+    let q_rgb = make_qoi_bytes(10u32, 10u32, 3u8, 0u8, 2u64, true)
+    let pr = probe_qoi_bytes(q_rgb.view_of(), "a.qoi")?
+    assert pr.format == .Qoi
+    assert pr.dimensions.width() == 10u32
+    assert !pr.has_alpha
+
+    let q_rgba = make_qoi_bytes(2u32, 2u32, 4u8, 1u8, 1u64, true)
+    let pa = probe_qoi_bytes(q_rgba.view_of(), "b.qoi")?
+    assert pa.has_alpha
+
+    let bad_end = make_qoi_bytes(2u32, 2u32, 4u8, 0u8, 1u64, false)
+    let r_end = try { probe_qoi_bytes(bad_end.view_of(), "end.qoi")? }
+    assert r_end is .Err(.InvalidImage { .. })
+
+    // 1000 pixels need at least ceil(1000/62) = 17 stream bytes; 2 bytes must fail.
+    let too_short = make_qoi_bytes(100u32, 10u32, 3u8, 0u8, 2u64, true)
+    let r_short = try { probe_qoi_bytes(too_short.view_of(), "short.qoi")? }
+    assert r_short is .Err(.InvalidImage { .. })
+
+    let bad_ch = make_qoi_bytes(2u32, 2u32, 5u8, 0u8, 1u64, true)
+    let r_ch = try { probe_qoi_bytes(bad_ch.view_of(), "ch.qoi")? }
+    assert r_ch is .Err(.InvalidImage { .. })
+}
+
+test "pnm P1..P6 and pam P7 headers including comments and rejections" {
+    let p1 = probe_pnm_bytes(std.bytes.of_str("P1\n# comment\n2 2\n0 1\n1 0\n").view_of(), "a.pbm")?
+    assert p1.format == .Pnm
+    assert p1.dimensions.width() == 2u32
+    assert !p1.has_alpha
+
+    let p2 = probe_pnm_bytes(std.bytes.of_str("P2 2 1 255 10 20").view_of(), "a.pgm")?
+    assert p2.dimensions.width() == 2u32
+    assert p2.dimensions.height() == 1u32
+
+    let p3 = probe_pnm_bytes(std.bytes.of_str("P3\n1 1\n255\n255 0 0\n").view_of(), "a.ppm")?
+    assert p3.dimensions.width() == 1u32
+
+    let p4 = probe_pnm_bytes(std.bytes.of_str("P4\n9 2\n\x00\x00\x00\x00").view_of(), "b.pbm")?
+    assert p4.dimensions.width() == 9u32
+
+    let p5 = probe_pnm_bytes(std.bytes.of_str("P5\n2 1\n255\nAB").view_of(), "b.pgm")?
+    assert p5.dimensions.height() == 1u32
+
+    let p6 = probe_pnm_bytes(std.bytes.of_str("P6\n1 1\n255\nRGB").view_of(), "b.ppm")?
+    assert p6.dimensions.width() == 1u32
+
+    let p7 = probe_pnm_bytes(
+        std.bytes.of_str("P7\n# pam comment\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n12345678").view_of(),
+        "a.pam",
+    )?
+    assert p7.dimensions.width() == 2u32
+    assert p7.has_alpha
+
+    // Missing ENDHDR rejected.
+    let no_end = try { probe_pnm_bytes(std.bytes.of_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\n").view_of(), "x.pam")? }
+    assert no_end is .Err(.InvalidImage { .. })
+
+    // Unknown key rejected.
+    let bad_key = try { probe_pnm_bytes(std.bytes.of_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nFOO 1\nENDHDR\nabc").view_of(), "x.pam")? }
+    assert bad_key is .Err(.InvalidImage { .. })
+
+    // Bad maxval rejected.
+    let bad_mv = try { probe_pnm_bytes(std.bytes.of_str("P6\n1 1\n70000\nRGB").view_of(), "mv.ppm")? }
+    assert bad_mv is .Err(.InvalidImage { .. })
+
+    // Trailing junk on ENDHDR rejected.
+    let bad_eh = try { probe_pnm_bytes(std.bytes.of_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR extra\nx").view_of(), "eh.pam")? }
+    assert bad_eh is .Err(.InvalidImage { .. })
+
+    // Truncated P6 binary payload rejected.
+    let short_p6 = try { probe_pnm_bytes(std.bytes.of_str("P6\n2 2\n255\nRGB").view_of(), "sp6.ppm")? }
+    assert short_p6 is .Err(.InvalidImage { .. })
+
+    // Oversized header exceeding MAX_PNM_HEADER_BYTES fails ScanBudgetExceeded.
+    let big = std.bytes.Bytes.with_capacity(MAX_PNM_HEADER_BYTES + 16)
+    big.push_str("P7\n# ")
+    for _ in 0u64..(MAX_PNM_HEADER_BYTES + 8) { big.push_byte('a') }
+    let r_big = try { probe_pnm_bytes(big.view_of(), "big.pam")? }
+    assert r_big is .Err(.ScanBudgetExceeded { .. })
+}
+
+test "ico and cur validation including 0->256, overlap rejection, and fc.ico strict parity" {
+    // 0 stored byte => 256x256 PNG entry.
+    let png256 = make_png_bytes(256u32, 256u32, 8u8, 6u8, false, false, true)
+    let ico_png = make_ico_bytes(1u16, 0u8, 0u8, 32u16, png256.view_of())
+    let pi = probe_icon_bytes(ico_png.view_of(), "app.ico")?
+    assert pi.kind == .Icon
+    assert pi.entry_count == 1u16
+    assert pi.best_dimensions.width() == 256u32
+    assert pi.best_dimensions.height() == 256u32
+    assert pi.best_is_png
+
+    // BMP DIB entry (16x16 32bpp with mask) validated strictly via fc.ico too!
+    let dib = make_ico_dib_payload(16u32, 16u32, 32u16, true)
+    let ico_bmp = make_ico_bytes(1u16, 16u8, 16u8, 32u16, dib.view_of())
+    let pb = probe_icon_strict_bytes(ico_bmp.view_of(), "bmp.ico")?
+    assert pb.kind == .Icon
+    assert !pb.best_is_png
+    assert pb.best_dimensions.width() == 16u32
+
+    // CUR type=2 detected by probe_icon_bytes and rejected as UnsupportedCursor by probe_image.
+    let cur = make_ico_bytes(2u16, 16u8, 16u8, 32u16, dib.view_of())
+    let pc = probe_icon_bytes(cur.view_of(), "arrow.cur")?
+    assert pc.kind == .Cursor
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/arrow.cur", cur)?
+        let r_cur = try { probe_image("/arrow.cur")? }
+        assert r_cur is .Err(.UnsupportedCursor { .. })
+    }
+
+    // Overlapping/aliased entries rejected (R-MEM-04).
+    let overlap = std.bytes.Bytes.new()
+    append_u16_le(mut overlap, 0u16)
+    append_u16_le(mut overlap, 1u16)
+    append_u16_le(mut overlap, 2u16)
+    // Entry 0: offset 38, size 20
+    overlap.push_byte(16u8)
+    overlap.push_byte(16u8)
+    overlap.push_byte(0u8)
+    overlap.push_byte(0u8)
+    append_u16_le(mut overlap, 1u16)
+    append_u16_le(mut overlap, 32u16)
+    append_u32_le(mut overlap, 20u32)
+    append_u32_le(mut overlap, 38u32)
+    // Entry 1: offset 38, size 20 (same offset = alias!)
+    overlap.push_byte(16u8)
+    overlap.push_byte(16u8)
+    overlap.push_byte(0u8)
+    overlap.push_byte(0u8)
+    append_u16_le(mut overlap, 1u16)
+    append_u16_le(mut overlap, 32u16)
+    append_u32_le(mut overlap, 20u32)
+    append_u32_le(mut overlap, 38u32)
+    for _ in 0u64..40 { overlap.push_byte(0u8) }
+    let r_ov = try { probe_icon_bytes(overlap.view_of(), "ov.ico")? }
+    assert r_ov is .Err(.InvalidImage { .. })
+
+    // Zero entries rejected.
+    let zero_cnt: [u8; 6] = [0, 0, 1, 0, 0, 0]
+    let r_zc = try { probe_icon_bytes(zero_cnt, "zc.ico")? }
+    assert r_zc is .Err(.InvalidImage { .. })
+
+    // CUR tie-break must be area-only (do NOT treat hotspot_y at base+6 as bpp).
+    let cur_tie = std.bytes.Bytes.new()
+    append_u16_le(mut cur_tie, 0u16)
+    append_u16_le(mut cur_tie, 2u16)
+    append_u16_le(mut cur_tie, 2u16)
+    let dib_len = dib.len().to_u32()
+    let off0: u32 = 38u32
+    let off1: u32 = off0 + dib_len
+    // Entry 0: 16x16, hotspot_y = 2
+    cur_tie.push_byte(16u8)
+    cur_tie.push_byte(16u8)
+    cur_tie.push_byte(0u8)
+    cur_tie.push_byte(0u8)
+    append_u16_le(mut cur_tie, 0u16)
+    append_u16_le(mut cur_tie, 2u16)
+    append_u32_le(mut cur_tie, dib_len)
+    append_u32_le(mut cur_tie, off0)
+    // Entry 1: 16x16, hotspot_y = 15 (must NOT win tie-break!)
+    cur_tie.push_byte(16u8)
+    cur_tie.push_byte(16u8)
+    cur_tie.push_byte(0u8)
+    cur_tie.push_byte(0u8)
+    append_u16_le(mut cur_tie, 0u16)
+    append_u16_le(mut cur_tie, 15u16)
+    append_u32_le(mut cur_tie, dib_len)
+    append_u32_le(mut cur_tie, off1)
+    cur_tie.push_bytes(dib.view_of())
+    cur_tie.push_bytes(dib.view_of())
+    let p_cur_tie = probe_icon_bytes(cur_tie.view_of(), "tie.cur")?
+    assert p_cur_tie.kind == .Cursor
+    assert p_cur_tie.best_bpp == 2u32
+
+    // probe_image on malformed ICOs must return InvalidImage/ScanBudgetExceeded, NOT UnsupportedFormat.
+    provide { std.sys.MemFs } {
+        let zero_vec: Vec<u8> = [0, 0, 1, 0, 0, 0]
+        std.sys.Fs.write("/zero.ico", zero_vec)?
+        assert (try { probe_image("/zero.ico")? }) is .Err(.InvalidImage { .. })
+
+        let too_many = std.bytes.Bytes.new()
+        append_u16_le(mut too_many, 0u16)
+        append_u16_le(mut too_many, 1u16)
+        append_u16_le(mut too_many, (MAX_ICO_ENTRIES + 1u64).to_u16())
+        for _ in 0u64..16u64 { too_many.push_byte(0u8) }
+        std.sys.Fs.write("/toomany.ico", std.bytes.Bytes.into_vec(move too_many))?
+        assert (try { probe_image("/toomany.ico")? }) is .Err(.ScanBudgetExceeded { .. })
+
+        let zero_sz = make_ico_bytes(1u16, 16u8, 16u8, 32u16, dib.view_of())
+        zero_sz[14] = 0u8
+        zero_sz[15] = 0u8
+        zero_sz[16] = 0u8
+        zero_sz[17] = 0u8
+        std.sys.Fs.write("/zerosz.ico", zero_sz)?
+        assert (try { probe_image("/zerosz.ico")? }) is .Err(.InvalidImage { .. })
+
+        let bad_off = make_ico_bytes(1u16, 16u8, 16u8, 32u16, dib.view_of())
+        bad_off[18] = 6u8
+        bad_off[19] = 0u8
+        bad_off[20] = 0u8
+        bad_off[21] = 0u8
+        std.sys.Fs.write("/badoff.ico", bad_off)?
+        assert (try { probe_image("/badoff.ico")? }) is .Err(.InvalidImage { .. })
+
+        // Non-zero entry reserved byte (header[9]) matches fc.ico & probe_icon_metadata (not UnsupportedFormat).
+        let nz_res = make_ico_bytes(1u16, 16u8, 16u8, 32u16, dib.view_of())
+        nz_res[9] = 1u8
+        std.sys.Fs.write("/nzres.ico", nz_res)?
+        let p_nz = probe_image("/nzres.ico")?
+        assert p_nz.format == .Ico
+    }
+}
+
+test "wav RIFF PCM, IEEE float, EXTENSIBLE, odd JUNK pad, RF64, and failure cases via fc.wav" {
+    // 48 kHz stereo 16-bit PCM, 4800 frames = 19200 bytes = 100 ms.
+    let pcm = make_riff_wav(1u16, 2u16, 48000u32, 16u16, 19200u32, true)
+    let wp = probe_wav_bytes(pcm.view_of(), "pcm.wav")?
+    assert wp.format == .Wav
+    assert wp.container == .Riff
+    assert wp.sample_format == .Int
+    assert wp.sample_rate == 48000u32
+    assert wp.channels == 2u16
+    assert wp.bits_per_sample == 16u16
+    assert wp.sample_count == 4800u64
+    assert wp.duration_ms == 100u64
+
+    // IEEE float 32-bit mono.
+    let flt = make_riff_wav(3u16, 1u16, 44100u32, 32u16, 44100u32 * 4u32, false)
+    let wf = probe_wav_bytes(flt.view_of(), "flt.wav")?
+    assert wf.sample_format == .Float
+    assert wf.duration_ms == 1000u64
+
+    // WAVE_FORMAT_EXTENSIBLE 24-bit PCM in 32-bit container.
+    let ext = make_extensible_wav(2u16, 48000u32, 32u16, 24u16, false, 480u32 * 8u32)
+    let we = probe_wav_bytes(ext.view_of(), "ext.wav")?
+    assert we.sample_format == .Int
+    assert we.bits_per_sample == 24u16
+    assert we.duration_ms == 10u64
+
+    // RF64 with ds64 chunk.
+    let rf64 = make_rf64_wav(true, 48000u32, 2u16, 16u16, 1920u64)
+    let wr = probe_wav_bytes(rf64.view_of(), "big.wav")?
+    assert wr.container == .Rf64
+    assert wr.sample_count == 480u64
+    assert wr.duration_ms == 10u64
+
+    // RF64 missing ds64 rejected.
+    let bad_rf64 = make_rf64_wav(false, 48000u32, 2u16, 16u16, 1920u64)
+    let r_rf = try { probe_wav_bytes(bad_rf64.view_of(), "nods64.wav")? }
+    assert r_rf is .Err(.InvalidAudio { .. })
+
+    // Too many chunks (> MAX_WAV_CHUNKS) triggers ScanBudgetExceeded.
+    let many = std.bytes.Bytes.new()
+    let junk_count: u32 = MAX_WAV_CHUNKS.to_u32() + 2u32
+    many.push_str("RIFF")
+    append_u32_le(mut many, 4u32 + junk_count * 8u32)
+    many.push_str("WAVE")
+    for _ in 0u32..junk_count {
+        many.push_str("JUNK")
+        append_u32_le(mut many, 0u32)
+    }
+    let r_many = try { probe_wav_bytes(many.view_of(), "many.wav")? }
+    assert r_many is .Err(.ScanBudgetExceeded { .. })
+
+    // Bad data chunk alignment (not a multiple of block_align) rejected.
+    let bad_align = make_riff_wav(1u16, 2u16, 48000u32, 16u16, 10u32, false)
+    let r_align = try { probe_wav_bytes(bad_align.view_of(), "align.wav")? }
+    assert r_align is .Err(.InvalidAudio { .. })
+
+    // Mismatched byte_rate rejected.
+    let bad_rate = make_riff_wav(1u16, 2u16, 48000u32, 16u16, 16u32, false)
+    bad_rate[28] = 0xAAu8
+    bad_rate[29] = 0x01u8
+    bad_rate[30] = 0x00u8
+    bad_rate[31] = 0x00u8
+    assert (try { probe_wav_bytes(bad_rate.view_of(), "rate.wav")? }) is .Err(.InvalidAudio { .. })
+
+    // Extensible cbSize < 22 rejected.
+    let bad_cb = make_extensible_wav(2u16, 48000u32, 32u16, 24u16, false, 16u32)
+    bad_cb[36] = 18u8
+    bad_cb[37] = 0u8
+    assert (try { probe_wav_bytes(bad_cb.view_of(), "cb.wav")? }) is .Err(.InvalidAudio { .. })
+}
+
+test "path validation, symlinks, hardlinks, alias detection, and unresolved '..' in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        let png = make_png_bytes(8u32, 8u32, 8u8, 2u8, false, false, true)
+        std.sys.Fs.write("/work/a file.png", png)?
+        std.sys.Fs.write("/work/other.png", png)?
+
+        // Spaces preserved in valid filenames.
+        let probed = probe_image("/work/a file.png")?
+        assert probed.format == .Png
+        assert probed.dimensions.width() == 8u32
+
+        // Empty and NUL-containing paths rejected.
+        let r_empty = try { validate_source_file("")? }
+        assert r_empty is .Err(.EmptyPath)
+
+        let r_nul = try { validate_source_file("/work/a\0b.png")? }
+        assert r_nul is .Err(.InvalidPath { .. })
+
+        // '..' through existing dir resolves cleanly.
+        let ok_parent = canonical_or_parent("/work/sub/../new output.png")?
+        assert ok_parent == "/work/new output.png"
+
+        // '..' through missing dir rejected (CWE-22).
+        let r_unres = try { canonical_or_parent("/work/missing/../a file.png")? }
+        assert r_unres is .Err(.UnresolvedParentComponent { .. })
+
+        // Missing file fails NotFound.
+        let r_miss = try { validate_source_file("/work/nope.png")? }
+        assert r_miss is .Err(.NotFound { .. })
+
+        // Directory rejected as file.
+        let r_dir = try { validate_source_file("/work/sub")? }
+        assert r_dir is .Err(.NotAFile { kind: .Dir, .. })
+
+        // Existing dir validation accepts dir and rejects file.
+        let _dir_ok = validate_existing_directory("/work/sub")?
+        let r_not_dir = try { validate_existing_directory("/work/a file.png")? }
+        assert r_not_dir is .Err(.NotADirectory { kind: .File, .. })
+
+        // Input == output aliasing (exact and normalized '..').
+        let r_alias1 = try { validate_io_pair("/work/a file.png", "/work/a file.png", true)? }
+        assert r_alias1 is .Err(.InputOutputAlias { .. })
+        let r_alias2 = try { validate_io_pair("/work/a file.png", "/work/sub/../a file.png", true)? }
+        assert r_alias2 is .Err(.InputOutputAlias { .. })
+
+        // Overwrite policy for non-aliased existing target vs new target.
+        let r_exists = try { validate_io_pair("/work/a file.png", "/work/other.png", false)? }
+        assert r_exists is .Err(.TargetExists { .. })
+        let (_s1, _d1) = validate_io_pair("/work/a file.png", "/work/other.png", true)?
+        let (_s2, d2) = validate_io_pair("/work/a file.png", "/work/out.png", false)?
+        assert d2.stat().is_none()
+
+        // Symlink input, dangling symlink, and symlink output target rejected.
+        std.sys.Fs.symlink("/work/a file.png", "/work/link_in.png")?
+        std.sys.Fs.symlink("/work/missing_target.png", "/work/dangling.png")?
+        let r_sym_in = try { open_source("/work/link_in.png")? }
+        match r_sym_in {
+            .Ok(inp) => {
+                inp.close()
+                assert false
+            },
+            .Err(err) => {
+                assert err is .SymlinkRejected { .. }
+            },
+        }
+        let r_sym_dang = try { validate_source_file("/work/dangling.png")? }
+        assert r_sym_dang is .Err(.SymlinkRejected { .. })
+        let r_sym_out = try { validate_output_target("/work/link_in.png", true)? }
+        assert r_sym_out is .Err(.SymlinkRejected { .. })
+        let r_dang_out = try { validate_output_target("/work/dangling.png", true)? }
+        assert r_dang_out is .Err(.SymlinkRejected { .. })
+        let r_sym_alias = try { validate_io_pair("/work/a file.png", "/work/link_in.png", true)? }
+        assert r_sym_alias is .Err(.SymlinkRejected { .. })
+
+        // Hardlink rejection via MemFs link_os.
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("/work/a file.png"),
+            std.path.OsPath.from_str("/work/hard.png"),
+        )?
+        let r_hl_src = try { validate_source_file("/work/a file.png")? }
+        assert r_hl_src is .Err(.HardlinkRejected { nlink: 2u64, .. })
+        let r_hl_dst = try { validate_output_target("/work/hard.png", true)? }
+        assert r_hl_dst is .Err(.HardlinkRejected { nlink: 2u64, .. })
+
+        // Direct unit check for FileKind.Other and Stat.nlink > 1.
+        let other_st = std.sys.Stat {
+            kind: .Other,
+            len: 0u64,
+            modified: std.time.Timestamp { ns: 0 },
+            inode: 42u64,
+            nlink: 1u64,
+        }
+        let r_other = try { validate_stat_regular("/dev/null", other_st)? }
+        assert r_other is .Err(.NotAFile { kind: .Other, .. })
+        let hl_st = std.sys.Stat {
+            kind: .File,
+            len: 10u64,
+            modified: std.time.Timestamp { ns: 0 },
+            inode: 43u64,
+            nlink: 2u64,
+        }
+        let r_hl = try { validate_stat_regular("/work/hl", hl_st)? }
+        assert r_hl is .Err(.HardlinkRejected { nlink: 2u64, .. })
+    }
+}
+
+test "single-handle fd probing covers all Phase 1 formats without extensions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        // Deliberately omit or mismatch extensions to prove magic-byte sniffing only.
+        std.sys.Fs.write("/m/f1.bin", make_png_bytes(12u32, 6u32, 8u8, 6u8, true, false, true))?
+        std.sys.Fs.write("/m/f2.png", make_jpeg_bytes(0xC0, 8u8, 32u16, 16u16, 3u8))?
+        std.sys.Fs.write("/m/f3.wav", make_bmp_bytes(4i32, 4i32, 24u16, 0u32, 0u32, 0u64, [0, 0, 0, 0], false, 48u64))?
+        std.sys.Fs.write("/m/f4.dat", make_qoi_bytes(8u32, 8u32, 4u8, 0u8, 2u64, true))?
+        std.sys.write_text("/m/f5.dat", "P6\n1 1\n255\nRGB")?
+        let dib = make_ico_dib_payload(8u32, 8u32, 32u16, true)
+        std.sys.Fs.write("/m/f6.jpg", make_ico_bytes(1u16, 8u8, 8u8, 32u16, dib.view_of()))?
+        std.sys.Fs.write("/m/f7.png", make_riff_wav(1u16, 2u16, 48000u32, 16u16, 1920u32, false))?
+
+        let m1 = probe_media("/m/f1.bin")?
+        assert m1 is .Image(ProbedImage { format: .Png, is_animated: true, has_alpha: true, .. })
+        let m2 = probe_media("/m/f2.png")?
+        assert m2 is .Image(ProbedImage { format: .Jpeg, .. })
+        let m3 = probe_media("/m/f3.wav")?
+        assert m3 is .Image(ProbedImage { format: .Bmp, .. })
+        let m4 = probe_media("/m/f4.dat")?
+        assert m4 is .Image(ProbedImage { format: .Qoi, has_alpha: true, .. })
+        let m5 = probe_media("/m/f5.dat")?
+        assert m5 is .Image(ProbedImage { format: .Pnm, .. })
+        let m6 = probe_media("/m/f6.jpg")?
+        assert m6 is .Image(ProbedImage { format: .Ico, has_alpha: true, .. })
+        let m7 = probe_media("/m/f7.png")?
+        assert m7 is .Audio(ProbedAudio { format: .Wav, container: .Riff, duration_ms: 10u64, .. })
+
+        // Budget admission helper forwards fastconv.domain.ResourceBudget checks.
+        let budget = fastconv.domain.ResourceBudget.from_limits(100u64, 100u64, 1u32)?
+        let img1 = probe_image("/m/f1.bin")?
+        let r_admit = try { img1.admit(budget, 4u8)? }
+        assert r_admit is .Err(.InvalidDomain { err: .BudgetExceeded })
+    }
+}
+
+test "host probe parses cpuinfo/meminfo via MemFs and Env.Fixed and rejects invalid inputs" {
+    let cpu_ok = "processor\t: 0\nmodel name\t: Test CPU\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n"
+    let mem_ok = "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n"
+
+    // Duplicate processor 0 is deduplicated -> 2 logical CPUs, 1 physical core.
+    let cp = parse_cpuinfo(cpu_ok)?
+    assert cp.logical_cpus == 2u32
+    assert cp.physical_cores == .Some(1u32)
+    assert cp.model_name == .Some("Test CPU")
+
+    // Missing MemAvailable stays explicitly .None (never fabricated).
+    let mp_no_avail = parse_meminfo("MemTotal: 4096 kB\n")?
+    assert mp_no_avail.total_bytes == 4096u64 * 1024u64
+    assert mp_no_avail.available_bytes.is_none()
+
+    // Error cases: empty cpuinfo, bad unit, MemAvailable > MemTotal, overflow, bad BLOOD_THREADS.
+    let r_c0 = try { parse_cpuinfo("")? }
+    assert r_c0 is .Err(.InvalidHostInfo { .. })
+    let r_unit = try { parse_meminfo("MemTotal: 4096 MB\n")? }
+    assert r_unit is .Err(.InvalidHostInfo { .. })
+    let r_gt = try { parse_meminfo("MemTotal: 100 kB\nMemAvailable: 200 kB\n")? }
+    assert r_gt is .Err(.InvalidHostInfo { .. })
+    let r_ov = try { parse_meminfo("MemTotal: 99999999999999999999 kB\n")? }
+    assert r_ov is .Err(.InvalidHostInfo { .. })
+    let r_bt0 = try { parse_threads_env("0")? }
+    assert r_bt0 is .Err(.InvalidThreadsEnv { .. })
+    let r_bt_big = try { parse_threads_env("999")? }
+    assert r_bt_big is .Err(.InvalidThreadsEnv { .. })
+
+    // Missing /proc files fail explicitly under Env.Empty.
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let r_miss = try { probe_host()? }
+        assert r_miss is .Err(.HostProbeUnavailable { .. })
+    }
+
+    // Valid /proc + BLOOD_THREADS override under Env.Fixed.
+    let env_map = std.sys.EnvMap.from([("BLOOD_THREADS", "4")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map) } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/cpuinfo", cpu_ok)?
+        std.sys.write_text("/proc/meminfo", mem_ok)?
+        let info = probe_host()?
+        assert info.logical_cpus == 2u32
+        assert info.total_ram_bytes == 16384000u64 * 1024u64
+        assert info.available_ram_bytes == .Some(8192000u64 * 1024u64)
+        assert info.threads_override == .Some(4u32)
+        assert info.recommended_budget.max_workers() == 4u32
+    }
+
+    // Invalid BLOOD_THREADS="0" under Env.Fixed surfaces InvalidThreadsEnv.
+    let bad_env = std.sys.EnvMap.from([("BLOOD_THREADS", "0")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move bad_env) } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/cpuinfo", cpu_ok)?
+        std.sys.write_text("/proc/meminfo", mem_ok)?
+        assert (try { probe_host()? }) is .Err(.InvalidThreadsEnv { .. })
+    }
+}

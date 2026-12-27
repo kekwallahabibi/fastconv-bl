@@ -1,0 +1,12 @@
+Package {
+    name: "fastconv.probe"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "fastconv.domain", caps: [] },
+        Dep { name: "fc.wav", caps: [] },
+        Dep { name: "fc.png", caps: [] },
+        Dep { name: "fc.ico", caps: [] },
+        Dep { name: "fc.jpeg_dec", caps: [] },
+    ]
+}
