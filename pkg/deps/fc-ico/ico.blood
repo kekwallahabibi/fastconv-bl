@@ -685,11 +685,15 @@ pub fn IconDir.entries(dir: IconDir) -> [IconDirEntry] {
 /// Entries tagged as `.Icon` carry planes/bpp metadata rather than cursor
 /// coordinates; adding one to a `.Cursor` directory resets its hotspot to the
 /// in-bounds default `(0, 0)`. Adding a `.Cursor` entry to an `.Icon` directory
-/// retags it as `.Icon` so decoding never treats its words as a hotspot.
+/// resets its planes/bpp fields to `(1, 32)` and retags it as `.Icon` so
+/// decoding never treats its words as a hotspot.
 pub fn IconDir.add_entry(mut dir: IconDir, move entry: IconDirEntry) {
     if dir.resource_type == .Cursor && entry.resource_type == .Icon {
         entry.word1 = 0u16
         entry.word2 = 0u16
+    } else if dir.resource_type == .Icon && entry.resource_type == .Cursor {
+        entry.word1 = 1u16
+        entry.word2 = 32u16
     }
     entry.resource_type = dir.resource_type
     dir.entries.push(move entry)

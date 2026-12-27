@@ -163,6 +163,8 @@ test "cursor hotspot roundtrips" {
         assert false
         return
     }
+    assert ie.planes_or_hotspot_x() == 1
+    assert ie.bits_per_pixel() == 32
     assert ie.decode()?.cursor_hotspot().is_none()
 }
 
