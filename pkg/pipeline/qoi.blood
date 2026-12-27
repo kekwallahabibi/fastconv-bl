@@ -1,0 +1,602 @@
+namespace fastconv.pipeline
+
+// Pure-Blood QOI decoder and chunk-staged encoder.
+//
+// `@overflow(wrap)` is strictly confined to the tiny pixel-hash and wrapping
+// delta byte helpers; all header geometry, offsets, and buffer limits remain
+// under Blood's default `@overflow(trap)` and explicit checked math.
+
+priv const QOI_HEADER_LEN: u64 = 14
+priv const QOI_END_LEN: u64 = 8
+priv const QOI_MAX_RUN: u64 = 62
+priv const QOI_OP_RUN: u8 = 0xC0
+priv const QOI_OP_DIFF: u8 = 0x40
+priv const QOI_OP_LUMA: u8 = 0x80
+priv const QOI_OP_RGB: u8 = 0xFE
+priv const QOI_OP_RGBA: u8 = 0xFF
+priv const QOI_END_MARKER: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+priv const QOI_CHUNK_PIXELS: u64 = 512
+// Worst case per chunk: 512 * 5 + 1 = 2561 <= 4096 bytes (L1-resident stack buffer).
+priv const QOI_STAGE_BYTES: u64 = 4096
+
+@overflow(wrap)
+priv fn qoi_hash_rgba(r: u8, g: u8, b: u8, a: u8) -> u64 {
+    let h = r * 3u8 + g * 5u8 + b * 7u8 + a * 11u8
+    (h & 63u8).to_u64()
+}
+
+@overflow(wrap)
+priv fn qoi_wrap_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn qoi_wrap_sub_u8(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+priv fn pack_rgba_key(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+priv fn qoi_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "qoi", reason: reason.clone() }
+}
+
+priv fn qoi_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "qoi", reason: reason.clone() }
+}
+
+priv fn has_qoi_magic(data: [u8]) -> bool {
+    data.len() >= 4 && data[0] == 'q' && data[1] == 'o' && data[2] == 'i' && data[3] == 'f'
+}
+
+priv fn has_qoi_end_marker(data: [u8]) -> bool {
+    let n = data.len()
+    if n < QOI_END_LEN {
+        return false
+    }
+    let start = n - QOI_END_LEN
+    let i: u64 = 0
+    while (i < QOI_END_LEN) {
+        if data[start + i] != QOI_END_MARKER[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Zero-alloc inner QOI chunk encoder for RGB8 pixels (`pixels[start..start+count*3]`).
+/// Writes opcodes into stack `stage` and returns bytes emitted into `stage`.
+pub fn qoi_encode_rgb_chunk(
+    pixels: [u8],
+    start_px: u64,
+    count: u64,
+    mut index: [u32; 64],
+    mut pr: u8,
+    mut pg: u8,
+    mut pb: u8,
+    mut run: u8,
+    mut stage: [u8; 4096],
+) -> u64 {
+    let cursor: u64 = 0
+    let prev_packed = pack_rgba_key(pr, pg, pb, 255u8)
+    let k: u64 = 0
+    while (k < count) {
+        let off = (start_px + k) * 3
+        let r = pixels[off]
+        let g = pixels[off + 1]
+        let b = pixels[off + 2]
+        let packed = pack_rgba_key(r, g, b, 255u8)
+        if packed == prev_packed {
+            run += 1
+            if run == 62 {
+                stage[cursor] = QOI_OP_RUN | (run - 1)
+                cursor += 1
+                run = 0
+            }
+            k += 1
+            continue
+        }
+        if run > 0 {
+            stage[cursor] = QOI_OP_RUN | (run - 1)
+            cursor += 1
+            run = 0
+        }
+        let h = qoi_hash_rgba(r, g, b, 255u8)
+        if index[h] == packed {
+            stage[cursor] = h.to_u8()
+            cursor += 1
+        } else {
+            index[h] = packed
+            let vr = qoi_wrap_sub_u8(r, pr)
+            let vg = qoi_wrap_sub_u8(g, pg)
+            let vb = qoi_wrap_sub_u8(b, pb)
+            let dr = qoi_wrap_add_u8(vr, 2u8)
+            let dg = qoi_wrap_add_u8(vg, 2u8)
+            let db = qoi_wrap_add_u8(vb, 2u8)
+            if (dr | dg | db) < 4 {
+                stage[cursor] = QOI_OP_DIFF | (dr << 4) | (dg << 2) | db
+                cursor += 1
+            } else {
+                let dg_luma = qoi_wrap_add_u8(vg, 32u8)
+                let rg = qoi_wrap_add_u8(qoi_wrap_sub_u8(vr, vg), 8u8)
+                let bg = qoi_wrap_add_u8(qoi_wrap_sub_u8(vb, vg), 8u8)
+                if dg_luma < 64 && (rg | bg) < 16 {
+                    stage[cursor] = QOI_OP_LUMA | dg_luma
+                    stage[cursor + 1] = (rg << 4) | bg
+                    cursor += 2
+                } else {
+                    stage[cursor] = QOI_OP_RGB
+                    stage[cursor + 1] = r
+                    stage[cursor + 2] = g
+                    stage[cursor + 3] = b
+                    cursor += 4
+                }
+            }
+        }
+        pr = r
+        pg = g
+        pb = b
+        prev_packed = packed
+        k += 1
+    }
+    cursor
+}
+
+/// Zero-alloc inner QOI chunk encoder for RGBA8 pixels.
+pub fn qoi_encode_rgba_chunk(
+    pixels: [u8],
+    start_px: u64,
+    count: u64,
+    mut index: [u32; 64],
+    mut pr: u8,
+    mut pg: u8,
+    mut pb: u8,
+    mut pa: u8,
+    mut run: u8,
+    mut stage: [u8; 4096],
+) -> u64 {
+    let cursor: u64 = 0
+    let prev_packed = pack_rgba_key(pr, pg, pb, pa)
+    let k: u64 = 0
+    while (k < count) {
+        let off = (start_px + k) * 4
+        let r = pixels[off]
+        let g = pixels[off + 1]
+        let b = pixels[off + 2]
+        let a = pixels[off + 3]
+        let packed = pack_rgba_key(r, g, b, a)
+        if packed == prev_packed {
+            run += 1
+            if run == 62 {
+                stage[cursor] = QOI_OP_RUN | (run - 1)
+                cursor += 1
+                run = 0
+            }
+            k += 1
+            continue
+        }
+        if run > 0 {
+            stage[cursor] = QOI_OP_RUN | (run - 1)
+            cursor += 1
+            run = 0
+        }
+        let h = qoi_hash_rgba(r, g, b, a)
+        if index[h] == packed {
+            stage[cursor] = h.to_u8()
+            cursor += 1
+        } else {
+            index[h] = packed
+            if a == pa {
+                let vr = qoi_wrap_sub_u8(r, pr)
+                let vg = qoi_wrap_sub_u8(g, pg)
+                let vb = qoi_wrap_sub_u8(b, pb)
+                let dr = qoi_wrap_add_u8(vr, 2u8)
+                let dg = qoi_wrap_add_u8(vg, 2u8)
+                let db = qoi_wrap_add_u8(vb, 2u8)
+                if (dr | dg | db) < 4 {
+                    stage[cursor] = QOI_OP_DIFF | (dr << 4) | (dg << 2) | db
+                    cursor += 1
+                } else {
+                    let dg_luma = qoi_wrap_add_u8(vg, 32u8)
+                    let rg = qoi_wrap_add_u8(qoi_wrap_sub_u8(vr, vg), 8u8)
+                    let bg = qoi_wrap_add_u8(qoi_wrap_sub_u8(vb, vg), 8u8)
+                    if dg_luma < 64 && (rg | bg) < 16 {
+                        stage[cursor] = QOI_OP_LUMA | dg_luma
+                        stage[cursor + 1] = (rg << 4) | bg
+                        cursor += 2
+                    } else {
+                        stage[cursor] = QOI_OP_RGB
+                        stage[cursor + 1] = r
+                        stage[cursor + 2] = g
+                        stage[cursor + 3] = b
+                        cursor += 4
+                    }
+                }
+            } else {
+                stage[cursor] = QOI_OP_RGBA
+                stage[cursor + 1] = r
+                stage[cursor + 2] = g
+                stage[cursor + 3] = b
+                stage[cursor + 4] = a
+                cursor += 5
+            }
+        }
+        pr = r
+        pg = g
+        pb = b
+        pa = a
+        prev_packed = packed
+        k += 1
+    }
+    cursor
+}
+
+/// Append `stage[0..n]` into `out`, charging `pb` before any reallocation.
+priv fn append_qoi_stage(
+    mut out: std.bytes.Bytes,
+    stage: [u8],
+    mut pb: PeakBudget,
+) -> () fails { Error } {
+    let n = stage.len()
+    if n == 0 {
+        return
+    }
+    let _ = ensure_bytes_capacity(mut out, out.len() + n, mut pb, "qoi encode output")?
+    out.push_bytes(stage)
+}
+
+/// Encode an 8-bit image frame to QOI inside reusable `out`, enforcing `pb` before growth.
+pub fn encode_qoi_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let expected = meta.byte_len("qoi encode")?
+    if pixels.len() != expected {
+        fail qoi_encode_err(path, "pixel buffer length ${pixels.len()} != expected $expected")
+    }
+    let pixel_count = meta.width.to_u64() * meta.height.to_u64()
+    let channels: u8 = match meta.format {
+        .Gray8 | .Rgb8 => 3u8,
+        .GrayAlpha8 | .Rgba8 => 4u8,
+    }
+    let max_per_px: u64 = if channels == 3 { 4 } else { 5 }
+    let worst_body = match checked_mul_u64(pixel_count, max_per_px) {
+        .Some(v) => v,
+        .None => fail qoi_encode_err(path, "QOI output size overflow"),
+    }
+    let worst_total = match checked_add_u64(QOI_HEADER_LEN + QOI_END_LEN, worst_body) {
+        .Some(v) => v,
+        .None => fail qoi_encode_err(path, "QOI output size overflow"),
+    }
+    // Initial reservation matches input length (+ header/trailer), bounded by worst case & budget.
+    let hint_base = match checked_add_u64(QOI_HEADER_LEN + QOI_END_LEN + 64, pixels.len()) {
+        .Some(v) => v,
+        .None => worst_total,
+    }
+    let init_cap = if hint_base < worst_total { hint_base } else { worst_total }
+    let _ = reset_bytes_exact(mut out, init_cap, mut pb, "qoi encode output")?
+
+    out.push_str("qoif")
+    out.push_u32_be(meta.width)
+    out.push_u32_be(meta.height)
+    out.push_byte(channels)
+    out.push_byte(0u8) // sRGB with linear alpha
+
+    let index: [u32; 64] = [0u32; 64]
+    let pr: u8 = 0
+    let pg: u8 = 0
+    let pb_ch: u8 = 0
+    let pa: u8 = 255
+    let run: u8 = 0
+    let stage: [u8; 4096] = [0u8; 4096]
+
+    match meta.format {
+        .Rgb8 => {
+            let px: u64 = 0
+            while (px < pixel_count) {
+                if (px & 4095) == 0 { check_cancelled(cancel)? }
+                let rem = pixel_count - px
+                let chunk = if rem < QOI_CHUNK_PIXELS { rem } else { QOI_CHUNK_PIXELS }
+                let written = qoi_encode_rgb_chunk(
+                    pixels,
+                    px,
+                    chunk,
+                    mut index,
+                    mut pr,
+                    mut pg,
+                    mut pb_ch,
+                    mut run,
+                    mut stage,
+                )
+                append_qoi_stage(mut out, stage[0..written], mut pb)?
+                px += chunk
+            }
+        },
+        .Rgba8 => {
+            let px: u64 = 0
+            while (px < pixel_count) {
+                if (px & 4095) == 0 { check_cancelled(cancel)? }
+                let rem = pixel_count - px
+                let chunk = if rem < QOI_CHUNK_PIXELS { rem } else { QOI_CHUNK_PIXELS }
+                let written = qoi_encode_rgba_chunk(
+                    pixels,
+                    px,
+                    chunk,
+                    mut index,
+                    mut pr,
+                    mut pg,
+                    mut pb_ch,
+                    mut pa,
+                    mut run,
+                    mut stage,
+                )
+                append_qoi_stage(mut out, stage[0..written], mut pb)?
+                px += chunk
+            }
+        },
+        .Gray8 | .GrayAlpha8 => {
+            let has_alpha = meta.format == .GrayAlpha8
+            let prev_packed = pack_rgba_key(0, 0, 0, 255)
+            let px: u64 = 0
+            while (px < pixel_count) {
+                if (px & 4095) == 0 { check_cancelled(cancel)? }
+                let cursor: u64 = 0
+                let rem = pixel_count - px
+                let chunk = if rem < QOI_CHUNK_PIXELS { rem } else { QOI_CHUNK_PIXELS }
+                let k: u64 = 0
+                while (k < chunk) {
+                    let v: u8 = if has_alpha { pixels[(px + k) * 2] } else { pixels[px + k] }
+                    let a: u8 = if has_alpha { pixels[(px + k) * 2 + 1] } else { 255u8 }
+                    let packed = pack_rgba_key(v, v, v, a)
+                    if packed == prev_packed {
+                        run += 1
+                        if run == 62 {
+                            stage[cursor] = QOI_OP_RUN | (run - 1)
+                            cursor += 1
+                            run = 0
+                        }
+                        k += 1
+                        continue
+                    }
+                    if run > 0 {
+                        stage[cursor] = QOI_OP_RUN | (run - 1)
+                        cursor += 1
+                        run = 0
+                    }
+                    let h = qoi_hash_rgba(v, v, v, a)
+                    if index[h] == packed {
+                        stage[cursor] = h.to_u8()
+                        cursor += 1
+                    } else {
+                        index[h] = packed
+                        if a == pa {
+                            let dv = qoi_wrap_sub_u8(v, pg)
+                            let d = qoi_wrap_add_u8(dv, 2u8)
+                            if d < 4 {
+                                stage[cursor] = QOI_OP_DIFF | (d << 4) | (d << 2) | d
+                                cursor += 1
+                            } else {
+                                let dg_luma = qoi_wrap_add_u8(dv, 32u8)
+                                if dg_luma < 64 {
+                                    stage[cursor] = QOI_OP_LUMA | dg_luma
+                                    stage[cursor + 1] = 0x88u8
+                                    cursor += 2
+                                } else {
+                                    stage[cursor] = QOI_OP_RGB
+                                    stage[cursor + 1] = v
+                                    stage[cursor + 2] = v
+                                    stage[cursor + 3] = v
+                                    cursor += 4
+                                }
+                            }
+                        } else {
+                            stage[cursor] = QOI_OP_RGBA
+                            stage[cursor + 1] = v
+                            stage[cursor + 2] = v
+                            stage[cursor + 3] = v
+                            stage[cursor + 4] = a
+                            cursor += 5
+                        }
+                    }
+                    pg = v
+                    pa = a
+                    prev_packed = packed
+                    k += 1
+                }
+                append_qoi_stage(mut out, stage[0..cursor], mut pb)?
+                px += chunk
+            }
+        },
+    }
+
+    if run > 0 {
+        let last_run: [u8; 1] = [QOI_OP_RUN | (run - 1)]
+        append_qoi_stage(mut out, last_run, mut pb)?
+    }
+    append_qoi_stage(mut out, QOI_END_MARKER, mut pb)?
+    let _ = QOI_STAGE_BYTES
+}
+
+/// Decode a QOI image byte slice into reusable `out`, enforcing `pb` before allocation
+/// and validating magic, dimensions, channels, colorspace, end marker, run bounds,
+/// and zero trailing bytes.
+pub fn decode_qoi_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let total_bytes = data.len()
+    if total_bytes < QOI_HEADER_LEN + QOI_END_LEN {
+        fail qoi_decode_err(path, "truncated QOI image")
+    }
+    if !has_qoi_magic(data) {
+        fail qoi_decode_err(path, "invalid QOI magic bytes")
+    }
+    if !has_qoi_end_marker(data) {
+        fail qoi_decode_err(path, "invalid or missing QOI end marker")
+    }
+    let width = std.bytes.load_u32_be(data, 4)
+    let height = std.bytes.load_u32_be(data, 8)
+    let channels = data[12]
+    let colorspace = data[13]
+    if channels != 3 && channels != 4 {
+        fail qoi_decode_err(path, "invalid QOI channel count $channels")
+    }
+    if colorspace != 0 && colorspace != 1 {
+        fail qoi_decode_err(path, "invalid QOI colorspace $colorspace")
+    }
+    let pixel_count = validate_image_dims(width, height, path, "qoi")?
+    let stream_len = total_bytes - QOI_HEADER_LEN - QOI_END_LEN
+    let min_stream = match checked_div_ceil_u64(pixel_count, QOI_MAX_RUN) {
+        .Some(v) => v,
+        .None => fail qoi_decode_err(path, "QOI minimum stream check overflow"),
+    }
+    if stream_len < min_stream {
+        fail qoi_decode_err(path, "bitstream ($stream_len bytes) too short for $pixel_count pixels")
+    }
+    let format: PixelFormat = if channels == 3 { .Rgb8 } else { .Rgba8 }
+    let out_bpp = channels.to_u64()
+    let out_len = checked_frame_bytes(width, height, out_bpp, "qoi decode")?
+
+    let _reserved = reset_bytes_exact(mut out, out_len, mut pb, "qoi decode output")?
+    resize_bytes_zero(mut out, out_len)
+
+    let stream = data[QOI_HEADER_LEN..(total_bytes - QOI_END_LEN)]
+    let dst = out.slice_mut(0, out_len)
+    let idx_r: [u8; 64] = [0u8; 64]
+    let idx_g: [u8; 64] = [0u8; 64]
+    let idx_b: [u8; 64] = [0u8; 64]
+    let idx_a: [u8; 64] = [0u8; 64]
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    let pos: u64 = 0
+    let out_px: u64 = 0
+    let steps: u64 = 0
+
+    while (out_px < pixel_count) {
+        if (steps & 4095) == 0 {
+            check_cancelled(cancel)?
+        }
+        steps += 1
+        if pos >= stream_len {
+            fail qoi_decode_err(path, "unexpected end of QOI bitstream")
+        }
+        let b1 = stream[pos]
+        pos += 1
+        if b1 == QOI_OP_RGB {
+            if pos + 3 > stream_len {
+                fail qoi_decode_err(path, "truncated QOI_OP_RGB chunk")
+            }
+            r = stream[pos]
+            g = stream[pos + 1]
+            b = stream[pos + 2]
+            pos += 3
+            let h = qoi_hash_rgba(r, g, b, a)
+            idx_r[h] = r
+            idx_g[h] = g
+            idx_b[h] = b
+            idx_a[h] = a
+        } else if b1 == QOI_OP_RGBA {
+            if pos + 4 > stream_len {
+                fail qoi_decode_err(path, "truncated QOI_OP_RGBA chunk")
+            }
+            r = stream[pos]
+            g = stream[pos + 1]
+            b = stream[pos + 2]
+            a = stream[pos + 3]
+            pos += 4
+            let h = qoi_hash_rgba(r, g, b, a)
+            idx_r[h] = r
+            idx_g[h] = g
+            idx_b[h] = b
+            idx_a[h] = a
+        } else {
+            let tag = b1 & 0xC0
+            if tag == 0x00 {
+                let h = (b1 & 0x3F).to_u64()
+                r = idx_r[h]
+                g = idx_g[h]
+                b = idx_b[h]
+                a = idx_a[h]
+            } else if tag == 0x40 {
+                r = qoi_wrap_add_u8(r, qoi_wrap_sub_u8((b1 >> 4) & 0x03u8, 2u8))
+                g = qoi_wrap_add_u8(g, qoi_wrap_sub_u8((b1 >> 2) & 0x03u8, 2u8))
+                b = qoi_wrap_add_u8(b, qoi_wrap_sub_u8(b1 & 0x03u8, 2u8))
+                let h = qoi_hash_rgba(r, g, b, a)
+                idx_r[h] = r
+                idx_g[h] = g
+                idx_b[h] = b
+                idx_a[h] = a
+            } else if tag == 0x80 {
+                if pos >= stream_len {
+                    fail qoi_decode_err(path, "truncated QOI_OP_LUMA chunk")
+                }
+                let b2 = stream[pos]
+                pos += 1
+                let vg = qoi_wrap_sub_u8(b1 & 0x3Fu8, 32u8)
+                let dr = qoi_wrap_add_u8(vg, qoi_wrap_sub_u8((b2 >> 4) & 0x0Fu8, 8u8))
+                let db = qoi_wrap_add_u8(vg, qoi_wrap_sub_u8(b2 & 0x0Fu8, 8u8))
+                r = qoi_wrap_add_u8(r, dr)
+                g = qoi_wrap_add_u8(g, vg)
+                b = qoi_wrap_add_u8(b, db)
+                let h = qoi_hash_rgba(r, g, b, a)
+                idx_r[h] = r
+                idx_g[h] = g
+                idx_b[h] = b
+                idx_a[h] = a
+            } else {
+                let run = (b1 & 0x3F).to_u64() + 1
+                if run > pixel_count - out_px {
+                    fail qoi_decode_err(path, "QOI_OP_RUN exceeds image pixel count")
+                }
+                // QOI reference decoder updates the running index on QOI_OP_RUN as well.
+                let h = qoi_hash_rgba(r, g, b, a)
+                idx_r[h] = r
+                idx_g[h] = g
+                idx_b[h] = b
+                idx_a[h] = a
+                let k: u64 = 0
+                while (k < run) {
+                    let off = (out_px + k) * out_bpp
+                    dst[off] = r
+                    dst[off + 1] = g
+                    dst[off + 2] = b
+                    if channels == 4 {
+                        dst[off + 3] = a
+                    }
+                    k += 1
+                }
+                out_px += run
+                continue
+            }
+        }
+        let off = out_px * out_bpp
+        dst[off] = r
+        dst[off + 1] = g
+        dst[off + 2] = b
+        if channels == 4 {
+            dst[off + 3] = a
+        }
+        out_px += 1
+    }
+
+    if pos != stream_len {
+        let trailing = stream_len - pos
+        fail qoi_decode_err(path, "QOI bitstream has $trailing unexpected trailing byte(s)")
+    }
+
+    FrameMeta { width: width, height: height, format: format }
+}

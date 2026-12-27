@@ -1,0 +1,13 @@
+Package {
+    name: "fastconv.pipeline"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "fastconv.domain", caps: [] },
+        Dep { name: "fc.wav", caps: [] },
+        Dep { name: "fc.png", caps: [] },
+        Dep { name: "fc.jpeg_dec", caps: [] },
+        Dep { name: "fc.jpeg_enc", caps: [] },
+        Dep { name: "fc.ico", caps: [] },
+    ]
+}

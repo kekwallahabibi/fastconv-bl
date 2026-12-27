@@ -1,0 +1,1025 @@
+namespace fastconv.pipeline
+
+// Pure-Blood BMP decoder and encoder with row-streaming scratch reuse,
+// checked wide `u64` stride math, full DIB/RLE/BITFIELDS support, and
+// bounded `std.tasks.par_for_chunks_mut` row-band swizzling.
+
+priv const BMP_FILE_HEADER_LEN: u64 = 14
+priv const BMP_INFO_HEADER_LEN: u64 = 40
+priv const BMP_V4_HEADER_LEN: u64 = 108
+priv const MAX_U32_U64: u64 = 4294967295
+priv const BMP_PAR_MIN_HEIGHT: u32 = 32
+
+/// Contiguous bitmask descriptor used for `BI_BITFIELDS` / `BI_ALPHABITFIELDS`.
+@derive(Copy, Eq)
+priv struct BitMask {
+    priv mask: u32
+    priv shift: u32
+    priv bits: u32
+}
+
+priv fn is_contiguous_mask(mask: u32) -> bool {
+    if mask == 0 {
+        return true
+    }
+    let shifted = mask >> std.u32.trailing_zeros(mask)
+    if shifted == std.u32.MAX {
+        return true
+    }
+    (shifted & (shifted + 1)) == 0
+}
+
+priv fn bit_mask_from(mask: u32) -> BitMask {
+    if mask == 0 {
+        return BitMask { mask: 0, shift: 0, bits: 0 }
+    }
+    let shift = std.u32.trailing_zeros(mask)
+    let bits = std.u32.popcount(mask >> shift)
+    BitMask { mask: mask, shift: shift, bits: bits }
+}
+
+priv fn bit_mask_extract_u8(bm: BitMask, value: u32) -> u8 {
+    if bm.mask == 0 || bm.bits == 0 {
+        return 0u8
+    }
+    let raw = (value & bm.mask) >> bm.shift
+    if bm.bits == 8 {
+        return raw.to_u8()
+    }
+    let max_val = (1u64 << bm.bits.to_u64()) - 1
+    let scaled = (raw.to_u64() * 255 + max_val / 2) / max_val
+    if scaled > 255 { 255u8 } else { scaled.to_u8() }
+}
+
+priv fn is_known_dib_size(size: u32) -> bool {
+    size == 12 || size == 40 || size == 52 || size == 56 || size == 108 || size == 124
+}
+
+priv fn bmp_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "bmp", reason: reason.clone() }
+}
+
+priv fn bmp_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "bmp", reason: reason.clone() }
+}
+
+priv fn load_u16_le(src: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(src, at)
+}
+
+priv fn load_u32_le(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(src, at)
+}
+
+/// Write a 32-bit little-endian integer into `dst[at..at+4]`.
+priv fn store_u32_le(mut dst: [u8], at: u64, val: u32) {
+    dst[at] = (val & 0xFF).to_u8()
+    dst[at + 1] = ((val >> 8) & 0xFF).to_u8()
+    dst[at + 2] = ((val >> 16) & 0xFF).to_u8()
+    dst[at + 3] = ((val >> 24) & 0xFF).to_u8()
+}
+
+/// Write a 16-bit little-endian integer into `dst[at..at+2]`.
+priv fn store_u16_le(mut dst: [u8], at: u64, val: u16) {
+    let x = val.to_u32()
+    dst[at] = (x & 0xFF).to_u8()
+    dst[at + 1] = ((x >> 8) & 0xFF).to_u8()
+}
+
+/// Zero-alloc inner row swizzle: converts `width` RGB24 pixels in `src` to BGR24 in `dst`
+/// and zeros any trailing 4-byte scanline padding.
+pub fn swizzle_rgb24_to_bgr24_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let si = x * 3
+        let di = x * 3
+        dst[di] = src[si + 2]
+        dst[di + 1] = src[si + 1]
+        dst[di + 2] = src[si]
+        x += 1
+    }
+    let pad_start = width * 3
+    let dlen = dst.len()
+    let p = pad_start
+    while (p < dlen) {
+        dst[p] = 0u8
+        p += 1
+    }
+}
+
+/// Zero-alloc inner row swizzle: converts `width` RGBA32 pixels in `src` to BGRA32 in `dst`.
+pub fn swizzle_rgba32_to_bgra32_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let i = x * 4
+        dst[i] = src[i + 2]
+        dst[i + 1] = src[i + 1]
+        dst[i + 2] = src[i]
+        dst[i + 3] = src[i + 3]
+        x += 1
+    }
+}
+
+/// Zero-alloc inner row swizzle: expands `width` GrayAlpha8 pixels to BGRA32 in `dst`.
+priv fn swizzle_la8_to_bgra32_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let si = x * 2
+        let di = x * 4
+        let v = src[si]
+        dst[di] = v
+        dst[di + 1] = v
+        dst[di + 2] = v
+        dst[di + 3] = src[si + 1]
+        x += 1
+    }
+}
+
+/// Zero-alloc inner row swizzle: converts `width` BGR24 pixels in `src` to RGB24 in `dst`.
+priv fn swizzle_bgr24_to_rgb24_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let i = x * 3
+        dst[i] = src[i + 2]
+        dst[i + 1] = src[i + 1]
+        dst[i + 2] = src[i]
+        x += 1
+    }
+}
+
+/// Zero-alloc inner row swizzle: converts `width` BGRX32 pixels in `src` to opaque RGB24 in `dst`.
+priv fn swizzle_bgrx32_to_rgb24_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let si = x * 4
+        let di = x * 3
+        dst[di] = src[si + 2]
+        dst[di + 1] = src[si + 1]
+        dst[di + 2] = src[si]
+        x += 1
+    }
+}
+
+/// Zero-alloc inner row swizzle: converts `width` BGRA32 pixels in `src` to RGBA32 in `dst`.
+priv fn swizzle_bgra32_to_rgba32_row(src: [u8], mut dst: [u8], width: u64) {
+    let x: u64 = 0
+    while (x < width) {
+        let i = x * 4
+        dst[i] = src[i + 2]
+        dst[i + 1] = src[i + 1]
+        dst[i + 2] = src[i]
+        dst[i + 3] = src[i + 3]
+        x += 1
+    }
+}
+
+/// Compute `chunk_rows` so `par_for_chunks_mut` never spawns more than `max_workers` chunks.
+priv fn band_chunk_bytes(height: u64, dst_row_bytes: u64, max_workers: u32) -> u64 {
+    let w = if max_workers == 0 { 1u64 } else { max_workers.to_u64() }
+    let rows_per_chunk = match checked_div_ceil_u64(height, w) {
+        .Some(v) => if v == 0 { 1u64 } else { v },
+        .None => height,
+    }
+    rows_per_chunk * dst_row_bytes
+}
+
+@derive(Eq)
+priv struct ParsedBmp {
+    priv width: u32
+    priv height: u32
+    priv top_down: bool
+    priv bit_count: u16
+    priv compression: u32
+    priv dib_size: u32
+    priv colors_used: u32
+    priv pixel_offset: u64
+    priv pixel_end: u64
+    priv header_end: u64
+    priv row_stride: u64
+    priv mask_r: BitMask
+    priv mask_g: BitMask
+    priv mask_b: BitMask
+    priv mask_a: BitMask
+}
+
+priv fn parse_bmp_signed_dims(path: str, raw_w_bits: u32, raw_h_bits: u32) -> (u32, u32, bool) fails { Error } {
+    if raw_w_bits == 0 || (raw_w_bits & 0x8000_0000) != 0 {
+        fail bmp_decode_err(path, "width must be positive and fit in i32")
+    }
+    if raw_h_bits == 0 || raw_h_bits == 0x8000_0000 {
+        fail bmp_decode_err(path, "height is zero or i32.MIN")
+    }
+    if (raw_h_bits & 0x8000_0000) != 0 {
+        let abs_h = (0x1_0000_0000u64 - raw_h_bits.to_u64()).to_u32()
+        (raw_w_bits, abs_h, true)
+    } else {
+        (raw_w_bits, raw_h_bits, false)
+    }
+}
+
+priv fn parse_bmp_masks(
+    path: str,
+    data: [u8],
+    dib_size: u32,
+    bpp: u16,
+    pixel_offset: u64,
+    compression: u32,
+) -> (BitMask, BitMask, BitMask, BitMask) fails { Error } {
+    let zero = bit_mask_from(0)
+    if compression != 3 && compression != 6 {
+        return (zero, zero, zero, zero)
+    }
+    let has_alpha_mask = compression == 6 || dib_size >= 56
+    let needed: u64 = if has_alpha_mask { 16 } else { 12 }
+    if 54 + needed > pixel_offset || 54 + needed > data.len() {
+        fail bmp_decode_err(path, "truncated BI_BITFIELDS channel masks")
+    }
+    let r = load_u32_le(data, 54)
+    let g = load_u32_le(data, 58)
+    let b = load_u32_le(data, 62)
+    let a = if has_alpha_mask { load_u32_le(data, 66) } else { 0u32 }
+    if r == 0 || g == 0 || b == 0 {
+        fail bmp_decode_err(path, "BI_BITFIELDS has zero RGB channel mask")
+    }
+    if !is_contiguous_mask(r) || !is_contiguous_mask(g) || !is_contiguous_mask(b) || !is_contiguous_mask(a) {
+        fail bmp_decode_err(path, "BI_BITFIELDS has non-contiguous channel mask")
+    }
+    if (r & g) != 0 || (r & b) != 0 || (g & b) != 0 || ((r | g | b) & a) != 0 {
+        fail bmp_decode_err(path, "BI_BITFIELDS has overlapping channel masks")
+    }
+    if bpp == 16 && ((r | g | b | a) >> 16) != 0 {
+        fail bmp_decode_err(path, "16-bit BI_BITFIELDS mask exceeds 16 bits")
+    }
+    (bit_mask_from(r), bit_mask_from(g), bit_mask_from(b), bit_mask_from(a))
+}
+
+priv fn parse_bmp_header(path: str, data: [u8]) -> ParsedBmp fails { Error } {
+    let total = data.len()
+    if total < 26 || data[0] != 'B' || data[1] != 'M' {
+        fail bmp_decode_err(path, "invalid or truncated BMP header")
+    }
+    let pixel_offset = load_u32_le(data, 10).to_u64()
+    let dib_size = load_u32_le(data, 14)
+    if !is_known_dib_size(dib_size) {
+        fail bmp_decode_err(path, "unsupported DIB header size $dib_size")
+    }
+    let header_end = BMP_FILE_HEADER_LEN + dib_size.to_u64()
+    if pixel_offset < header_end || pixel_offset > total {
+        fail bmp_decode_err(path, "pixel offset $pixel_offset out of bounds (header_end=$header_end, len=$total)")
+    }
+
+    let width: u32 = 0
+    let height: u32 = 0
+    let top_down = false
+    let planes: u16 = 0
+    let bpp: u16 = 0
+    let comp: u32 = 0
+    let colors_used: u32 = 0
+
+    if dib_size == 12 {
+        width = load_u16_le(data, 18).to_u32()
+        height = load_u16_le(data, 20).to_u32()
+        planes = load_u16_le(data, 22)
+        bpp = load_u16_le(data, 24)
+        comp = 0
+        colors_used = 0
+    } else {
+        if total < 54 {
+            fail bmp_decode_err(path, "truncated BITMAPINFOHEADER")
+        }
+        let (pw, ph, td) = parse_bmp_signed_dims(path, load_u32_le(data, 18), load_u32_le(data, 22))?
+        width = pw
+        height = ph
+        top_down = td
+        planes = load_u16_le(data, 26)
+        bpp = load_u16_le(data, 28)
+        comp = load_u32_le(data, 30)
+        colors_used = load_u32_le(data, 46)
+    }
+
+    if planes != 1 {
+        fail bmp_decode_err(path, "unsupported BMP plane count $planes")
+    }
+    let _pixels = validate_image_dims(width, height, path, "bmp")?
+
+    match comp {
+        0 => {
+            if bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 {
+                fail bmp_decode_err(path, "unsupported uncompressed BMP bit depth $bpp")
+            }
+            if dib_size == 12 && bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 {
+                fail bmp_decode_err(path, "unsupported BITMAPCOREHEADER bit depth $bpp")
+            }
+        },
+        1 => {
+            if dib_size == 12 || bpp != 8 || top_down {
+                fail bmp_decode_err(path, "BI_RLE8 requires bottom-up 8-bit BITMAPINFOHEADER")
+            }
+        },
+        2 => {
+            if dib_size == 12 || bpp != 4 || top_down {
+                fail bmp_decode_err(path, "BI_RLE4 requires bottom-up 4-bit BITMAPINFOHEADER")
+            }
+        },
+        3 | 6 => {
+            if dib_size == 12 || (bpp != 16 && bpp != 32) {
+                fail bmp_decode_err(path, "BI_BITFIELDS requires 16-bit or 32-bit pixels")
+            }
+        },
+        other => fail bmp_decode_err(path, "unsupported BMP compression $other"),
+    }
+
+    let row_bits = match checked_mul_u64(width.to_u64(), bpp.to_u64()) {
+        .Some(v) => v,
+        .None => fail bmp_decode_err(path, "row bit count overflow"),
+    }
+    let row_words = match checked_div_ceil_u64(row_bits, 32) {
+        .Some(v) => v,
+        .None => fail bmp_decode_err(path, "row stride overflow"),
+    }
+    let row_stride = match checked_mul_u64(row_words, 4) {
+        .Some(v) => v,
+        .None => fail bmp_decode_err(path, "row stride overflow"),
+    }
+
+    let pixel_end = total
+    if comp == 0 || comp == 3 || comp == 6 {
+        let req = match checked_mul_u64(row_stride, height.to_u64()) {
+            .Some(v) => v,
+            .None => fail bmp_decode_err(path, "pixel payload size overflow"),
+        }
+        let end = match checked_add_u64(pixel_offset, req) {
+            .Some(v) => v,
+            .None => fail bmp_decode_err(path, "pixel payload offset overflow"),
+        }
+        if end > total {
+            fail bmp_decode_err(path, "truncated BMP pixel payload")
+        }
+        pixel_end = end
+    } else if total - pixel_offset < 2 {
+        fail bmp_decode_err(path, "truncated RLE BMP payload")
+    }
+
+    let (mr, mg, mb, ma) = parse_bmp_masks(path, data, dib_size, bpp, pixel_offset, comp)?
+    ParsedBmp {
+        width: width,
+        height: height,
+        top_down: top_down,
+        bit_count: bpp,
+        compression: comp,
+        dib_size: dib_size,
+        colors_used: colors_used,
+        pixel_offset: pixel_offset,
+        pixel_end: pixel_end,
+        header_end: header_end,
+        row_stride: row_stride,
+        mask_r: mr,
+        mask_g: mg,
+        mask_b: mb,
+        mask_a: ma,
+    }
+}
+
+/// Validate and load palette RGB entries into caller-provided stack array `palette` (768 bytes).
+priv fn load_bmp_palette(
+    path: str,
+    data: [u8],
+    bmp: ParsedBmp,
+    mut palette: [u8; 768],
+) -> u64 fails { Error } {
+    let max_colors: u64 = 1u64 << bmp.bit_count.to_u64()
+    let entry_size: u64 = if bmp.dib_size == 12 { 3 } else { 4 }
+    let pal_len = bmp.pixel_offset - bmp.header_end
+    let entry_count: u64 = if bmp.dib_size == 12 {
+        let count = pal_len / entry_size
+        let clamped = if count > max_colors { max_colors } else { count }
+        if bmp.bit_count == 1 && clamped < 2 {
+            fail bmp_decode_err(path, "1-bit BITMAPCOREHEADER requires 2 palette entries")
+        }
+        clamped
+    } else {
+        let declared = if bmp.colors_used == 0 { max_colors } else { bmp.colors_used.to_u64() }
+        if declared > max_colors {
+            fail bmp_decode_err(path, "biClrUsed $declared exceeds max palette size $max_colors")
+        }
+        let needed = match checked_mul_u64(declared, entry_size) {
+            .Some(v) => v,
+            .None => fail bmp_decode_err(path, "palette byte size overflow"),
+        }
+        if pal_len < needed {
+            fail bmp_decode_err(path, "truncated indexed BMP palette")
+        }
+        declared
+    }
+    if entry_count == 0 {
+        fail bmp_decode_err(path, "indexed BMP has empty palette")
+    }
+    let i: u64 = 0
+    while (i < entry_count) {
+        let src = bmp.header_end + i * entry_size
+        let dst = i * 3
+        palette[dst] = data[src + 2]
+        palette[dst + 1] = data[src + 1]
+        palette[dst + 2] = data[src]
+        i += 1
+    }
+    entry_count
+}
+
+/// Pre-fill RGB canvas with `palette[0]` per BMP spec for delta-skipped/EOL/EOB pixels.
+priv fn fill_rle_background(
+    mut out: [u8],
+    w: u64,
+    h: u64,
+    palette: [u8; 768],
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    let bg_r = palette[0]
+    let bg_g = palette[1]
+    let bg_b = palette[2]
+    if bg_r == 0 && bg_g == 0 && bg_b == 0 {
+        // Output buffer is already zero-filled by `resize_bytes_zero`.
+        return
+    }
+    let total_pixels = w * h
+    let p: u64 = 0
+    while (p < total_pixels) {
+        if (p & 4095) == 0 {
+            check_cancelled(cancel)?
+        }
+        let off = p * 3
+        out[off] = bg_r
+        out[off + 1] = bg_g
+        out[off + 2] = bg_b
+        p += 1
+    }
+}
+
+priv fn decode_rle8(
+    path: str,
+    stream: [u8],
+    bmp: ParsedBmp,
+    palette: [u8; 768],
+    entry_count: u64,
+    mut out: [u8],
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    let w = bmp.width.to_u64()
+    let h = bmp.height.to_u64()
+    fill_rle_background(mut out, w, h, palette, cancel)?
+    let dst_row_bytes = w * 3
+    let x: u64 = 0
+    let y: u64 = 0
+    let pos: u64 = 0
+    let slen = stream.len()
+    let steps: u64 = 0
+
+    loop {
+        if (steps & 1023) == 0 {
+            check_cancelled(cancel)?
+        }
+        steps += 1
+        if pos + 2 > slen {
+            fail bmp_decode_err(path, "truncated BI_RLE8 stream (missing end-of-bitmap marker)")
+        }
+        let count = stream[pos].to_u64()
+        let second = stream[pos + 1].to_u64()
+        pos += 2
+        if count > 0 {
+            if y >= h || count > w - x {
+                fail bmp_decode_err(path, "BI_RLE8 run overflows image bounds")
+            }
+            if second >= entry_count {
+                fail bmp_decode_err(path, "BI_RLE8 palette index $second out of bounds")
+            }
+            let r = palette[second * 3]
+            let g = palette[second * 3 + 1]
+            let b = palette[second * 3 + 2]
+            let dst_y = h - 1 - y
+            let row_base = dst_y * dst_row_bytes
+            let k: u64 = 0
+            while (k < count) {
+                let off = row_base + (x + k) * 3
+                out[off] = r
+                out[off + 1] = g
+                out[off + 2] = b
+                k += 1
+            }
+            x += count
+        } else if second == 0 {
+            // End of line.
+            if y >= h {
+                fail bmp_decode_err(path, "BI_RLE8 EOL past image height")
+            }
+            x = 0
+            y += 1
+        } else if second == 1 {
+            // End of bitmap.
+            return
+        } else if second == 2 {
+            // Delta move (dx, dy).
+            if pos + 2 > slen {
+                fail bmp_decode_err(path, "truncated BI_RLE8 delta command")
+            }
+            let dx = stream[pos].to_u64()
+            let dy = stream[pos + 1].to_u64()
+            pos += 2
+            let nx = match checked_add_u64(x, dx) {
+                .Some(v) => v,
+                .None => fail bmp_decode_err(path, "BI_RLE8 delta x overflow"),
+            }
+            let ny = match checked_add_u64(y, dy) {
+                .Some(v) => v,
+                .None => fail bmp_decode_err(path, "BI_RLE8 delta y overflow"),
+            }
+            if nx > w || ny >= h {
+                fail bmp_decode_err(path, "BI_RLE8 delta jumps out of bounds")
+            }
+            x = nx
+            y = ny
+        } else {
+            // Absolute run of `second` literal palette indices, word-aligned.
+            let n = second
+            if y >= h || n > w - x {
+                fail bmp_decode_err(path, "BI_RLE8 absolute run overflows image bounds")
+            }
+            let padded = if (n & 1) == 1 { n + 1 } else { n }
+            if pos + padded > slen {
+                fail bmp_decode_err(path, "truncated BI_RLE8 absolute run")
+            }
+            let dst_y = h - 1 - y
+            let row_base = dst_y * dst_row_bytes
+            let k: u64 = 0
+            while (k < n) {
+                let idx = stream[pos + k].to_u64()
+                if idx >= entry_count {
+                    fail bmp_decode_err(path, "BI_RLE8 absolute palette index $idx out of bounds")
+                }
+                let off = row_base + (x + k) * 3
+                out[off] = palette[idx * 3]
+                out[off + 1] = palette[idx * 3 + 1]
+                out[off + 2] = palette[idx * 3 + 2]
+                k += 1
+            }
+            x += n
+            pos += padded
+        }
+    }
+}
+
+priv fn decode_rle4(
+    path: str,
+    stream: [u8],
+    bmp: ParsedBmp,
+    palette: [u8; 768],
+    entry_count: u64,
+    mut out: [u8],
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    let w = bmp.width.to_u64()
+    let h = bmp.height.to_u64()
+    fill_rle_background(mut out, w, h, palette, cancel)?
+    let dst_row_bytes = w * 3
+    let x: u64 = 0
+    let y: u64 = 0
+    let pos: u64 = 0
+    let slen = stream.len()
+    let steps: u64 = 0
+
+    loop {
+        if (steps & 1023) == 0 {
+            check_cancelled(cancel)?
+        }
+        steps += 1
+        if pos + 2 > slen {
+            fail bmp_decode_err(path, "truncated BI_RLE4 stream (missing end-of-bitmap marker)")
+        }
+        let count = stream[pos].to_u64()
+        let second = stream[pos + 1].to_u64()
+        pos += 2
+        if count > 0 {
+            if y >= h || count > w - x {
+                fail bmp_decode_err(path, "BI_RLE4 run overflows image bounds")
+            }
+            let hi = (second >> 4) & 0x0F
+            let lo = second & 0x0F
+            if hi >= entry_count || (count >= 2 && lo >= entry_count) {
+                fail bmp_decode_err(path, "BI_RLE4 palette index out of bounds")
+            }
+            let dst_y = h - 1 - y
+            let row_base = dst_y * dst_row_bytes
+            let k: u64 = 0
+            while (k < count) {
+                let idx = if (k & 1) == 0 { hi } else { lo }
+                let off = row_base + (x + k) * 3
+                out[off] = palette[idx * 3]
+                out[off + 1] = palette[idx * 3 + 1]
+                out[off + 2] = palette[idx * 3 + 2]
+                k += 1
+            }
+            x += count
+        } else if second == 0 {
+            if y >= h {
+                fail bmp_decode_err(path, "BI_RLE4 EOL past image height")
+            }
+            x = 0
+            y += 1
+        } else if second == 1 {
+            return
+        } else if second == 2 {
+            if pos + 2 > slen {
+                fail bmp_decode_err(path, "truncated BI_RLE4 delta command")
+            }
+            let dx = stream[pos].to_u64()
+            let dy = stream[pos + 1].to_u64()
+            pos += 2
+            let nx = match checked_add_u64(x, dx) {
+                .Some(v) => v,
+                .None => fail bmp_decode_err(path, "BI_RLE4 delta x overflow"),
+            }
+            let ny = match checked_add_u64(y, dy) {
+                .Some(v) => v,
+                .None => fail bmp_decode_err(path, "BI_RLE4 delta y overflow"),
+            }
+            if nx > w || ny >= h {
+                fail bmp_decode_err(path, "BI_RLE4 delta jumps out of bounds")
+            }
+            x = nx
+            y = ny
+        } else {
+            let n = second
+            if y >= h || n > w - x {
+                fail bmp_decode_err(path, "BI_RLE4 absolute run overflows image bounds")
+            }
+            let byte_count = (n + 1) / 2
+            let padded = if (byte_count & 1) == 1 { byte_count + 1 } else { byte_count }
+            if pos + padded > slen {
+                fail bmp_decode_err(path, "truncated BI_RLE4 absolute run")
+            }
+            let dst_y = h - 1 - y
+            let row_base = dst_y * dst_row_bytes
+            let k: u64 = 0
+            while (k < n) {
+                let byte_val = stream[pos + (k / 2)].to_u64()
+                let idx = if (k & 1) == 0 { (byte_val >> 4) & 0x0F } else { byte_val & 0x0F }
+                if idx >= entry_count {
+                    fail bmp_decode_err(path, "BI_RLE4 absolute palette index $idx out of bounds")
+                }
+                let off = row_base + (x + k) * 3
+                out[off] = palette[idx * 3]
+                out[off + 1] = palette[idx * 3 + 1]
+                out[off + 2] = palette[idx * 3 + 2]
+                k += 1
+            }
+            x += n
+            pos += padded
+        }
+    }
+}
+
+/// Decode a BMP image byte slice into reusable `out` (`out.clear()` first),
+/// enforcing `pb` before allocating output storage.
+pub fn decode_bmp_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    max_workers: u32,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let bmp = parse_bmp_header(path, data)?
+    let w = bmp.width.to_u64()
+    let h = bmp.height.to_u64()
+    let use_alpha = (bmp.compression == 3 || bmp.compression == 6) && bmp.mask_a.mask != 0
+    let format: PixelFormat = if use_alpha { .Rgba8 } else { .Rgb8 }
+    let out_bpp = format.bpp()
+    let out_len = checked_frame_bytes(bmp.width, bmp.height, out_bpp, "bmp decode")?
+
+    let _reserved = reset_bytes_exact(mut out, out_len, mut pb, "bmp decode output")?
+    resize_bytes_zero(mut out, out_len)
+
+    let dst_row_bytes = w * out_bpp
+    let pixels_slice = data[bmp.pixel_offset..bmp.pixel_end]
+    let out_mut = out.slice_mut(0, out_len)
+
+    match bmp.compression {
+        0 => {
+            if bmp.bit_count == 24 {
+                let use_par = max_workers > 1 && bmp.height >= BMP_PAR_MIN_HEIGHT
+                if use_par {
+                    let chunk_bytes = band_chunk_bytes(h, dst_row_bytes, max_workers)
+                    let rows_per_chunk = chunk_bytes / dst_row_bytes
+                    let cancelled = std.sync.Atomic.new(0u64)
+                    std.tasks.par_for_chunks_mut(mut out_mut, chunk_bytes, |chunk_idx, mut band| {
+                        let start_y = chunk_idx * rows_per_chunk
+                        let band_rows = band.len() / dst_row_bytes
+                        let r: u64 = 0
+                        while (r < band_rows) {
+                            if (r & 63) == 0 {
+                                let peer_hit = cancelled.load(std.sync.Ordering.Acquire) != 0
+                                let tok_hit = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+                                if peer_hit || tok_hit {
+                                    if tok_hit {
+                                        cancelled.store(1u64, std.sync.Ordering.Release)
+                                    }
+                                    break
+                                }
+                            }
+                            let dst_y = start_y + r
+                            let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                            let src_off = src_y * bmp.row_stride
+                            let dst_off = r * dst_row_bytes
+                            swizzle_bgr24_to_rgb24_row(
+                                pixels_slice[src_off..(src_off + dst_row_bytes)],
+                                mut band[dst_off..(dst_off + dst_row_bytes)],
+                                w,
+                            )
+                            r += 1
+                        }
+                    })
+                    if cancelled.load(std.sync.Ordering.Acquire) != 0 {
+                        fail .Cancelled
+                    }
+                } else {
+                    let dst_y: u64 = 0
+                    while (dst_y < h) {
+                        if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                        let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                        let src_off = src_y * bmp.row_stride
+                        let dst_off = dst_y * dst_row_bytes
+                        swizzle_bgr24_to_rgb24_row(
+                            pixels_slice[src_off..(src_off + dst_row_bytes)],
+                            mut out_mut[dst_off..(dst_off + dst_row_bytes)],
+                            w,
+                        )
+                        dst_y += 1
+                    }
+                }
+            } else if bmp.bit_count == 32 {
+                // Spec: high byte of 32-bit BI_RGB is unused padding -> opaque Rgb8.
+                let dst_y: u64 = 0
+                while (dst_y < h) {
+                    if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                    let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                    let src_off = src_y * bmp.row_stride
+                    let dst_off = dst_y * dst_row_bytes
+                    swizzle_bgrx32_to_rgb24_row(
+                        pixels_slice[src_off..(src_off + w * 4)],
+                        mut out_mut[dst_off..(dst_off + dst_row_bytes)],
+                        w,
+                    )
+                    dst_y += 1
+                }
+            } else if bmp.bit_count == 16 {
+                let mr = bit_mask_from(0x7C00)
+                let mg = bit_mask_from(0x03E0)
+                let mb = bit_mask_from(0x001F)
+                let dst_y: u64 = 0
+                while (dst_y < h) {
+                    if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                    let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                    let src_row = src_y * bmp.row_stride
+                    let dst_row = dst_y * dst_row_bytes
+                    let x: u64 = 0
+                    while (x < w) {
+                        let v = load_u16_le(pixels_slice, src_row + x * 2).to_u32()
+                        let off = dst_row + x * 3
+                        out_mut[off] = bit_mask_extract_u8(mr, v)
+                        out_mut[off + 1] = bit_mask_extract_u8(mg, v)
+                        out_mut[off + 2] = bit_mask_extract_u8(mb, v)
+                        x += 1
+                    }
+                    dst_y += 1
+                }
+            } else {
+                let palette: [u8; 768] = [0u8; 768]
+                let entry_count = load_bmp_palette(path, data, bmp, mut palette)?
+                let dst_y: u64 = 0
+                while (dst_y < h) {
+                    if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                    let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                    let src_row = src_y * bmp.row_stride
+                    let dst_row = dst_y * dst_row_bytes
+                    let x: u64 = 0
+                    while (x < w) {
+                        let idx: u64 = if bmp.bit_count == 8 {
+                            pixels_slice[src_row + x].to_u64()
+                        } else if bmp.bit_count == 4 {
+                            let bval = pixels_slice[src_row + (x / 2)].to_u64()
+                            if (x & 1) == 0 { bval >> 4 } else { bval & 0x0F }
+                        } else {
+                            let bval = pixels_slice[src_row + (x / 8)].to_u64()
+                            (bval >> (7 - (x & 7))) & 1
+                        }
+                        if idx >= entry_count {
+                            fail bmp_decode_err(path, "palette index $idx out of bounds ($entry_count)")
+                        }
+                        let off = dst_row + x * 3
+                        out_mut[off] = palette[idx * 3]
+                        out_mut[off + 1] = palette[idx * 3 + 1]
+                        out_mut[off + 2] = palette[idx * 3 + 2]
+                        x += 1
+                    }
+                    dst_y += 1
+                }
+            }
+        },
+        1 => {
+            let palette: [u8; 768] = [0u8; 768]
+            let entry_count = load_bmp_palette(path, data, bmp, mut palette)?
+            decode_rle8(path, pixels_slice, bmp, palette, entry_count, mut out_mut, cancel)?
+        },
+        2 => {
+            let palette: [u8; 768] = [0u8; 768]
+            let entry_count = load_bmp_palette(path, data, bmp, mut palette)?
+            decode_rle4(path, pixels_slice, bmp, palette, entry_count, mut out_mut, cancel)?
+        },
+        3 | 6 => {
+            let mr = bmp.mask_r
+            let mg = bmp.mask_g
+            let mb = bmp.mask_b
+            let ma = bmp.mask_a
+            let std_bgra = bmp.bit_count == 32 &&
+                mr.mask == 0x00FF_0000 &&
+                mg.mask == 0x0000_FF00 &&
+                mb.mask == 0x0000_00FF &&
+                ma.mask == 0xFF00_0000
+            if std_bgra {
+                let dst_y: u64 = 0
+                while (dst_y < h) {
+                    if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                    let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                    let src_off = src_y * bmp.row_stride
+                    let dst_off = dst_y * dst_row_bytes
+                    swizzle_bgra32_to_rgba32_row(
+                        pixels_slice[src_off..(src_off + dst_row_bytes)],
+                        mut out_mut[dst_off..(dst_off + dst_row_bytes)],
+                        w,
+                    )
+                    dst_y += 1
+                }
+            } else {
+                let dst_y: u64 = 0
+                while (dst_y < h) {
+                    if (dst_y & 63) == 0 { check_cancelled(cancel)? }
+                    let src_y = if bmp.top_down { dst_y } else { h - 1 - dst_y }
+                    let src_row = src_y * bmp.row_stride
+                    let dst_row = dst_y * dst_row_bytes
+                    let x: u64 = 0
+                    while (x < w) {
+                        let v: u32 = if bmp.bit_count == 32 {
+                            load_u32_le(pixels_slice, src_row + x * 4)
+                        } else {
+                            load_u16_le(pixels_slice, src_row + x * 2).to_u32()
+                        }
+                        let off = dst_row + x * out_bpp
+                        out_mut[off] = bit_mask_extract_u8(mr, v)
+                        out_mut[off + 1] = bit_mask_extract_u8(mg, v)
+                        out_mut[off + 2] = bit_mask_extract_u8(mb, v)
+                        if use_alpha {
+                            out_mut[off + 3] = bit_mask_extract_u8(ma, v)
+                        }
+                        x += 1
+                    }
+                    dst_y += 1
+                }
+            }
+        },
+        other => fail bmp_decode_err(path, "unsupported BMP compression $other"),
+    }
+
+    FrameMeta { width: bmp.width, height: bmp.height, format: format }
+}
+
+/// Encode an 8-bit frame into a contiguous BMP bitstream inside reusable `out`,
+/// using checked `u64` math and charging `pb` before growing `out`.
+///
+/// Format mapping:
+/// - `Rgb8` -> 24-bit `BITMAPINFOHEADER` (`BI_RGB`, bottom-up BGR, 4-byte padded rows)
+/// - `Rgba8` -> 32-bit `BITMAPV4HEADER` (`BI_BITFIELDS` BGRA masks + `LCS_sRGB`, bottom-up)
+/// - `Gray8` -> 8-bit `BITMAPINFOHEADER` + 256-entry grayscale palette (decodes as `Rgb8`)
+/// - `GrayAlpha8` -> 32-bit `BITMAPV4HEADER` BGRA (preserves alpha accurately)
+pub fn encode_bmp_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let expected = meta.byte_len("bmp encode")?
+    if pixels.len() != expected {
+        fail bmp_encode_err(path, "pixel buffer length ${pixels.len()} != expected $expected")
+    }
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let src_bpp = meta.format.bpp()
+    let src_row_bytes = w * src_bpp
+
+    let (pixel_offset, dst_stride, is_v4, is_gray) = match meta.format {
+        .Rgb8 => {
+            let stride = match checked_div_ceil_u64(w * 3, 4) {
+                .Some(q) => q * 4,
+                .None => fail bmp_encode_err(path, "BMP row stride overflow"),
+            }
+            (BMP_FILE_HEADER_LEN + BMP_INFO_HEADER_LEN, stride, false, false)
+        },
+        .Rgba8 | .GrayAlpha8 => {
+            let stride = match checked_mul_u64(w, 4) {
+                .Some(v) => v,
+                .None => fail bmp_encode_err(path, "BMP BGRA stride overflow"),
+            }
+            (BMP_FILE_HEADER_LEN + BMP_V4_HEADER_LEN, stride, true, false)
+        },
+        .Gray8 => {
+            let stride = match checked_div_ceil_u64(w, 4) {
+                .Some(q) => q * 4,
+                .None => fail bmp_encode_err(path, "BMP gray8 stride overflow"),
+            }
+            (BMP_FILE_HEADER_LEN + BMP_INFO_HEADER_LEN + 1024, stride, false, true)
+        },
+    }
+
+    let image_bytes = match checked_mul_u64(dst_stride, h) {
+        .Some(v) => v,
+        .None => fail bmp_encode_err(path, "BMP image payload overflow"),
+    }
+    let total_bytes = match checked_add_u64(pixel_offset, image_bytes) {
+        .Some(v) => v,
+        .None => fail bmp_encode_err(path, "BMP file size overflow"),
+    }
+    if total_bytes > MAX_U32_U64 || image_bytes > MAX_U32_U64 {
+        fail bmp_encode_err(path, "BMP output exceeds 4 GiB format limit")
+    }
+
+    let _reserved = reset_bytes_exact(mut out, total_bytes, mut pb, "bmp encode output")?
+    resize_bytes_zero(mut out, total_bytes)
+    let buf = out.slice_mut(0, total_bytes)
+
+    buf[0] = 'B'
+    buf[1] = 'M'
+    store_u32_le(mut buf, 2, total_bytes.to_u32())
+    store_u32_le(mut buf, 10, pixel_offset.to_u32())
+    let dib_size: u32 = if is_v4 { 108 } else { 40 }
+    store_u32_le(mut buf, 14, dib_size)
+    store_u32_le(mut buf, 18, meta.width)
+    store_u32_le(mut buf, 22, meta.height)
+    store_u16_le(mut buf, 26, 1u16)
+    let out_bpp: u16 = if is_v4 { 32 } else if is_gray { 8 } else { 24 }
+    store_u16_le(mut buf, 28, out_bpp)
+    if is_v4 {
+        store_u32_le(mut buf, 30, 3u32) // BI_BITFIELDS
+        store_u32_le(mut buf, 54, 0x00FF_0000u32)
+        store_u32_le(mut buf, 58, 0x0000_FF00u32)
+        store_u32_le(mut buf, 62, 0x0000_00FFu32)
+        store_u32_le(mut buf, 66, 0xFF00_0000u32)
+        // LCS_sRGB ("BGRs" LE)
+        buf[70] = 'B'
+        buf[71] = 'G'
+        buf[72] = 'R'
+        buf[73] = 's'
+    }
+    store_u32_le(mut buf, 34, image_bytes.to_u32())
+    if is_gray {
+        store_u32_le(mut buf, 46, 256u32)
+        let i: u64 = 0
+        while (i < 256) {
+            let v = i.to_u8()
+            let base = BMP_FILE_HEADER_LEN + BMP_INFO_HEADER_LEN + i * 4
+            buf[base] = v
+            buf[base + 1] = v
+            buf[base + 2] = v
+            buf[base + 3] = 0u8
+            i += 1
+        }
+    }
+
+    let row_idx: u64 = 0
+    while (row_idx < h) {
+        if (row_idx & 63) == 0 { check_cancelled(cancel)? }
+        let src_y = h - 1 - row_idx
+        let src_off = src_y * src_row_bytes
+        let dst_off = pixel_offset + row_idx * dst_stride
+        let src_row = pixels[src_off..(src_off + src_row_bytes)]
+        match meta.format {
+            .Rgb8 => swizzle_rgb24_to_bgr24_row(src_row, mut buf[dst_off..(dst_off + dst_stride)], w),
+            .Rgba8 => swizzle_rgba32_to_bgra32_row(src_row, mut buf[dst_off..(dst_off + dst_stride)], w),
+            .GrayAlpha8 => swizzle_la8_to_bgra32_row(src_row, mut buf[dst_off..(dst_off + dst_stride)], w),
+            .Gray8 => {
+                let x: u64 = 0
+                while (x < w) {
+                    buf[dst_off + x] = src_row[x]
+                    x += 1
+                }
+                let p = w
+                while (p < dst_stride) {
+                    buf[dst_off + p] = 0u8
+                    p += 1
+                }
+            },
+        }
+        row_idx += 1
+    }
+}

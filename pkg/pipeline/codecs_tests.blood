@@ -1,0 +1,835 @@
+namespace fastconv.pipeline
+
+// Codec roundtrip, 6x6 cross-format conversion matrix, malformed input,
+// budget enforcement, WAV fidelity, and `@budget` zero-alloc inner-loop tests.
+
+priv fn test_budget(limit: u64, workers: u32) -> fastconv.domain.ResourceBudget fails { fastconv.domain.Error } {
+    let sc = if limit < 1024 * 1024 { limit } else { 1024 * 1024 }
+    fastconv.domain.ResourceBudget.from_limits(limit, sc, workers)?
+}
+
+priv fn make_rgb_pattern(width: u32, height: u32) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64() * 3
+    let out = std.bytes.Bytes.with_capacity(total)
+    let y: u32 = 0
+    while (y < height) {
+        let x: u32 = 0
+        while (x < width) {
+            let r = ((x * 17 + y * 5) & 255).to_u8()
+            let g = ((y * 19 + x * 3) & 255).to_u8()
+            let b = (((x ^ y) * 11 + 29) & 255).to_u8()
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+            x += 1
+        }
+        y += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_rgba_pattern(width: u32, height: u32) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(total)
+    let y: u32 = 0
+    while (y < height) {
+        let x: u32 = 0
+        while (x < width) {
+            let r = ((x * 13 + y * 7) & 255).to_u8()
+            let g = ((y * 23 + x * 5) & 255).to_u8()
+            let b = (((x + y) * 9) & 255).to_u8()
+            let a: u8 = if ((x + y) % 5) == 0 { 128u8 } else { 255u8 }
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+            out.push_byte(a)
+            x += 1
+        }
+        y += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mean_abs_diff_rgb(a: [u8], b: [u8]) -> u64 {
+    assert a.len() == b.len()
+    let sum: u64 = 0
+    let i: u64 = 0
+    while (i < a.len()) {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64()
+        let diff = if av > bv { av - bv } else { bv - av }
+        sum += diff
+        i += 1
+    }
+    if a.len() == 0 { 0u64 } else { sum / a.len() }
+}
+
+priv fn check_output_magic(fmt: fastconv.domain.ImageFormat, data: [u8]) {
+    assert data.len() >= 6
+    match fmt {
+        .Png => {
+            assert data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        },
+        .Jpeg => {
+            assert data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+        },
+        .Bmp => {
+            assert data[0] == 'B' && data[1] == 'M'
+        },
+        .Qoi => {
+            assert data[0] == 'q' && data[1] == 'o' && data[2] == 'i' && data[3] == 'f'
+        },
+        .Pnm => {
+            assert data[0] == 'P' && data[1] >= '1' && data[1] <= '7'
+        },
+        .Ico => {
+            assert data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0
+        },
+        _ => assert false,
+    }
+}
+
+priv fn make_minimal_bmp_rle(
+    width: i32,
+    height: i32,
+    bpp: u16,
+    compression: u32,
+    palette: [u8],
+    payload: [u8],
+) -> Vec<u8> {
+    let pixel_offset = (14 + 40 + palette.len()).to_u32()
+    let file_size = pixel_offset + payload.len().to_u32()
+    let b = std.bytes.Bytes.new()
+    b.push_byte('B')
+    b.push_byte('M')
+    b.push_u32_le(file_size)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(pixel_offset)
+    b.push_u32_le(40u32)
+    b.push_u32_le(width.cast_unsigned())
+    b.push_u32_le(height.cast_unsigned())
+    b.push_u16_le(1u16)
+    b.push_u16_le(bpp)
+    b.push_u32_le(compression)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le((palette.len() / 4).to_u32())
+    b.push_u32_le(0u32)
+    b.push_bytes(palette)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bmp_rgb_row(src: [u8], mut dst: [u8], width: u64) {
+    swizzle_rgb24_to_bgr24_row(src, mut dst, width)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bmp_rgba_row(src: [u8], mut dst: [u8], width: u64) {
+    swizzle_rgba32_to_bgra32_row(src, mut dst, width)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_qoi_rgb_chunk(
+    pixels: [u8],
+    count: u64,
+    mut index: [u32; 64],
+    mut pr: u8,
+    mut pg: u8,
+    mut pb: u8,
+    mut run: u8,
+    mut stage: [u8; 4096],
+) -> u64 {
+    qoi_encode_rgb_chunk(pixels, 0u64, count, mut index, mut pr, mut pg, mut pb, mut run, mut stage)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_qoi_rgba_chunk(
+    pixels: [u8],
+    count: u64,
+    mut index: [u32; 64],
+    mut pr: u8,
+    mut pg: u8,
+    mut pb: u8,
+    mut pa: u8,
+    mut run: u8,
+    mut stage: [u8; 4096],
+) -> u64 {
+    qoi_encode_rgba_chunk(pixels, 0u64, count, mut index, mut pr, mut pg, mut pb, mut pa, mut run, mut stage)
+}
+
+test "bmp roundtrips odd RGB24, RGBA32 V4, Gray8, GrayAlpha8, top-down, bitfields, and RLE8/RLE4" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(16 * 1024 * 1024, 2u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let out = std.bytes.Bytes.new()
+        let decoded = std.bytes.Bytes.new()
+
+        // 1. Odd-width RGB24 (13x9 forces 1-byte scanline padding).
+        let rgb = make_rgb_pattern(13u32, 9u32)
+        let m_rgb = FrameMeta { width: 13u32, height: 9u32, format: .Rgb8 }
+        encode_bmp_into("odd.bmp", rgb.view_of(), m_rgb, mut out, mut pb, .None)?
+        let dm = decode_bmp_into("odd.bmp", out.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm == m_rgb
+        assert decoded.view_of() == rgb.view_of()
+
+        // 2. RGBA32 BITMAPV4HEADER roundtrip preserving alpha.
+        let rgba = make_rgba_pattern(13u32, 9u32)
+        let m_rgba = FrameMeta { width: 13u32, height: 9u32, format: .Rgba8 }
+        encode_bmp_into("a.bmp", rgba.view_of(), m_rgba, mut out, mut pb, .None)?
+        let dm2 = decode_bmp_into("a.bmp", out.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm2 == m_rgba
+        assert decoded.view_of() == rgba.view_of()
+
+        // 3. Gray8 -> 8-bit paletted grayscale BMP -> Rgb8 [v, v, v].
+        let gray: Vec<u8> = Vec.with_capacity(65)
+        for i in 0u64..65 { gray.push(((i * 7) & 255).to_u8()) }
+        encode_bmp_into("g.bmp", gray.view_of(), FrameMeta { width: 13u32, height: 5u32, format: .Gray8 }, mut out, mut pb, .None)?
+        let dm3 = decode_bmp_into("g.bmp", out.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm3.format == .Rgb8
+        for i in 0u64..65 {
+            assert decoded.byte(i * 3) == gray[i]
+            assert decoded.byte(i * 3 + 1) == gray[i]
+            assert decoded.byte(i * 3 + 2) == gray[i]
+        }
+
+        // 4. GrayAlpha8 -> 32-bit V4 BGRA preserving alpha.
+        let la: Vec<u8> = [10, 255, 200, 128, 50, 0, 180, 64]
+        encode_bmp_into("la.bmp", la.view_of(), FrameMeta { width: 2u32, height: 2u32, format: .GrayAlpha8 }, mut out, mut pb, .None)?
+        let dm4 = decode_bmp_into("la.bmp", out.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm4.format == .Rgba8
+        assert decoded.byte(0) == 10 && decoded.byte(3) == 255
+        assert decoded.byte(4) == 200 && decoded.byte(7) == 128
+        assert decoded.byte(8) == 50 && decoded.byte(11) == 0
+
+        // 5. Top-down 32-bit BI_RGB ignores zero X padding byte -> opaque Rgb8.
+        let bgrx = std.bytes.Bytes.new()
+        bgrx.push_byte('B')
+        bgrx.push_byte('M')
+        bgrx.push_u32_le(54 + 16)
+        bgrx.push_u32_le(0)
+        bgrx.push_u32_le(54)
+        bgrx.push_u32_le(40)
+        bgrx.push_u32_le(2)
+        bgrx.push_u32_le((-2i32).cast_unsigned())
+        bgrx.push_u16_le(1)
+        bgrx.push_u16_le(32)
+        bgrx.push_u32_le(0)
+        bgrx.push_u32_le(16)
+        for _ in 0u64..16 { bgrx.push_byte(0) }
+        // Row 0 (top): (B=1,G=2,R=3,X=0), (B=4,G=5,R=6,X=0)
+        // Row 1 (bot): (B=7,G=8,R=9,X=0), (B=10,G=11,R=12,X=0)
+        let bgrx_px: [u8; 16] = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0]
+        bgrx.push_bytes(bgrx_px)
+        let dm5 = decode_bmp_into("td.bmp", bgrx.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm5.format == .Rgb8
+        let exp5: [u8; 12] = [3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]
+        assert decoded.view_of() == exp5
+
+        // 6. V4 BI_BITFIELDS with alpha_mask == 0 yields opaque Rgb8 (never transparent garbage).
+        let v4z = std.bytes.Bytes.new()
+        v4z.push_byte('B')
+        v4z.push_byte('M')
+        v4z.push_u32_le(122 + 4)
+        v4z.push_u32_le(0)
+        v4z.push_u32_le(122)
+        v4z.push_u32_le(108)
+        v4z.push_u32_le(1)
+        v4z.push_u32_le(1)
+        v4z.push_u16_le(1)
+        v4z.push_u16_le(32)
+        v4z.push_u32_le(3)
+        v4z.push_u32_le(4)
+        for _ in 0u64..16 { v4z.push_byte(0) }
+        v4z.push_u32_le(0x00FF_0000)
+        v4z.push_u32_le(0x0000_FF00)
+        v4z.push_u32_le(0x0000_00FF)
+        v4z.push_u32_le(0x0000_0000)
+        for _ in 0u64..52 { v4z.push_byte(0) }
+        let v4px: [u8; 4] = [30, 20, 10, 0]
+        v4z.push_bytes(v4px)
+        let dm6 = decode_bmp_into("v4z.bmp", v4z.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm6.format == .Rgb8
+        let exp6: [u8; 3] = [10, 20, 30]
+        assert decoded.view_of() == exp6
+
+        // 7. 16-bit BI_ALPHABITFIELDS ARGB1555 preserves 1-bit alpha.
+        let b16 = std.bytes.Bytes.new()
+        b16.push_byte('B')
+        b16.push_byte('M')
+        b16.push_u32_le(70 + 4)
+        b16.push_u32_le(0)
+        b16.push_u32_le(70)
+        b16.push_u32_le(56)
+        b16.push_u32_le(1)
+        b16.push_u32_le(1)
+        b16.push_u16_le(1)
+        b16.push_u16_le(16)
+        b16.push_u32_le(6)
+        b16.push_u32_le(4)
+        for _ in 0u64..16 { b16.push_byte(0) }
+        b16.push_u32_le(0x7C00)
+        b16.push_u32_le(0x03E0)
+        b16.push_u32_le(0x001F)
+        b16.push_u32_le(0x8000)
+        b16.push_u16_le(0xFC00) // A=1, R=31, G=0, B=0
+        b16.push_u16_le(0)
+        let dm7 = decode_bmp_into("16.bmp", b16.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm7.format == .Rgba8
+        let exp7: [u8; 4] = [255, 0, 0, 255]
+        assert decoded.view_of() == exp7
+
+        // 8. BI_RLE8 (encoded run + absolute odd-length run with pad + EOL + EOB).
+        let pal: [u8; 12] = [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0] // 0=R, 1=G, 2=B
+        let rle8_data: [u8; 14] = [
+            // bottom row (y=1): absolute run of 3 -> 0, 1, 2 + pad 0, then EOL (0, 0)
+            0, 3, 0, 1, 2, 0, 0, 0,
+            // top row (y=0): encoded run of 3 of index 1 (G), then EOB (0, 1)
+            3, 1, 0, 1, 0, 0,
+        ]
+        let rle8_bmp = make_minimal_bmp_rle(3i32, 2i32, 8u16, 1u32, pal, rle8_data)
+        let dm8 = decode_bmp_into("rle8.bmp", rle8_bmp.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm8.width == 3 && dm8.height == 2 && dm8.format == .Rgb8
+        let exp8: [u8; 18] = [0, 255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        assert decoded.view_of() == exp8
+
+        // 9. BI_RLE4 (encoded alternating nibble run + absolute odd run + EOL + EOB).
+        let rle4_data: [u8; 12] = [
+            // bottom row (y=1): 4 alternating pixels [0, 1, 0, 1] -> (4, 0x01), EOL
+            4, 0x01, 0, 0,
+            // top row (y=0): abs 4 [2, 1, 0, 2] -> (0, 4, 0x21, 0x02), EOB
+            0, 4, 0x21, 0x02, 0, 1, 0, 0,
+        ]
+        let rle4_bmp = make_minimal_bmp_rle(4i32, 2i32, 4u16, 2u32, pal, rle4_data)
+        let dm9 = decode_bmp_into("rle4.bmp", rle4_bmp.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert dm9.width == 4 && dm9.height == 2 && dm9.format == .Rgb8
+        let exp9: [u8; 24] = [
+            0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 255,
+            255, 0, 0, 0, 255, 0, 255, 0, 0, 0, 255, 0,
+        ]
+        assert decoded.view_of() == exp9
+
+        // 10. Parallel band swizzle (>= 32 rows, max_workers = 4) matches single-thread output.
+        let tall = make_rgb_pattern(17u32, 48u32)
+        encode_bmp_into("tall.bmp", tall.view_of(), FrameMeta { width: 17u32, height: 48u32, format: .Rgb8 }, mut out, mut pb, .None)?
+        let dm10 = decode_bmp_into("tall.bmp", out.view_of(), mut decoded, mut pb, 4u32, .None)?
+        assert dm10.width == 17 && dm10.height == 48 && dm10.format == .Rgb8
+        assert decoded.view_of() == tall.view_of()
+    }
+}
+
+test "qoi multi-chunk roundtrip across RGB8, RGBA8, Gray8, GrayAlpha8, and index-on-run" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(16 * 1024 * 1024, 1u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let enc = std.bytes.Bytes.new()
+        let dec = std.bytes.Bytes.new()
+
+        // 64x16 = 1024 pixels spans > 2 QOI chunks (512 px/chunk).
+        let rgba = make_rgba_pattern(64u32, 16u32)
+        encode_qoi_into("a.qoi", rgba.view_of(), FrameMeta { width: 64u32, height: 16u32, format: .Rgba8 }, mut enc, mut pb, .None)?
+        let dm = decode_qoi_into("a.qoi", enc.view_of(), mut dec, mut pb, .None)?
+        assert dm.width == 64 && dm.height == 16 && dm.format == .Rgba8
+        assert dec.view_of() == rgba.view_of()
+
+        let rgb = make_rgb_pattern(64u32, 16u32)
+        encode_qoi_into("b.qoi", rgb.view_of(), FrameMeta { width: 64u32, height: 16u32, format: .Rgb8 }, mut enc, mut pb, .None)?
+        let dm2 = decode_qoi_into("b.qoi", enc.view_of(), mut dec, mut pb, .None)?
+        assert dm2.format == .Rgb8
+        assert dec.view_of() == rgb.view_of()
+
+        let gray: Vec<u8> = Vec.with_capacity(256)
+        for i in 0u64..256 { gray.push(i.to_u8()) }
+        encode_qoi_into("g.qoi", gray.view_of(), FrameMeta { width: 16u32, height: 16u32, format: .Gray8 }, mut enc, mut pb, .None)?
+        let dm3 = decode_qoi_into("g.qoi", enc.view_of(), mut dec, mut pb, .None)?
+        assert dm3.format == .Rgb8
+        for i in 0u64..256 {
+            assert dec.byte(i * 3) == gray[i]
+            assert dec.byte(i * 3 + 1) == gray[i]
+            assert dec.byte(i * 3 + 2) == gray[i]
+        }
+
+        // Hand-authored 3x1 QOI: RUN(1) updates index[53] with [0,0,0,255].
+        let q: [u8; 28] = [
+            'q', 'o', 'i', 'f',
+            0, 0, 0, 3,
+            0, 0, 0, 1,
+            4, 0,
+            0xC0, 0xFE, 255, 0, 0, 53,
+            0, 0, 0, 0, 0, 0, 0, 1,
+        ]
+        let dm4 = decode_qoi_into("run.qoi", q, mut dec, mut pb, .None)?
+        assert dm4.format == .Rgba8
+        let exp: [u8; 12] = [0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255]
+        assert dec.view_of() == exp
+    }
+}
+
+test "pnm P1..P6 and PAM P7 roundtrips plus strict BLACKANDWHITE MAXVAL==1 check" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(16 * 1024 * 1024, 1u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let enc = std.bytes.Bytes.new()
+        let dec = std.bytes.Bytes.new()
+
+        let bilevel: Vec<u8> = Vec.with_capacity(91)
+        for i in 0u64..91 { bilevel.push(if (i % 3) == 0 { 0u8 } else { 255u8 }) }
+        let m_bi = FrameMeta { width: 13u32, height: 7u32, format: .Gray8 }
+
+        encode_pbm_p1_into("a.pbm", bilevel.view_of(), m_bi, mut enc, mut pb, .None)?
+        let d1 = decode_pnm_into("a.pbm", enc.view_of(), mut dec, mut pb, .None)?
+        assert d1 == m_bi && dec.view_of() == bilevel.view_of()
+
+        encode_pbm_p4_into("b.pbm", bilevel.view_of(), m_bi, mut enc, mut pb, .None)?
+        let d4 = decode_pnm_into("b.pbm", enc.view_of(), mut dec, mut pb, .None)?
+        assert d4 == m_bi && dec.view_of() == bilevel.view_of()
+
+        let gray: Vec<u8> = Vec.with_capacity(35)
+        for i in 0u64..35 { gray.push(((i * 7) & 255).to_u8()) }
+        let m_g = FrameMeta { width: 7u32, height: 5u32, format: .Gray8 }
+        encode_pgm_p2_into("a.pgm", gray.view_of(), m_g, mut enc, mut pb, .None)?
+        assert decode_pnm_into("a.pgm", enc.view_of(), mut dec, mut pb, .None)? == m_g
+        assert dec.view_of() == gray.view_of()
+
+        encode_pgm_p5_into("b.pgm", gray.view_of(), m_g, mut enc, mut pb, .None)?
+        assert decode_pnm_into("b.pgm", enc.view_of(), mut dec, mut pb, .None)? == m_g
+        assert dec.view_of() == gray.view_of()
+
+        let rgb = make_rgb_pattern(7u32, 5u32)
+        let m_rgb = FrameMeta { width: 7u32, height: 5u32, format: .Rgb8 }
+        encode_ppm_p3_into("a.ppm", rgb.view_of(), m_rgb, mut enc, mut pb, .None)?
+        assert decode_pnm_into("a.ppm", enc.view_of(), mut dec, mut pb, .None)? == m_rgb
+        assert dec.view_of() == rgb.view_of()
+
+        encode_ppm_p6_into("b.ppm", rgb.view_of(), m_rgb, mut enc, mut pb, .None)?
+        assert decode_pnm_into("b.ppm", enc.view_of(), mut dec, mut pb, .None)? == m_rgb
+        assert dec.view_of() == rgb.view_of()
+
+        let rgba = make_rgba_pattern(7u32, 5u32)
+        let m_rgba = FrameMeta { width: 7u32, height: 5u32, format: .Rgba8 }
+        encode_pam_p7_into("a.pam", rgba.view_of(), m_rgba, mut enc, mut pb, .None)?
+        assert decode_pnm_into("a.pam", enc.view_of(), mut dec, mut pb, .None)? == m_rgba
+        assert dec.view_of() == rgba.view_of()
+
+        // 16-bit P5 scaling.
+        let p5_16 = std.bytes.Bytes.new()
+        p5_16.push_str("P5\n2 1\n65535\n")
+        let s16: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF]
+        p5_16.push_bytes(s16)
+        assert decode_pnm_into("16.pgm", p5_16.view_of(), mut dec, mut pb, .None)?.format == .Gray8
+        assert dec.byte(0) == 0 && dec.byte(1) == 255
+
+        // PR #11 fix: BLACKANDWHITE and BLACKANDWHITE_ALPHA accept MAXVAL=1, reject MAXVAL=255.
+        let bw1 = std.bytes.Bytes.new()
+        bw1.push_str("P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE\nENDHDR\n")
+        let bw_px: [u8; 2] = [0, 1]
+        bw1.push_bytes(bw_px)
+        let dbw = decode_pnm_into("bw1.pam", bw1.view_of(), mut dec, mut pb, .None)?
+        assert dbw.format == .Gray8 && dec.byte(0) == 0 && dec.byte(1) == 255
+
+        let bw255 = std.bytes.Bytes.new()
+        bw255.push_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE BLACKANDWHITE\nENDHDR\n")
+        bw255.push_byte(1u8)
+        assert (try { decode_pnm_into("bw255.pam", bw255.view_of(), mut dec, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+
+        let bwa1 = std.bytes.Bytes.new()
+        bwa1.push_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE_ALPHA\nENDHDR\n")
+        bwa1.push_byte(1u8)
+        bwa1.push_byte(0u8)
+        let dbwa = decode_pnm_into("bwa1.pam", bwa1.view_of(), mut dec, mut pb, .None)?
+        assert dbwa.format == .GrayAlpha8 && dec.byte(0) == 255 && dec.byte(1) == 0
+
+        let bwa255 = std.bytes.Bytes.new()
+        bwa255.push_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nTUPLTYPE BLACKANDWHITE_ALPHA\nENDHDR\n")
+        bwa255.push_byte(1u8)
+        bwa255.push_byte(255u8)
+        assert (try { decode_pnm_into("bwa255.pam", bwa255.view_of(), mut dec, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+    }
+}
+
+priv fn check_matrix_sources(sources: [fastconv.domain.ImageFormat]) needs { std.tasks.Tasks } fails { Error, fastconv.domain.Error } {
+    let budget = test_budget(32 * 1024 * 1024, 1u32)?
+    let targets: [fastconv.domain.ImageFormat; 6] = [.Png, .Jpeg, .Bmp, .Qoi, .Pnm, .Ico]
+    let ref_rgb = make_rgb_pattern(17u32, 13u32)
+    let ref_meta = FrameMeta { width: 17u32, height: 13u32, format: .Rgb8 }
+    let scratch = CodecScratch.new()
+    let seed_buf = std.bytes.Bytes.new()
+    let row_buf = std.bytes.Bytes.new()
+
+    for src_fmt in sources {
+        let pb = PeakBudget.from_budget(budget)
+        let src_comp: fastconv.domain.ImageCompression = if src_fmt == .Jpeg {
+            .Lossy { quality: fastconv.domain.Quality.from_u8(95u8)? }
+        } else {
+            .Default
+        }
+        encode_image_into(src_fmt, "seed", ref_rgb.view_of(), ref_meta, src_comp, mut seed_buf, mut row_buf, mut pb, .None)?
+        for dst_fmt in targets {
+            let dst_comp: fastconv.domain.ImageCompression = if dst_fmt == .Jpeg {
+                .Lossy { quality: fastconv.domain.Quality.from_u8(95u8)? }
+            } else {
+                .Default
+            }
+            let _len = convert_image_bytes_with_scratch(
+                src_fmt,
+                dst_fmt,
+                dst_comp,
+                "src",
+                "dst",
+                seed_buf.view_of(),
+                budget,
+                .None,
+                .None,
+                mut scratch,
+            )?
+            check_output_magic(dst_fmt, scratch.encoded.view_of())
+            let back_pb = PeakBudget.from_budget(budget)
+            let dm = decode_image_into(
+                dst_fmt,
+                "back",
+                scratch.encoded.view_of(),
+                mut scratch.pixels,
+                mut back_pb,
+                1u32,
+                .None,
+            )?
+            assert dm.width == 17 && dm.height == 13
+            assert dm.format == .Rgb8
+            if src_fmt != .Jpeg && dst_fmt != .Jpeg {
+                assert scratch.pixels.view_of() == ref_rgb.view_of()
+            } else {
+                let mae = mean_abs_diff_rgb(scratch.pixels.view_of(), ref_rgb.view_of())
+                assert mae <= 16
+            }
+        }
+    }
+}
+
+test "6x6 image matrix part 1a: PNG source to all 6 targets" {
+    provide { std.tasks.PoolTasks } {
+        check_matrix_sources([.Png])?
+    }
+}
+
+test "6x6 image matrix part 1b: JPEG source to all 6 targets" {
+    provide { std.tasks.PoolTasks } {
+        check_matrix_sources([.Jpeg])?
+    }
+}
+
+test "6x6 image matrix part 2: BMP and QOI sources to all 6 targets" {
+    provide { std.tasks.PoolTasks } {
+        check_matrix_sources([.Bmp, .Qoi])?
+    }
+}
+
+test "6x6 image matrix part 3: PNM and ICO sources to all 6 targets" {
+    provide { std.tasks.PoolTasks } {
+        check_matrix_sources([.Pnm, .Ico])?
+    }
+}
+
+test "wav roundtrip covers Int8, Int16 multi-chunk I16Writer, Int24, Int32, Float32, RIFF, and RF64" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(16 * 1024 * 1024, 1u32)?
+
+        // Build WAV via fc.wav.WavWriter, roundtrip through convert_wav_bytes, compare samples.
+        let spec8 = fc.wav.WavSpec.new(1u16, 48000u32, 8u16, .Int)?
+        let (w8, h8) = fc.wav.WavWriter.new(spec8)?
+        let b8 = std.bytes.Bytes.new()
+        b8.push_bytes(h8.view_of())
+        for i in 0u64..128 {
+            fc.wav.WavWriter.write_sample_u8(mut w8, ((i * 2) & 255).to_u8(), mut b8) catch {
+                err => { fc.wav.WavWriter.abort(move w8); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w8, mut b8)?
+        let out8 = convert_wav_bytes(b8.view_of(), .None, budget, .None)?
+        assert out8.view_of() == b8.view_of()
+
+        // Int16 > 4096 samples forces multiple I16Writer flush chunks.
+        let spec16 = fc.wav.WavSpec.new(2u16, 48000u32, 16u16, .Int)?
+        let (w16, h16) = fc.wav.WavWriter.new(spec16)?
+        let b16 = std.bytes.Bytes.new()
+        b16.push_bytes(h16.view_of())
+        for i in 0u64..5000 {
+            let s = ((i.to_i64() * 13) % 30000 - 15000).to_i16()
+            fc.wav.WavWriter.write_sample_i16(mut w16, s, mut b16) catch {
+                err => { fc.wav.WavWriter.abort(move w16); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w16, mut b16)?
+        let out16 = convert_wav_bytes(b16.view_of(), .None, budget, .None)?
+        assert out16.view_of() == b16.view_of()
+
+        // Promote RIFF -> RF64 and verify container + exact samples.
+        let out16_rf64 = convert_wav_bytes(b16.view_of(), .Some(.Rf64), budget, .None)?
+        let r_rf = fc.wav.WavReader.from_bytes(out16_rf64.view_of())?
+        assert r_rf.info().container == .Rf64
+        assert r_rf.info().sample_count == 2500u64
+        let back_riff = convert_wav_bytes(out16_rf64.view_of(), .Some(.Riff), budget, .None)?
+        assert back_riff.view_of() == b16.view_of()
+
+        // Int24 PCM.
+        let spec24 = fc.wav.WavSpec.new(1u16, 44100u32, 24u16, .Int)?
+        let (w24, h24) = fc.wav.WavWriter.new(spec24)?
+        let b24 = std.bytes.Bytes.new()
+        b24.push_bytes(h24.view_of())
+        for i in 0u64..64 {
+            let s = (i.to_i32() * 1000 - 32000)
+            fc.wav.WavWriter.write_sample_i32(mut w24, s, mut b24) catch {
+                err => { fc.wav.WavWriter.abort(move w24); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w24, mut b24)?
+        let out24 = convert_wav_bytes(b24.view_of(), .None, budget, .None)?
+        assert out24.view_of() == b24.view_of()
+
+        // Int32 PCM.
+        let spec32 = fc.wav.WavSpec.new(2u16, 48000u32, 32u16, .Int)?
+        let (w32, h32) = fc.wav.WavWriter.new(spec32)?
+        let b32 = std.bytes.Bytes.new()
+        b32.push_bytes(h32.view_of())
+        for i in 0u64..64 {
+            fc.wav.WavWriter.write_sample_i32(mut w32, i.to_i32() * 65536 - 100000, mut b32) catch {
+                err => { fc.wav.WavWriter.abort(move w32); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w32, mut b32)?
+        let out32 = convert_wav_bytes(b32.view_of(), .None, budget, .None)?
+        assert out32.view_of() == b32.view_of()
+
+        // Float32 IEEE.
+        let specf = fc.wav.WavSpec.new(2u16, 48000u32, 32u16, .Float)?
+        let (wf, hf) = fc.wav.WavWriter.new(specf)?
+        let bf = std.bytes.Bytes.new()
+        bf.push_bytes(hf.view_of())
+        for i in 0u64..64 {
+            let s = (i.to_f32() - 32.0) / 64.0
+            fc.wav.WavWriter.write_sample_f32(mut wf, s, mut bf) catch {
+                err => { fc.wav.WavWriter.abort(move wf); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move wf, mut bf)?
+        let outf = convert_wav_bytes(bf.view_of(), .None, budget, .None)?
+        assert outf.view_of() == bf.view_of()
+
+        // Tight budget fails BudgetExceeded before allocation.
+        let tiny = test_budget(64u64, 1u32)?
+        assert (try { convert_wav_bytes(b16.view_of(), .None, tiny, .None)? }) is .Err(.BudgetExceeded { .. })
+    }
+}
+
+test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, and ICO" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(4 * 1024 * 1024, 1u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let out = std.bytes.Bytes.new()
+
+        // BMP: bad magic, unknown DIB, i32.MIN height, bad bitfield zero mask, RLE8 overflow/truncation.
+        assert (try { decode_bmp_into("x.bmp", std.bytes.of_str("NOPE").view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+        let bad_dib = std.bytes.Bytes.new()
+        bad_dib.push_str("BM")
+        bad_dib.push_u32_le(64)
+        bad_dib.push_u32_le(0)
+        bad_dib.push_u32_le(64)
+        bad_dib.push_u32_le(44)
+        for _ in 0u64..46 { bad_dib.push_byte(0) }
+        assert (try { decode_bmp_into("d.bmp", bad_dib.view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+
+        let imin = make_minimal_bmp_rle(1i32, -2147483648i32, 24u16, 0u32, [], [0, 0, 0, 0])
+        assert (try { decode_bmp_into("i.bmp", imin.view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+
+        let pal: [u8; 8] = [0, 0, 0, 0, 255, 255, 255, 0]
+        let rle8_ov = make_minimal_bmp_rle(2i32, 1i32, 8u16, 1u32, pal, [5, 0, 0, 1])
+        assert (try { decode_bmp_into("r.bmp", rle8_ov.view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+        let rle8_delta_oob = make_minimal_bmp_rle(2i32, 2i32, 8u16, 1u32, pal, [0, 2, 10, 0, 0, 1])
+        assert (try { decode_bmp_into("rd.bmp", rle8_delta_oob.view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+        let rle8_no_eob = make_minimal_bmp_rle(2i32, 1i32, 8u16, 1u32, pal, [2, 0])
+        assert (try { decode_bmp_into("rt.bmp", rle8_no_eob.view_of(), mut out, mut pb, 1u32, .None)? }) is .Err(.DecodeFailed { .. })
+
+        // QOI: bad magic, bad channels, bad end marker, trailing byte, run overflow, tight budget.
+        assert (try { decode_qoi_into("x.qoi", std.bytes.of_str("qoif").view_of(), mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        let q_bad_end: [u8; 23] = ['q', 'o', 'i', 'f', 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 2]
+        assert (try { decode_qoi_into("e.qoi", q_bad_end, mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        let q_trail: [u8; 24] = ['q', 'o', 'i', 'f', 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 0xC0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1]
+        assert (try { decode_qoi_into("t.qoi", q_trail, mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        let q_run_ov: [u8; 23] = ['q', 'o', 'i', 'f', 0, 0, 0, 2, 0, 0, 0, 1, 3, 0, 0xC9, 0, 0, 0, 0, 0, 0, 0, 1]
+        assert (try { decode_qoi_into("o.qoi", q_run_ov, mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        let q_bad_ch: [u8; 23] = ['q', 'o', 'i', 'f', 0, 0, 0, 1, 0, 0, 0, 1, 5, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1]
+        assert (try { decode_qoi_into("c.qoi", q_bad_ch, mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+
+        // PNM/PAM: duplicate key, ENDHDR trailing token, depth mismatch, sample > maxval, truncated raster.
+        for bad in [
+            "P9\n1 1\n",
+            "P5\n2 1\n255\n\x01",
+            "P2\n1 1\n10\n11\n",
+            "P7\nWIDTH 1\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x00",
+            "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR junk\n\x00",
+            "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\nabc",
+            "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nUNKNOWN 1\nTUPLTYPE GRAYSCALE\nENDHDR\n\x00",
+        ] {
+            assert (try { decode_pnm_into("bad.pnm", std.bytes.of_str(bad).view_of(), mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        }
+
+        // ICO: reject CUR resource type and > 256 encode dimensions.
+        let icon_img = fc.ico.IconImage.from_rgba_data(4u32, 4u32, Vec.filled(64u64, 255u8))
+        fc.ico.IconImage.set_cursor_hotspot(mut icon_img, .Some((0u16, 0u16)))
+        let cur_entry = fc.ico.IconDirEntry.encode(icon_img)?
+        let cur_dir = fc.ico.IconDir.new(.Cursor)
+        cur_dir.add_entry(move cur_entry)
+        let cur_bytes = cur_dir.write()?
+        assert (try { decode_ico_into("a.cur", cur_bytes.view_of(), mut out, mut pb, .None)? }) is .Err(.DecodeFailed { .. })
+        assert (try { encode_ico_into("big.ico", [], FrameMeta { width: 257u32, height: 16u32, format: .Rgb8 }, mut out, mut pb, .None)? }) is .Err(.EncodeFailed { .. })
+
+        // Tight PeakBudget rejects before allocating large frame.
+        let tiny_pb = PeakBudget.from_limit(100u64)
+        let tiny_out = std.bytes.Bytes.new()
+        let q_big = std.bytes.Bytes.new()
+        q_big.push_str("qoif")
+        q_big.push_u32_be(64u32)
+        q_big.push_u32_be(64u32)
+        q_big.push_byte(4u8)
+        q_big.push_byte(0u8)
+        // Minimum stream length for 64x64=4096 pixels at max run 62 is ceil(4096/62) = 67 bytes.
+        for _ in 0u64..67 { q_big.push_byte(0xFDu8) }
+        let q_end: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+        q_big.push_bytes(q_end)
+        assert (try { decode_qoi_into("big.qoi", q_big.view_of(), mut tiny_out, mut tiny_pb, .None)? }) is .Err(.BudgetExceeded { .. })
+        let p_big = std.bytes.of_str("P6\n100 100\n255\n")
+        assert (try { decode_pnm_into("big.ppm", p_big.view_of(), mut tiny_out, mut tiny_pb, .None)? }) is .Err(.BudgetExceeded { .. })
+    }
+}
+
+test "hot-path row and QOI chunk inner loops perform zero heap allocations" {
+    let width: u64 = 64
+    let rgb = make_rgb_pattern(64u32, 16u32)
+    let rgba = make_rgba_pattern(64u32, 16u32)
+    let dst_rgb: Vec<u8> = Vec.filled(width * 3 + 4, 0u8)
+    let dst_rgba: Vec<u8> = Vec.filled(width * 4, 0u8)
+    zero_alloc_bmp_rgb_row(rgb.view_of()[0..(width * 3)], mut dst_rgb.slice_mut(0, width * 3 + 4), width)
+    zero_alloc_bmp_rgba_row(rgba.view_of()[0..(width * 4)], mut dst_rgba.slice_mut(0, width * 4), width)
+
+    let idx: [u32; 64] = [0u32; 64]
+    let stage: [u8; 4096] = [0u8; 4096]
+    let pr: u8 = 0
+    let pg: u8 = 0
+    let pb_ch: u8 = 0
+    let pa: u8 = 255
+    let run: u8 = 0
+    let n1 = zero_alloc_qoi_rgb_chunk(rgb.view_of(), 256u64, mut idx, mut pr, mut pg, mut pb_ch, mut run, mut stage)
+    assert n1 > 0
+    let n2 = zero_alloc_qoi_rgba_chunk(rgba.view_of(), 256u64, mut idx, mut pr, mut pg, mut pb_ch, mut pa, mut run, mut stage)
+    assert n2 > 0
+}
+
+test "bmp RLE8 and RLE4 pre-fill skipped and trailing pixels with non-black palette[0]" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(4 * 1024 * 1024, 1u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let decoded = std.bytes.Bytes.new()
+
+        // Palette entry 0 = RGB(120, 80, 40) -> BGRX(40, 80, 120, 0)
+        // Palette entry 1 = RGB(0, 255, 0) -> BGRX(0, 255, 0, 0)
+        let pal: [u8; 8] = [40, 80, 120, 0, 0, 255, 0, 0]
+
+        // RLE8 3x2: delta (1, 1) to (x=1, y=1 top row), paint 1 px of index 1, then EOB.
+        let rle8_data: [u8; 8] = [0, 2, 1, 1, 1, 1, 0, 1]
+        let rle8_bmp = make_minimal_bmp_rle(3i32, 2i32, 8u16, 1u32, pal, rle8_data)
+        let m8 = decode_bmp_into("bg8.bmp", rle8_bmp.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert m8.width == 3 && m8.height == 2 && m8.format == .Rgb8
+        let exp8: [u8; 18] = [
+            120, 80, 40, 0, 255, 0, 120, 80, 40,
+            120, 80, 40, 120, 80, 40, 120, 80, 40,
+        ]
+        assert decoded.view_of() == exp8
+
+        // RLE4 3x2: delta (1, 1) to (x=1, y=1 top row), paint 1 px of index 1 (hi nibble), then EOB.
+        let rle4_data: [u8; 8] = [0, 2, 1, 1, 1, 0x10, 0, 1]
+        let rle4_bmp = make_minimal_bmp_rle(3i32, 2i32, 4u16, 2u32, pal, rle4_data)
+        let m4 = decode_bmp_into("bg4.bmp", rle4_bmp.view_of(), mut decoded, mut pb, 1u32, .None)?
+        assert m4.width == 3 && m4.height == 2 && m4.format == .Rgb8
+        assert decoded.view_of() == exp8
+    }
+}
+
+test "wav defense-in-depth rejects zero block_align, unaligned data_len, and truncated payload" {
+    provide { std.tasks.PoolTasks } {
+        let budget = test_budget(4 * 1024 * 1024, 1u32)?
+        let spec = fc.wav.WavSpec.new(2u16, 48000u32, 16u16, .Int)?
+        let (w, h) = fc.wav.WavWriter.new(spec)?
+        let wav = std.bytes.Bytes.new()
+        wav.push_bytes(h.view_of())
+        for i in 0u64..8 {
+            fc.wav.WavWriter.write_sample_i16(mut w, i.to_i16(), mut wav) catch {
+                err => { fc.wav.WavWriter.abort(move w); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w, mut wav)?
+
+        // 1. Zero block_align (RIFF fmt chunk bytes 32..34).
+        let bad_ba = std.bytes.Bytes.new()
+        bad_ba.push_bytes(wav.view_of())
+        let ba_s = bad_ba.slice_mut(0, bad_ba.len())
+        ba_s[32] = 0u8
+        ba_s[33] = 0u8
+        assert (try { convert_wav_bytes(bad_ba.view_of(), .None, budget, .None)? }) is .Err(.DecodeFailed { .. })
+
+        // 2. data_len not a multiple of block_align (4 bytes): drop 2 bytes and update chunk sizes.
+        let unaligned = std.bytes.Bytes.new()
+        unaligned.push_bytes(wav.view_of()[0..(wav.len() - 2)])
+        let ua_len = unaligned.len()
+        let new_riff_size = (ua_len - 8).to_u32()
+        let new_data_size = (ua_len - 44).to_u32()
+        let ua_s = unaligned.slice_mut(0, ua_len)
+        ua_s[4] = (new_riff_size & 0xFF).to_u8()
+        ua_s[5] = ((new_riff_size >> 8) & 0xFF).to_u8()
+        ua_s[6] = ((new_riff_size >> 16) & 0xFF).to_u8()
+        ua_s[7] = ((new_riff_size >> 24) & 0xFF).to_u8()
+        ua_s[40] = (new_data_size & 0xFF).to_u8()
+        ua_s[41] = ((new_data_size >> 8) & 0xFF).to_u8()
+        ua_s[42] = ((new_data_size >> 16) & 0xFF).to_u8()
+        ua_s[43] = ((new_data_size >> 24) & 0xFF).to_u8()
+        assert (try { convert_wav_bytes(unaligned.view_of(), .None, budget, .None)? }) is .Err(.DecodeFailed { .. })
+
+        // 3. Truncated data payload relative to declared data_len.
+        let trunc = wav.view_of()[0..(wav.len() - 4)]
+        assert (try { convert_wav_bytes(trunc, .None, budget, .None)? }) is .Err(.DecodeFailed { .. })
+    }
+}
+
+test "grayscale jpeg decode reserves second input copy while dec and ldec coexist" {
+    provide { std.tasks.PoolTasks } {
+        let gray: Vec<u8> = Vec.with_capacity(64)
+        for i in 0u64..64 { gray.push(((i * 3) & 255).to_u8()) }
+        let enc_out = std.bytes.Bytes.new()
+        let row_buf = std.bytes.Bytes.new()
+        let enc_pb = PeakBudget.from_limit(4 * 1024 * 1024)
+        encode_jpeg_into(
+            "g.jpg",
+            gray.view_of(),
+            FrameMeta { width: 8u32, height: 8u32, format: .Gray8 },
+            .Default,
+            mut enc_out,
+            mut row_buf,
+            mut enc_pb,
+            .None,
+        )?
+        let jpeg_len = enc_out.len()
+        // Enough for `dec` copy + 64 B output, NOT enough for second `ldec` copy.
+        let tight_pb = PeakBudget.from_limit(jpeg_len + 64)
+        let dec_out = std.bytes.Bytes.new()
+        assert (try { decode_jpeg_into("g.jpg", enc_out.view_of(), mut dec_out, mut tight_pb, .None)? }) is .Err(.BudgetExceeded { .. })
+
+        // With room for both copies + output, a fresh output buffer succeeds and tracks peak >= 2 * jpeg_len + 64.
+        let ok_pb = PeakBudget.from_limit(jpeg_len * 2 + 128)
+        let ok_out = std.bytes.Bytes.new()
+        let dm = decode_jpeg_into("g.jpg", enc_out.view_of(), mut ok_out, mut ok_pb, .None)?
+        assert dm.width == 8 && dm.height == 8 && dm.format == .Gray8
+        assert ok_pb.peak() >= jpeg_len * 2 + 64
+        assert ok_pb.live() == 64
+    }
+}

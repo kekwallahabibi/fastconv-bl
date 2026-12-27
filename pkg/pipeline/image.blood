@@ -1,0 +1,600 @@
+namespace fastconv.pipeline
+
+// PNG and JPEG adapters (`fc.png`, `fc.jpeg_dec`, `fc.jpeg_enc`) plus the
+// unified 6x6 Phase 1 image conversion runner (`PNG, JPEG, BMP, QOI, PNM, ICO`)
+// with row-streaming `StreamWriter`, `PeakBudget`, and `CodecScratch` reuse.
+
+priv fn png_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "png", reason: reason.clone() }
+}
+
+priv fn png_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "png", reason: reason.clone() }
+}
+
+priv fn jpeg_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "jpeg", reason: reason.clone() }
+}
+
+priv fn jpeg_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "jpeg", reason: reason.clone() }
+}
+
+/// Returns true if `fmt` is implemented for Phase 1 CPU decode/encode.
+pub fn is_supported_image_format(fmt: fastconv.domain.ImageFormat) -> bool {
+    match fmt {
+        .Png | .Jpeg | .Bmp | .Qoi | .Pnm | .Ico => true,
+        .Webp | .Tiff | .Jxl | .Avif | .Gif | .Heic => false,
+    }
+}
+
+/// Decode a PNG (or first frame of APNG) normalized to 8-bit samples into reusable `out`.
+pub fn decode_png_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let dec = fc.png.Decoder.new(data)
+    let rem_budget = pb.remaining()
+    fc.png.Decoder.set_limits(mut dec, fc.png.Limits { bytes: rem_budget })
+    fc.png.Decoder.set_transformations(mut dec, fc.png.Transformations.normalize_to_color8())
+    let reader = fc.png.Decoder.read_info(move dec) catch {
+        err => fail png_decode_err(path, std.text.show(err)),
+    }
+    let info = fc.png.Reader.info(reader)
+    let width = info.width
+    let height = info.height
+    let _pixels = validate_image_dims(width, height, path, "png")?
+    let (out_color, out_depth) = fc.png.Reader.output_color_type(reader)
+    if out_depth != .Eight {
+        fail png_decode_err(path, "expected normalized 8-bit PNG output")
+    }
+    let format: PixelFormat = match out_color {
+        .Grayscale => .Gray8,
+        .GrayscaleAlpha => .GrayAlpha8,
+        .Rgb => .Rgb8,
+        .Rgba => .Rgba8,
+        .Indexed => fail png_decode_err(path, "palette expansion unexpectedly remained indexed"),
+    }
+    let .Some(needed) = fc.png.Reader.output_buffer_size(reader) else {
+        fail png_decode_err(path, "PNG output buffer size overflow")
+    }
+    let _ = reset_bytes_exact(mut out, needed, mut pb, "png decode output")?
+    resize_bytes_zero(mut out, needed)
+    check_cancelled(cancel)?
+    let frame_info = fc.png.Reader.next_frame(mut reader, mut out.slice_mut(0, needed)) catch {
+        err => fail png_decode_err(path, std.text.show(err)),
+    }
+    let expected = checked_frame_bytes(frame_info.width, frame_info.height, format.bpp(), "png frame")?
+    if expected != needed {
+        fail png_decode_err(path, "decoded PNG frame size mismatch")
+    }
+    // Consume trailing chunks and verify CRC without silently ignoring stream corruption.
+    fc.png.Reader.finish(mut reader) catch {
+        err => fail png_decode_err(path, std.text.show(err)),
+    }
+    FrameMeta { width: frame_info.width, height: frame_info.height, format: format }
+}
+
+/// Encode an 8-bit frame to PNG using `fc.png.StreamWriter` row-by-row streaming
+/// with cancellation polling between rows and guaranteed linear `abort` on failure.
+pub fn encode_png_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let png_comp: fc.png.Compression = match compression {
+        .Default | .Lossless => .Balanced,
+        .Lossy { .. } => fail png_encode_err(path, "lossy quality mode is not supported for PNG"),
+    }
+    let expected = meta.byte_len("png encode")?
+    if pixels.len() != expected {
+        fail png_encode_err(path, "pixel buffer length ${pixels.len()} != expected $expected")
+    }
+    let color: fc.png.ColorType = match meta.format {
+        .Gray8 => .Grayscale,
+        .GrayAlpha8 => .GrayscaleAlpha,
+        .Rgb8 => .Rgb,
+        .Rgba8 => .Rgba,
+    }
+    let enc = fc.png.Encoder.new(meta.width, meta.height)
+    fc.png.Encoder.set_color(mut enc, color)
+    fc.png.Encoder.set_depth(mut enc, .Eight)
+    fc.png.Encoder.set_compression(mut enc, png_comp)
+    let writer = fc.png.Encoder.write_header(move enc) catch {
+        err => fail png_encode_err(path, std.text.show(err)),
+    }
+    let sw = fc.png.Writer.stream_writer_with_size(move writer, fc.png.DATA_CHUNK_BYTES) catch {
+        err => fail png_encode_err(path, std.text.show(err)),
+    }
+    let row_bytes = meta.width.to_u64() * meta.format.bpp()
+    let h = meta.height.to_u64()
+    let y: u64 = 0
+    while (y < h) {
+        if (y & 15) == 0 {
+            let c_res = try { check_cancelled(cancel)? }
+            match c_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.png.StreamWriter.abort(move sw)
+                    fail err
+                },
+            }
+        }
+        let off = y * row_bytes
+        let w_res = try { fc.png.StreamWriter.write_all(mut sw, pixels[off..(off + row_bytes)])? }
+        match w_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                fc.png.StreamWriter.abort(move sw)
+                fail png_encode_err(path, std.text.show(err))
+            },
+        }
+        y += 1
+    }
+    let finished_writer = fc.png.StreamWriter.finish(move sw) catch {
+        err => fail png_encode_err(path, std.text.show(err)),
+    }
+    let png_vec = fc.png.Writer.finish(move finished_writer) catch {
+        err => fail png_encode_err(path, std.text.show(err)),
+    }
+    let _ = reset_bytes_exact(mut out, png_vec.len(), mut pb, "png encode output")?
+    out.push_bytes(png_vec.view_of())
+}
+
+/// Decode a baseline or progressive JPEG into reusable `out` (`Luma` for grayscale, `RGB` otherwise).
+pub fn decode_jpeg_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if data.len() > fc.jpeg_dec.MAX_INPUT_BYTES {
+        fail .BudgetExceeded {
+            required_bytes: data.len(),
+            limit_bytes: fc.jpeg_dec.MAX_INPUT_BYTES,
+            context: "jpeg input size",
+        }
+    }
+    let pb_copy = data.len()
+    let _ = pb.reserve(pb_copy, "jpeg decoder input copy")?
+    let opts = fc.jpeg_dec.DecoderOptions.default()
+    opts = fc.jpeg_dec.DecoderOptions.set_max_width(opts, MAX_DIMENSION.to_u64())
+    opts = fc.jpeg_dec.DecoderOptions.set_max_height(opts, MAX_DIMENSION.to_u64())
+    let dec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, opts) catch {
+        err => {
+            pb.release(pb_copy)
+            fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err))
+        },
+    }
+    fc.jpeg_dec.JpegDecoder.decode_headers(mut dec) catch {
+        err => {
+            pb.release(pb_copy)
+            fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err))
+        },
+    }
+    let .Some(info) = fc.jpeg_dec.JpegDecoder.info(dec) else {
+        pb.release(pb_copy)
+        fail jpeg_decode_err(path, "JPEG header did not yield image dimensions")
+    }
+    let w = info.width.to_u32()
+    let h = info.height.to_u32()
+    let _pixels = validate_image_dims(w, h, path, "jpeg") catch {
+        err => {
+            pb.release(pb_copy)
+            fail err
+        },
+    }
+    let input_cs = fc.jpeg_dec.JpegDecoder.input_colorspace(dec) ?? .YCbCr
+    let (format, want_cs): (PixelFormat, fc.jpeg_dec.ColorSpace) = if input_cs == .Luma {
+        (.Gray8, .Luma)
+    } else {
+        (.Rgb8, .RGB)
+    }
+    let out_len = checked_frame_bytes(w, h, format.bpp(), "jpeg decode") catch {
+        err => {
+            pb.release(pb_copy)
+            fail err
+        },
+    }
+    let _ = reset_bytes_exact(mut out, out_len, mut pb, "jpeg decode output") catch {
+        err => {
+            pb.release(pb_copy)
+            fail err
+        },
+    }
+    resize_bytes_zero(mut out, out_len)
+    let decode_res = try {
+        if want_cs == .Luma {
+            // Re-create with Luma output colorspace when input is grayscale.
+            // Both `dec` and `ldec` coexist in this scope, so reserve the second input copy.
+            let ldec_copy = data.len()
+            let _ = pb.reserve(ldec_copy, "jpeg luma decoder input copy")?
+            let luma_res = try {
+                let luma_opts = fc.jpeg_dec.DecoderOptions.set_out_colorspace(opts, .Luma)
+                let ldec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, luma_opts) catch {
+                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                }
+                fc.jpeg_dec.JpegDecoder.decode_headers(mut ldec) catch {
+                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                }
+                let .Some(l_needed) = fc.jpeg_dec.JpegDecoder.output_buffer_size(ldec) else {
+                    fail jpeg_decode_err(path, "JPEG luma output buffer size overflow")
+                }
+                if l_needed != out_len {
+                    fail jpeg_decode_err(path, "JPEG luma output buffer size mismatch")
+                }
+                check_cancelled(cancel)?
+                fc.jpeg_dec.JpegDecoder.decode_into(mut ldec, mut out.slice_mut(0, out_len)) catch {
+                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                }
+            }
+            pb.release(ldec_copy)
+            luma_res?
+        } else {
+            let .Some(rgb_needed) = fc.jpeg_dec.JpegDecoder.output_buffer_size(dec) else {
+                fail jpeg_decode_err(path, "JPEG RGB output buffer size overflow")
+            }
+            if rgb_needed != out_len {
+                fail jpeg_decode_err(path, "JPEG RGB output buffer size mismatch")
+            }
+            check_cancelled(cancel)?
+            fc.jpeg_dec.JpegDecoder.decode_into(mut dec, mut out.slice_mut(0, out_len)) catch {
+                err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+            }
+        }
+    }
+    pb.release(pb_copy)
+    decode_res?
+    FrameMeta { width: w, height: h, format: format }
+}
+
+/// Encode an 8-bit frame to baseline JPEG inside reusable `out`.
+///
+/// Quality note: `ImageCompression.Default` uses `DEFAULT_JPEG_QUALITY` (90).
+/// `ImageCompression.Lossy { quality }` passes `quality.value()` to
+/// `fc.jpeg_enc.JpegEncoder.new`, which clamps `0` up to `1` (`1..=100`).
+pub fn encode_jpeg_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let quality: u8 = match compression {
+        .Default => DEFAULT_JPEG_QUALITY,
+        .Lossy { quality: q } => q.value(),
+        .Lossless => fail jpeg_encode_err(path, "lossless JPEG encoding is not supported"),
+    }
+    let expected = meta.byte_len("jpeg encode")?
+    if pixels.len() != expected {
+        fail jpeg_encode_err(path, "pixel buffer length ${pixels.len()} != expected $expected")
+    }
+    if meta.width > 65535 || meta.height > 65535 {
+        fail jpeg_encode_err(path, "JPEG dimensions exceed 65535")
+    }
+    let (color, encode_bytes_slice): (fc.jpeg_enc.ColorType, [u8]) = match meta.format {
+        .Gray8 => (.Luma, pixels),
+        .Rgb8 => (.Rgb, pixels),
+        .Rgba8 => (.Rgba, pixels),
+        .GrayAlpha8 => {
+            // Expand GrayAlpha8 -> RGB8 into reusable row_scratch (alpha dropped, matching Rgba).
+            let pixel_count = meta.width.to_u64() * meta.height.to_u64()
+            let rgb_len = checked_frame_bytes(meta.width, meta.height, 3u64, "jpeg la8->rgb")?
+            let _ = reset_bytes_exact(mut row_scratch, rgb_len, mut pb, "jpeg la8 expand")?
+            let p: u64 = 0
+            while (p < pixel_count) {
+                if (p & 4095) == 0 { check_cancelled(cancel)? }
+                let v = pixels[p * 2]
+                row_scratch.push_byte(v)
+                row_scratch.push_byte(v)
+                row_scratch.push_byte(v)
+                p += 1
+            }
+            (.Rgb, row_scratch.view_of())
+        },
+    }
+    // Compute remaining budget after any GrayAlpha8 staging reservation so both coexist.
+    let rem_mem = pb.remaining()
+    let max_out = if rem_mem < fc.jpeg_enc.MAX_OUTPUT_BYTES {
+        rem_mem
+    } else {
+        fc.jpeg_enc.MAX_OUTPUT_BYTES
+    }
+    let enc = fc.jpeg_enc.JpegEncoder.new(quality)
+    enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, rem_mem)
+    enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(enc, max_out)
+    let encoded_vec = fc.jpeg_enc.JpegEncoder.encode(
+        enc,
+        encode_bytes_slice,
+        meta.width.to_u16(),
+        meta.height.to_u16(),
+        color,
+    ) catch {
+        err => {
+            if err == .MemoryLimitExceeded || err == .OutputLimitExceeded {
+                fail .BudgetExceeded {
+                    required_bytes: pb.live() + rem_mem,
+                    limit_bytes: pb.limit(),
+                    context: "jpeg encode",
+                }
+            }
+            fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
+        },
+    }
+    let _ = reset_bytes_exact(mut out, encoded_vec.len(), mut pb, "jpeg encode output")?
+    out.push_bytes(encoded_vec.view_of())
+}
+
+/// Decode any supported Phase 1 image format (`PNG, JPEG, BMP, QOI, PNM, ICO`) into `out`.
+pub fn decode_image_into(
+    source_format: fastconv.domain.ImageFormat,
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    max_workers: u32,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    match source_format {
+        .Png => decode_png_into(path, data, mut out, mut pb, cancel)?,
+        .Jpeg => decode_jpeg_into(path, data, mut out, mut pb, cancel)?,
+        .Bmp => decode_bmp_into(path, data, mut out, mut pb, max_workers, cancel)?,
+        .Qoi => decode_qoi_into(path, data, mut out, mut pb, cancel)?,
+        .Pnm => decode_pnm_into(path, data, mut out, mut pb, cancel)?,
+        .Ico => decode_ico_into(path, data, mut out, mut pb, cancel)?,
+        other => fail .UnsupportedImageFormat { format: other, operation: "decode" },
+    }
+}
+
+/// Encode an 8-bit frame to any supported Phase 1 image format into `out`.
+pub fn encode_image_into(
+    target_format: fastconv.domain.ImageFormat,
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    match target_format {
+        .Png => encode_png_into(path, pixels, meta, compression, mut out, mut pb, cancel)?,
+        .Jpeg => encode_jpeg_into(path, pixels, meta, compression, mut out, mut row_scratch, mut pb, cancel)?,
+        .Bmp => encode_bmp_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Qoi => encode_qoi_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Pnm => encode_pnm_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Ico => encode_ico_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        other => fail .UnsupportedImageFormat { format: other, operation: "encode" },
+    }
+}
+
+/// Decode any supported Phase 1 image byte slice into an owned `ImageFrame`.
+pub fn decode_image_bytes(
+    source_format: fastconv.domain.ImageFormat,
+    path: str,
+    data: [u8],
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ImageFrame needs { std.tasks.Tasks } fails { Error } {
+    let pb = PeakBudget.from_budget(budget)
+    let _ = pb.reserve(data.len(), "image input bytes")?
+    let out = std.bytes.Bytes.new()
+    let meta = decode_image_into(
+        source_format,
+        path,
+        data,
+        mut out,
+        mut pb,
+        budget.max_workers(),
+        cancel,
+    )?
+    ImageFrame {
+        width: meta.width,
+        height: meta.height,
+        format: meta.format,
+        pixels: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Convert an image byte slice between any pair of `{PNG, JPEG, BMP, QOI, PNM, ICO}`
+/// reusing caller-owned `scratch`. Output lands in `scratch.encoded`.
+pub fn convert_image_bytes_with_scratch(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    data: [u8],
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if !is_supported_image_format(source_format) {
+        fail .UnsupportedImageFormat { format: source_format, operation: "decode" }
+    }
+    if !is_supported_image_format(target_format) {
+        fail .UnsupportedImageFormat { format: target_format, operation: "encode" }
+    }
+    let pb = PeakBudget.from_budget(budget)
+    let _ = pb.reserve(data.len(), "image source bytes")?
+    let meta = decode_image_into(
+        source_format,
+        source_path,
+        data,
+        mut scratch.pixels,
+        mut pb,
+        budget.max_workers(),
+        cancel,
+    )?
+    report_pre_commit(progress, 1u64)
+    encode_image_into(
+        target_format,
+        target_path,
+        scratch.pixels.view_of(),
+        meta,
+        compression,
+        mut scratch.encoded,
+        mut scratch.row_a,
+        mut pb,
+        cancel,
+    )?
+    scratch.encoded.len()
+}
+
+/// Convert an image byte slice between any pair of `{PNG, JPEG, BMP, QOI, PNM, ICO}`.
+pub fn convert_image_bytes(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    compression: fastconv.domain.ImageCompression,
+    data: [u8],
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    let _len = convert_image_bytes_with_scratch(
+        source_format,
+        target_format,
+        compression,
+        "<memory>",
+        "<memory>",
+        data,
+        budget,
+        cancel,
+        .None,
+        mut scratch,
+    )?
+    std.bytes.Bytes.into_vec(move scratch.encoded)
+}
+
+/// Convert an image file atomically via single-handle bounded read and `0o600` `StagingTarget`.
+pub fn convert_image_file_with_scratch(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
+    if !is_supported_image_format(source_format) {
+        let err: Error = .UnsupportedImageFormat { format: source_format, operation: "decode" }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    if !is_supported_image_format(target_format) {
+        let err: Error = .UnsupportedImageFormat { format: target_format, operation: "encode" }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    if compression == .Lossless && !fastconv.domain.image_supports_lossless(target_format) {
+        let err: Error = .InvalidDomain { err: .LosslessNotSupported }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_res = try { read_file_bounded(source_path, budget.max_memory_bytes(), mut scratch.input, cancel)? }
+    match read_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let conv_res = try {
+        convert_image_bytes_with_scratch(
+            source_format,
+            target_format,
+            compression,
+            source_path,
+            target_path,
+            scratch.input.view_of(),
+            budget,
+            cancel,
+            progress,
+            mut scratch,
+        )?
+    }
+    let out_len = match conv_res {
+        .Ok(n) => n,
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let staging_res = try { StagingTarget.reserve(target_path, staging_tag, true)? }
+    let staging = match staging_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let wr_res = try { staging.write_all(scratch.encoded.view_of())? }
+    match wr_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            StagingTarget.abort(move staging)
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let com_res = try { StagingTarget.commit_if(move staging, cancel)? }
+    match com_res {
+        .Ok(_) => {
+            if progress is .Some(p) {
+                p.finish_ok()
+            }
+            out_len
+        },
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+}
+
+/// Convert an image file atomically with freshly allocated scratch buffers.
+pub fn convert_image_file(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    convert_image_file_with_scratch(
+        source_format,
+        target_format,
+        compression,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        0u64,
+    )?
+}

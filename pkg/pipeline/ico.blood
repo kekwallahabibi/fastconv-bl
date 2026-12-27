@@ -1,0 +1,216 @@
+namespace fastconv.pipeline
+
+// Pure-Blood ICO adapter over `fc.ico`. Rejects `.Cursor` resources on decode
+// and dimensions > 256 on encode without silent cropping or truncation.
+
+priv fn ico_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "ico", reason: reason.clone() }
+}
+
+priv fn ico_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "ico", reason: reason.clone() }
+}
+
+/// Decode the best still icon entry (largest area, tie-break highest bpp) from an
+/// ICO container into reusable `out`, enforcing `pb` before allocating output.
+pub fn decode_ico_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if data.len() > fc.ico.MAX_RESOURCE_BYTES {
+        fail .BudgetExceeded {
+            required_bytes: data.len(),
+            limit_bytes: fc.ico.MAX_RESOURCE_BYTES,
+            context: "ico container size",
+        }
+    }
+    let dir = fc.ico.IconDir.read(data) catch {
+        err => fail ico_decode_err(path, std.text.show(err)),
+    }
+    if dir.resource_type() != .Icon {
+        fail ico_decode_err(path, "CUR cursor files are not supported (expected ICO icon resource)")
+    }
+    let entries = dir.entries()
+    if entries.len() == 0 {
+        fail ico_decode_err(path, "ICO container contains no icon entries")
+    }
+    let best_idx: u64 = 0
+    let best_area: u64 = 0
+    let best_bpp: u32 = 0
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let ew = entries[i].width().to_u64()
+        let eh = entries[i].height().to_u64()
+        let area = ew * eh
+        let bpp = entries[i].bits_per_pixel()
+        if i == 0 || area > best_area || (area == best_area && bpp > best_bpp) {
+            best_idx = i
+            best_area = area
+            best_bpp = bpp
+        }
+        i += 1
+    }
+    let bw = entries[best_idx].width()
+    let bh = entries[best_idx].height()
+    let _pixels = validate_image_dims(bw, bh, path, "ico")?
+    let rgba_bytes = checked_frame_bytes(bw, bh, 4u64, "ico decode rgba")?
+    let _ = pb.reserve(rgba_bytes, "ico decode rgba")?
+    let img_res = try { entries[best_idx].decode()? }
+    let img = match img_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            pb.release(rgba_bytes)
+            fail ico_decode_err(path, std.text.show(err))
+        },
+    }
+    let iw = img.width()
+    let ih = img.height()
+    let rgba = img.rgba_data()
+    let expected_rgba = checked_frame_bytes(iw, ih, 4u64, "ico decoded raster") catch {
+        err => {
+            pb.release(rgba_bytes)
+            fail err
+        },
+    }
+    if rgba.len() != expected_rgba {
+        pb.release(rgba_bytes)
+        fail ico_decode_err(path, "decoded ICO raster has unexpected length")
+    }
+
+    let pixel_count = iw.to_u64() * ih.to_u64()
+    let all_opaque = true
+    let k: u64 = 0
+    while (k < pixel_count) {
+        if rgba[k * 4 + 3] != 255u8 {
+            all_opaque = false
+            break
+        }
+        k += 1
+    }
+    let format: PixelFormat = if all_opaque { .Rgb8 } else { .Rgba8 }
+    let out_len = pixel_count * format.bpp()
+    let res = try { reset_bytes_exact(mut out, out_len, mut pb, "ico decode output")? }
+    match res {
+        .Ok(_) => (),
+        .Err(err) => {
+            pb.release(rgba_bytes)
+            fail err
+        },
+    }
+    if all_opaque {
+        let p: u64 = 0
+        while (p < pixel_count) {
+            if (p & 4095) == 0 {
+                let c_res = try { check_cancelled(cancel)? }
+                match c_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        pb.release(rgba_bytes)
+                        fail err
+                    },
+                }
+            }
+            let src = p * 4
+            out.push_byte(rgba[src])
+            out.push_byte(rgba[src + 1])
+            out.push_byte(rgba[src + 2])
+            p += 1
+        }
+    } else {
+        out.push_bytes(rgba)
+    }
+    pb.release(rgba_bytes)
+    FrameMeta { width: iw, height: ih, format: format }
+}
+
+/// Encode an 8-bit frame as a single-entry ICO icon inside reusable `out`.
+/// Rejects dimensions outside `1..=256` explicitly.
+pub fn encode_ico_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.width == 0 || meta.height == 0 ||
+       meta.width > MAX_ICO_DIMENSION || meta.height > MAX_ICO_DIMENSION {
+        fail ico_encode_err(
+            path,
+            "ICO format supports maximum dimensions of 256x256, got ${meta.width}x${meta.height}",
+        )
+    }
+    let expected = meta.byte_len("ico encode")?
+    if pixels.len() != expected {
+        fail ico_encode_err(path, "pixel buffer length ${pixels.len()} != expected $expected")
+    }
+    let pixel_count = meta.width.to_u64() * meta.height.to_u64()
+    let rgba_len = checked_frame_bytes(meta.width, meta.height, 4u64, "ico encode rgba")?
+    let _ = pb.reserve(rgba_len, "ico encode rgba")?
+    let rgba = std.bytes.Bytes.with_capacity(rgba_len)
+    match meta.format {
+        .Rgba8 => rgba.push_bytes(pixels),
+        .Rgb8 => {
+            let p: u64 = 0
+            while (p < pixel_count) {
+                let off = p * 3
+                rgba.push_byte(pixels[off])
+                rgba.push_byte(pixels[off + 1])
+                rgba.push_byte(pixels[off + 2])
+                rgba.push_byte(255u8)
+                p += 1
+            }
+        },
+        .Gray8 => {
+            let p: u64 = 0
+            while (p < pixel_count) {
+                let v = pixels[p]
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(255u8)
+                p += 1
+            }
+        },
+        .GrayAlpha8 => {
+            let p: u64 = 0
+            while (p < pixel_count) {
+                let off = p * 2
+                let v = pixels[off]
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(pixels[off + 1])
+                p += 1
+            }
+        },
+    }
+    let rgba_vec = std.bytes.Bytes.into_vec(move rgba)
+    let icon = fc.ico.IconImage.from_rgba_data(meta.width, meta.height, move rgba_vec)
+    let entry_res = try { fc.ico.IconDirEntry.encode(icon)? }
+    let entry = match entry_res {
+        .Ok(e) => e,
+        .Err(err) => {
+            pb.release(rgba_len)
+            fail ico_encode_err(path, std.text.show(err))
+        },
+    }
+    let dir = fc.ico.IconDir.new(.Icon)
+    dir.add_entry(move entry)
+    let write_res = try { dir.write()? }
+    pb.release(rgba_len)
+    let bytes = match write_res {
+        .Ok(v) => v,
+        .Err(err) => fail ico_encode_err(path, std.text.show(err)),
+    }
+    if bytes.len() == 0 {
+        fail ico_encode_err(path, "encoded ICO directory was empty")
+    }
+    let _ = reset_bytes_exact(mut out, bytes.len(), mut pb, "ico encode output")?
+    out.push_bytes(bytes.view_of())
+}

@@ -1,0 +1,488 @@
+namespace fastconv.pipeline
+
+// Closed pipeline error type, shared geometry limits, checked wide integer
+// arithmetic, unified peak-coexisting memory accounting (`PeakBudget`), and
+// reusable per-worker row/frame scratch buffers (`CodecScratch`).
+
+/// Maximum image width or height accepted across all codecs (`fastconv.domain.Dimensions`).
+pub const MAX_DIMENSION: u32 = 65535
+
+/// Maximum still-image pixel count shared across codecs (`fc.jpeg_dec.MAX_PIXELS`, 128 Mi pixels).
+pub const MAX_STILL_IMAGE_PIXELS: u64 = fc.jpeg_dec.MAX_PIXELS
+
+/// Maximum icon width or height permitted by the ICO format specification.
+pub const MAX_ICO_DIMENSION: u32 = 256
+
+/// Signed byte-index safety cap (`std.i64.MAX`) for checked offset and buffer math.
+pub const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+/// Default JPEG quality used when `ImageCompression.Default` is requested.
+pub const DEFAULT_JPEG_QUALITY: u8 = 90
+
+/// Default maximum retained bytes per scratch buffer across batch items (16 MiB).
+pub const DEFAULT_SCRATCH_RETAIN_BYTES: u64 = 16 * 1024 * 1024
+
+/// Closed error type returned by `fastconv.pipeline` codecs, staging, and runners.
+@derive(Eq)
+pub enum Error {
+    /// Cooperative cancellation was observed before completion or atomic commit.
+    Cancelled,
+    /// Domain invariant validation failed.
+    InvalidDomain { err: fastconv.domain.Error },
+    /// Operation would exceed the configured `ResourceBudget` memory ceiling.
+    BudgetExceeded { required_bytes: u64, limit_bytes: u64, context: str },
+    /// Caller-supplied buffer, dimensions, or parameters failed validation.
+    InvalidInput { reason: str },
+    /// Filesystem operation failed with an explicit OS error kind.
+    Io { path: str, kind: std.sys.IoKind, detail: str },
+    /// Image or audio decoding failed on malformed or unsupported input bytes.
+    DecodeFailed { path: str, format: str, reason: str },
+    /// Image or audio encoding failed or violated codec format limits.
+    EncodeFailed { path: str, format: str, reason: str },
+    /// Validated `ExecutionPlan` variant is not implemented in the CPU pipeline.
+    UnsupportedPlan { reason: str },
+    /// Image format is not implemented for the requested decode or encode operation.
+    UnsupportedImageFormat { format: fastconv.domain.ImageFormat, operation: str },
+    /// Audio format or codec conversion is not supported in the Phase 1 WAV pipeline.
+    UnsupportedAudioConversion { reason: str },
+    /// Exhausted exclusive temp-file reservation attempts beside target.
+    StagingExhausted { path: str },
+    /// Parallel worker failed to complete a chunk or job cleanly.
+    WorkerFailed { reason: str },
+}
+
+/// Format a `fastconv.domain.Error` variant name for diagnostics.
+priv fn domain_error_label(err: fastconv.domain.Error) -> str {
+    match err {
+        .UnknownFormat => "unknown format",
+        .UnsupportedInputFormat => "unsupported input format",
+        .QualityOutOfRange => "quality out of range",
+        .QualityNotAllowedForLossless => "quality not allowed for lossless mode",
+        .QualityNotSupported => "quality not supported",
+        .LosslessNotSupported => "lossless mode not supported",
+        .InvalidDimensions => "invalid dimensions",
+        .OddVideoDimensions => "odd video dimensions",
+        .InvalidLoopCount => "invalid loop count",
+        .InvalidBudget => "invalid resource budget",
+        .BudgetExceeded => "resource budget exceeded",
+        .IncompatibleContainerCodec => "incompatible container and codec",
+        .CpuHevcVideoUnsupported => "CPU HEVC video unsupported",
+        .UnsupportedGpuBackend => "unsupported GPU backend",
+        .GpuImageOnlyHeic => "GPU image encode supports HEIC only",
+        .GpuAudioUnsupported => "GPU audio encode unsupported",
+        .GpuZeroCopyRejectsCpuFilters => "GPU zero-copy rejects CPU filters",
+        .GpuZeroCopyRejectsAudio => "GPU zero-copy rejects audio transcode",
+        .InvalidCodecCopy => "invalid stream copy codec",
+    }
+}
+
+/// Format a human-readable diagnostic message for any pipeline `Error`.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .Cancelled => "operation cancelled",
+        .InvalidDomain { err: inner } => {
+            let label = domain_error_label(inner)
+            "invalid domain invariant: $label"
+        },
+        .BudgetExceeded { required_bytes, limit_bytes, context } =>
+            "memory budget exceeded for $context: required $required_bytes bytes > limit $limit_bytes bytes",
+        .InvalidInput { reason } => "invalid input: $reason",
+        .Io { path, kind, detail } => {
+            let _ = kind
+            "filesystem error on '$path': $detail"
+        },
+        .DecodeFailed { path, format, reason } =>
+            "failed to decode $format '$path': $reason",
+        .EncodeFailed { path, format, reason } =>
+            "failed to encode $format '$path': $reason",
+        .UnsupportedPlan { reason } => "unsupported execution plan: $reason",
+        .UnsupportedImageFormat { format, operation } => {
+            let ext = fastconv.domain.image_extension(format)
+            "unsupported image format '$ext' for $operation"
+        },
+        .UnsupportedAudioConversion { reason } => "unsupported audio conversion: $reason",
+        .StagingExhausted { path } => "failed to reserve unique staging file beside '$path'",
+        .WorkerFailed { reason } => "worker execution failed: $reason",
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(error_message(x))
+    }
+}
+
+/// Convert a `std.sys.IoError` into a typed pipeline `Error`.
+priv fn map_io_error(path: str, err: std.sys.IoError) -> Error {
+    .Io {
+        path: path.clone(),
+        kind: err.kind,
+        detail: std.sys.IoKind.message(err.kind),
+    }
+}
+
+/// Checked addition bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_SIGNED_LEN || b > MAX_SIGNED_LEN - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked multiplication bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Overflow-safe ceiling division for positive divisor `d`.
+pub fn checked_div_ceil_u64(n: u64, d: u64) -> Option<u64> {
+    if d == 0 {
+        .None
+    } else if n == 0 {
+        .Some(0u64)
+    } else {
+        .Some(((n - 1) / d) + 1)
+    }
+}
+
+/// Validate non-zero still-image dimensions against `MAX_DIMENSION` and `MAX_STILL_IMAGE_PIXELS`.
+/// Returns `(pixel_count)`.
+pub fn validate_image_dims(width: u32, height: u32, path: str, format: str) -> u64 fails { Error } {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        fail .DecodeFailed {
+            path: path.clone(),
+            format: format.clone(),
+            reason: "dimensions ${width}x${height} outside 1..=$MAX_DIMENSION",
+        }
+    }
+    let pixels = match checked_mul_u64(width.to_u64(), height.to_u64()) {
+        .Some(v) => v,
+        .None => fail .DecodeFailed {
+            path: path.clone(),
+            format: format.clone(),
+            reason: "pixel count overflow for ${width}x${height}",
+        },
+    }
+    if pixels > MAX_STILL_IMAGE_PIXELS {
+        fail .DecodeFailed {
+            path: path.clone(),
+            format: format.clone(),
+            reason: "pixel count $pixels exceeds limit $MAX_STILL_IMAGE_PIXELS",
+        }
+    }
+    pixels
+}
+
+/// Validate non-zero dimensions and compute checked `width * height * bpp` bytes.
+pub fn checked_frame_bytes(
+    width: u32,
+    height: u32,
+    bpp: u64,
+    context: str,
+) -> u64 fails { Error } {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        fail .InvalidInput { reason: "$context: dimensions ${width}x${height} outside 1..=$MAX_DIMENSION" }
+    }
+    let pixels = match checked_mul_u64(width.to_u64(), height.to_u64()) {
+        .Some(v) => v,
+        .None => fail .InvalidInput { reason: "$context: pixel count overflow" },
+    }
+    if pixels > MAX_STILL_IMAGE_PIXELS {
+        fail .InvalidInput { reason: "$context: pixel count $pixels exceeds limit $MAX_STILL_IMAGE_PIXELS" }
+    }
+    match checked_mul_u64(pixels, bpp) {
+        .Some(v) => v,
+        .None => fail .InvalidInput { reason: "$context: frame byte size overflow" },
+    }
+}
+
+/// Unified peak-coexisting memory ledger (`R-MEM-01`).
+///
+/// Tracks every simultaneously live buffer reservation (source bytes, decoded
+/// frame, row/palette scratch, codec internals, and encoded output capacity)
+/// against one hard ceiling before any buffer grows or allocates.
+@derive(Copy, Eq)
+pub struct PeakBudget {
+    priv limit_bytes: u64
+    priv live_bytes: u64
+    priv peak_bytes: u64
+}
+
+/// Construct a ledger from a validated `fastconv.domain.ResourceBudget`.
+pub fn PeakBudget.from_budget(budget: fastconv.domain.ResourceBudget) -> PeakBudget {
+    PeakBudget {
+        limit_bytes: budget.max_memory_bytes(),
+        live_bytes: 0u64,
+        peak_bytes: 0u64,
+    }
+}
+
+/// Construct a ledger with an explicit byte ceiling.
+pub fn PeakBudget.from_limit(limit_bytes: u64) -> PeakBudget {
+    PeakBudget {
+        limit_bytes: limit_bytes,
+        live_bytes: 0u64,
+        peak_bytes: 0u64,
+    }
+}
+
+/// Hard ceiling tracked by this ledger in bytes.
+pub fn PeakBudget.limit(pb: PeakBudget) -> u64 {
+    pb.limit_bytes
+}
+
+/// Currently reserved live bytes.
+pub fn PeakBudget.live(pb: PeakBudget) -> u64 {
+    pb.live_bytes
+}
+
+/// Highest simultaneously live byte count observed since construction.
+pub fn PeakBudget.peak(pb: PeakBudget) -> u64 {
+    pb.peak_bytes
+}
+
+/// Remaining headroom bytes before hitting `limit`.
+pub fn PeakBudget.remaining(pb: PeakBudget) -> u64 {
+    if pb.live_bytes >= pb.limit_bytes {
+        0u64
+    } else {
+        pb.limit_bytes - pb.live_bytes
+    }
+}
+
+/// Verify that `live + extra` fits within `limit` without mutating the ledger.
+pub fn PeakBudget.check_projected(pb: PeakBudget, extra: u64, context: str) -> u64 fails { Error } {
+    let required = match checked_add_u64(pb.live_bytes, extra) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: pb.limit_bytes,
+            context: context.clone(),
+        },
+    }
+    if required > pb.limit_bytes {
+        fail .BudgetExceeded {
+            required_bytes: required,
+            limit_bytes: pb.limit_bytes,
+            context: context.clone(),
+        }
+    }
+    required
+}
+
+/// Reserve `bytes` of coexisting memory before allocating, updating `live` and `peak`.
+pub fn PeakBudget.reserve(mut pb: PeakBudget, bytes: u64, context: str) -> u64 fails { Error } {
+    let next = pb.check_projected(bytes, context)?
+    pb.live_bytes = next
+    if next > pb.peak_bytes {
+        pb.peak_bytes = next
+    }
+    bytes
+}
+
+/// Release a previously reserved byte count back into the ledger.
+pub fn PeakBudget.release(mut pb: PeakBudget, bytes: u64) {
+    if bytes >= pb.live_bytes {
+        pb.live_bytes = 0u64
+    } else {
+        pb.live_bytes -= bytes
+    }
+}
+
+/// Predict `Bytes`/`Vec` capacity after growing past `cur_cap` to hold `want` bytes.
+priv fn predict_grow_cap(cur_cap: u64, want: u64) -> Option<u64> {
+    if want <= cur_cap {
+        return .Some(cur_cap)
+    }
+    let doubled = if cur_cap == 0 {
+        if want < 64 { 64 } else { want }
+    } else if cur_cap > MAX_SIGNED_LEN / 2 {
+        want
+    } else {
+        cur_cap * 2
+    }
+    let pred = if doubled > want { doubled } else { want }
+    if pred > MAX_SIGNED_LEN { .None } else { .Some(pred) }
+}
+
+/// Ensure `buf` can hold `needed` bytes while charging retained capacity and
+/// transient old+new coexistence during reallocation against `pb`.
+pub fn ensure_bytes_capacity(
+    mut buf: std.bytes.Bytes,
+    needed: u64,
+    mut pb: PeakBudget,
+    context: str,
+) -> u64 fails { Error } {
+    let cur_cap = buf.cap()
+    if needed <= cur_cap {
+        return 0u64
+    }
+    let pred_cap = match predict_grow_cap(cur_cap, needed) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: pb.limit_bytes,
+            context: context.clone(),
+        },
+    }
+    // During reallocation, both old and new backing buffers coexist momentarily.
+    let _ = pb.check_projected(pred_cap, context)?
+    let spare = needed - buf.len()
+    buf.reserve(spare)
+    let new_cap = buf.cap()
+    let delta = if new_cap > cur_cap { new_cap - cur_cap } else { 0u64 }
+    let _ = pb.reserve(delta, context)?
+    delta
+}
+
+/// Clear `buf` and allocate exact capacity `needed` (replacing `buf` only when too small)
+/// after charging the peak budget. Tracks exact retained capacity delta.
+pub fn reset_bytes_exact(
+    mut buf: std.bytes.Bytes,
+    needed: u64,
+    mut pb: PeakBudget,
+    context: str,
+) -> u64 fails { Error } {
+    buf.clear()
+    let cur_cap = buf.cap()
+    if needed <= cur_cap {
+        return 0u64
+    }
+    let _ = pb.check_projected(needed, context)?
+    buf = std.bytes.Bytes.with_capacity(needed)
+    let new_cap = buf.cap()
+    if new_cap > cur_cap {
+        let delta = new_cap - cur_cap
+        let _ = pb.reserve(delta, context)?
+        delta
+    } else {
+        0u64
+    }
+}
+
+/// Supported 8-bit packed pixel layouts passed between decoders and encoders.
+@derive(Copy, Eq)
+pub enum PixelFormat {
+    Gray8,
+    GrayAlpha8,
+    Rgb8,
+    Rgba8,
+}
+
+/// Bytes per pixel for a `PixelFormat`.
+pub fn PixelFormat.bpp(fmt: PixelFormat) -> u64 {
+    match fmt {
+        .Gray8 => 1u64,
+        .GrayAlpha8 => 2u64,
+        .Rgb8 => 3u64,
+        .Rgba8 => 4u64,
+    }
+}
+
+/// Human-readable label for a `PixelFormat`.
+pub fn PixelFormat.label(fmt: PixelFormat) -> str {
+    match fmt {
+        .Gray8 => "Gray8",
+        .GrayAlpha8 => "GrayAlpha8",
+        .Rgb8 => "Rgb8",
+        .Rgba8 => "Rgba8",
+    }
+}
+
+/// Decoded 8-bit row-major image metadata paired with a pixel slice or `Bytes` buffer.
+@derive(Copy, Eq)
+pub struct FrameMeta {
+    pub width: u32
+    pub height: u32
+    pub format: PixelFormat
+}
+
+/// Validated byte length (`width * height * format.bpp()`) for `meta`.
+pub fn FrameMeta.byte_len(meta: FrameMeta, context: str) -> u64 fails { Error } {
+    checked_frame_bytes(meta.width, meta.height, meta.format.bpp(), context)?
+}
+
+/// Owned decoded 8-bit image frame produced by in-memory decode helpers.
+pub struct ImageFrame {
+    pub width: u32
+    pub height: u32
+    pub format: PixelFormat
+    pub pixels: Vec<u8>
+}
+
+/// Return the frame metadata view of `frame`.
+pub fn ImageFrame.meta(frame: ImageFrame) -> FrameMeta {
+    FrameMeta {
+        width: frame.width,
+        height: frame.height,
+        format: frame.format,
+    }
+}
+
+/// Reusable per-worker scratch buffers for row-streaming codecs and bounded I/O.
+///
+/// Steady-state loops call `.clear()` rather than allocating fresh buffers per row
+/// or per batch item. Call `reset_for_next` between batch items to prevent oversized
+/// outliers from pinning excessive RAM.
+pub struct CodecScratch {
+    pub input: std.bytes.Bytes
+    pub pixels: std.bytes.Bytes
+    pub encoded: std.bytes.Bytes
+    pub row_a: std.bytes.Bytes
+    pub row_b: std.bytes.Bytes
+}
+
+/// Construct empty reusable codec scratch buffers.
+pub fn CodecScratch.new() -> CodecScratch {
+    CodecScratch {
+        input: std.bytes.Bytes.new(),
+        pixels: std.bytes.Bytes.new(),
+        encoded: std.bytes.Bytes.new(),
+        row_a: std.bytes.Bytes.new(),
+        row_b: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn clear_or_drop_bytes(mut buf: std.bytes.Bytes, max_retain: u64) {
+    if buf.cap() > max_retain {
+        buf = std.bytes.Bytes.new()
+    } else {
+        buf.clear()
+    }
+}
+
+/// Clear all scratch buffers while retaining capacity up to `max_retain_bytes` each.
+pub fn CodecScratch.reset_for_next(mut s: CodecScratch, max_retain_bytes: u64) {
+    clear_or_drop_bytes(mut s.input, max_retain_bytes)
+    clear_or_drop_bytes(mut s.pixels, max_retain_bytes)
+    clear_or_drop_bytes(mut s.encoded, max_retain_bytes)
+    clear_or_drop_bytes(mut s.row_a, max_retain_bytes)
+    clear_or_drop_bytes(mut s.row_b, max_retain_bytes)
+}
+
+/// Zero-fill `buf` to exact length `target_len`, assuming caller already charged `PeakBudget`.
+pub fn resize_bytes_zero(mut buf: std.bytes.Bytes, target_len: u64) {
+    if buf.len() > target_len {
+        buf.truncate(target_len)
+        return
+    }
+    let missing = target_len - buf.len()
+    if missing == 0 {
+        return
+    }
+    buf.reserve(missing)
+    let remaining = missing
+    let zeros: [u8; 256] = [0u8; 256]
+    while (remaining >= 256) {
+        buf.push_bytes(zeros)
+        remaining -= 256
+    }
+    if remaining > 0 {
+        buf.push_bytes(zeros[0..remaining])
+    }
+}

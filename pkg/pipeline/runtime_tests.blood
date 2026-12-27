@@ -1,0 +1,388 @@
+namespace fastconv.pipeline
+
+// Staging atomicity/permissions (MemFs & real TempDir), exhaustive ExecutionPlan
+// rejection, monotonic progress, cooperative cancellation, and parallel batch tests.
+
+priv fn rt_budget(limit: u64, workers: u32) -> fastconv.domain.ResourceBudget fails { fastconv.domain.Error } {
+    let sc = if limit < 1024 * 1024 { limit } else { 1024 * 1024 }
+    fastconv.domain.ResourceBudget.from_limits(limit, sc, workers)?
+}
+
+priv fn make_seed_qoi(width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let rgb = std.bytes.Bytes.with_capacity(width.to_u64() * height.to_u64() * 3)
+    let y: u32 = 0
+    while (y < height) {
+        let x: u32 = 0
+        while (x < width) {
+            rgb.push_byte(((x * 23 + y) & 255).to_u8())
+            rgb.push_byte(((y * 19) & 255).to_u8())
+            rgb.push_byte(((x ^ y) & 255).to_u8())
+            x += 1
+        }
+        y += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let pb = PeakBudget.from_limit(16 * 1024 * 1024)
+    encode_qoi_into("seed.qoi", rgb.view_of(), FrameMeta { width: width, height: height, format: .Rgb8 }, mut out, mut pb, .None)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_and_commit_checked(
+    move st: StagingTarget,
+    data: [u8],
+) -> () needs { std.sys.Fs } fails { Error } {
+    let w_res = try { st.write_all(data)? }
+    match w_res {
+        .Ok(_) => StagingTarget.commit(move st)?,
+        .Err(err) => {
+            StagingTarget.abort(move st)
+            fail err
+        },
+    }
+}
+
+priv fn write_and_commit_if_checked(
+    move st: StagingTarget,
+    data: [u8],
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let w_res = try { st.write_all(data)? }
+    match w_res {
+        .Ok(_) => StagingTarget.commit_if(move st, cancel)?,
+        .Err(err) => {
+            StagingTarget.abort(move st)
+            fail err
+        },
+    }
+}
+
+test "staging MemFs: symlink refusal, long basename, commit, abort, cancel, zero orphans" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/stage")?
+
+        // 1. Refuse planted symlink at exact candidate temp path and retry cleanly.
+        std.sys.Fs.write("/stage/victim.txt", std.bytes.of_str("KEEP"))?
+        std.sys.Fs.symlink("/stage/victim.txt", "/stage/.cand0.tmp")?
+        let st = reserve_with_candidates("/stage/out.bin", [".cand0.tmp", ".cand1.tmp"], false)?
+        assert st.temp_path() == "/stage/.cand1.tmp"
+        write_and_commit_checked(move st, std.bytes.of_str("NEWDATA").view_of())?
+        assert std.sys.Fs.read_text("/stage/victim.txt")? == "KEEP"
+        assert std.sys.Fs.read_text("/stage/out.bin")? == "NEWDATA"
+
+        // 2. Short staging filename succeeds for a 240-byte destination basename.
+        let long_name = std.bytes.Bytes.with_capacity(240)
+        for _ in 0u64..236 { long_name.push_byte('a') }
+        long_name.push_str(".bin")
+        let long_str = std.bytes.Bytes.to_str(long_name)?
+        let long_target = "/stage/$long_str"
+        let st_long = StagingTarget.reserve(long_target, 7u64, false)?
+        assert st_long.temp_path().len() < 48
+        write_and_commit_checked(move st_long, std.bytes.of_str("OK").view_of())?
+        assert std.sys.Fs.read_text(long_target)? == "OK"
+
+        // 3. Abort removes temp and never creates target.
+        let st_ab = StagingTarget.reserve("/stage/never.bin", 1u64, false)?
+        let tmp_ab = "${st_ab.temp_path()}"
+        let ab_w = try { st_ab.write_all(std.bytes.of_str("PARTIAL").view_of())? }
+        StagingTarget.abort(move st_ab)
+        ab_w?
+        assert !std.sys.Fs.exists(tmp_ab)?
+        assert !std.sys.Fs.exists("/stage/never.bin")?
+
+        // 4. Pre-commit cancel deletes temp, returns .Cancelled, and preserves existing target.
+        std.sys.Fs.write("/stage/existing.bin", std.bytes.of_str("ORIG"))?
+        let cs = std.tasks.CancelSource.new()
+        defer { cs.close() }
+        cs.cancel()
+        let st_c = StagingTarget.reserve("/stage/existing.bin", 2u64, false)?
+        let tmp_c = "${st_c.temp_path()}"
+        let c_res = try { write_and_commit_if_checked(move st_c, std.bytes.of_str("BROKEN").view_of(), .Some(cs.token()))? }
+        assert c_res is .Err(.Cancelled)
+        assert !std.sys.Fs.exists(tmp_c)?
+        assert std.sys.Fs.read_text("/stage/existing.bin")? == "ORIG"
+
+        // Verify zero leftover .tmp files in /stage.
+        let entries = std.sys.Fs.list("/stage")?
+        for e in entries {
+            if e.name != ".cand0.tmp" {
+                assert !e.name.ends_with(".tmp")
+            }
+        }
+    }
+}
+
+test "staging rejects empty, NUL-containing, and missing-leaf target paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/stage")?
+        let bad_paths: [str; 9] = [
+            "",
+            "/stage/bad\0name.bin",
+            "/",
+            "///",
+            "/stage/",
+            "/stage/.",
+            "/stage/..",
+            ".",
+            "..",
+        ]
+        for bad in bad_paths {
+            match (try { StagingTarget.reserve(bad, 0u64, false)? }) {
+                .Ok(st) => {
+                    StagingTarget.abort(move st)
+                    assert false
+                },
+                .Err(.InvalidInput { .. }) => (),
+                .Err(_) => assert false,
+            }
+        }
+        assert std.sys.Fs.list("/stage")?.len() == 0
+    }
+}
+
+test "staging real TempDir verifies 0o600 owner-only permissions and zero orphans" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("fc-pipe-stage-")?
+        defer { td.close_quiet() }
+        let base = td.path()
+
+        // New target receives mode 0o600.
+        let p_new = "$base/new.bin"
+        let s1 = StagingTarget.reserve(p_new, 0u64, false)?
+        write_and_commit_checked(move s1, std.bytes.of_str("hello").view_of())?
+        let st1 = std.sys.Fs.lstat(p_new)?
+        assert (st1.mode & 0o777u16) == 0o600u16
+
+        // Replacing an existing 0o644 file publishes mode 0o600 (Candidate 1 documented tradeoff).
+        let p_rep = "$base/existing.bin"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p_rep), .ReadWriteCreateNew, 0o644u32)?
+        let fd_wr = try { std.sys.Fs.write_all(fd, std.bytes.of_str("old").view_of())? }
+        std.sys.Fs.close_quiet(move fd)
+        fd_wr?
+        let s2 = StagingTarget.reserve(p_rep, 1u64, false)?
+        write_and_commit_checked(move s2, std.bytes.of_str("updated").view_of())?
+        let st2 = std.sys.Fs.lstat(p_rep)?
+        assert (st2.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(p_rep)? == "updated"
+
+        // Cancelled replace leaves existing content intact and leaves no .tmp orphan.
+        let cs = std.tasks.CancelSource.new()
+        defer { cs.close() }
+        cs.cancel()
+        let s3 = StagingTarget.reserve(p_rep, 2u64, false)?
+        let c3 = try { write_and_commit_if_checked(move s3, std.bytes.of_str("nope").view_of(), .Some(cs.token()))? }
+        assert c3 is .Err(.Cancelled)
+        assert std.sys.Fs.read_text(p_rep)? == "updated"
+        for e in std.sys.Fs.list(base)? {
+            assert !e.name.ends_with(".tmp")
+        }
+    }
+}
+
+test "bounded single-handle read rejects oversized and non-regular files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/ok.bin", std.bytes.of_str("1234567890"))?
+        let buf = std.bytes.Bytes.new()
+        let n = read_file_bounded("/in/ok.bin", 10u64, mut buf, .None)?
+        assert n == 10u64
+        assert buf.to_str()? == "1234567890"
+        assert (try { read_file_bounded("/in/ok.bin", 9u64, mut buf, .None)? }) is .Err(.BudgetExceeded { .. })
+        assert (try { read_file_bounded("/in", 100u64, mut buf, .None)? }) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "exhaustive ExecutionPlan rejects GPU/Phase-2 variants and unsupported formats honestly" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let budget = rt_budget(8 * 1024 * 1024, 1u32)?
+        let checks = fastconv.domain.ZeroCopyChecks { cpu_pixel_filters: false, audio_transcode: false }
+
+        let plans: [fastconv.domain.ValidatedPlan; 8] = [
+            fastconv.domain.plan_image(.Png, .Heic, false, .Some(80u8), .Gpu(.Nvenc))?,
+            fastconv.domain.plan_remux(.Mp4, .Mkv, [.H264], [.Aac])?,
+            fastconv.domain.plan_video_cpu(.Mp4, .H264, .Some(.Aac))?,
+            fastconv.domain.plan_video_gpu_zero_copy(.Nvenc, .Mp4, .H264, checks)?,
+            fastconv.domain.plan_animation_cpu(.Gif, .Infinite),
+            fastconv.domain.plan_frames_cpu(.Png, false, .None)?,
+            fastconv.domain.plan_stack_animation_cpu(.Apng, .Infinite),
+            fastconv.domain.plan_stack_video(.Mp4, .H264, .Cpu)?,
+        ]
+        for vp in plans {
+            assert (try { execute_plan(vp, "/in.bin", "/out.bin", budget, .None, .None)? }) is .Err(.UnsupportedPlan { .. })
+        }
+
+        // Non-WAV AudioCpu returns UnsupportedAudioConversion.
+        let flac_plan = fastconv.domain.plan_audio(.Flac, .Some(.Flac), .Cpu)?
+        assert (try { execute_plan(flac_plan, "/in.wav", "/out.flac", budget, .None, .None)? }) is .Err(.UnsupportedAudioConversion { .. })
+
+        // Unimplemented Phase-2+ image formats return UnsupportedImageFormat before I/O.
+        for bad_fmt in [
+            fastconv.domain.ImageFormat.Webp,
+            fastconv.domain.ImageFormat.Tiff,
+            fastconv.domain.ImageFormat.Jxl,
+            fastconv.domain.ImageFormat.Avif,
+            fastconv.domain.ImageFormat.Gif,
+        ] {
+            let vp = fastconv.domain.plan_image(.Png, bad_fmt, false, .None, .Cpu)?
+            assert (try { execute_plan(vp, "/missing.png", "/out.bin", budget, .None, .None)? }) is .Err(.UnsupportedImageFormat { .. })
+        }
+    }
+}
+
+test "monotonic progress caps pre-commit below 100 percent and matches terminal outcome" {
+    assert pre_commit_capped(1u64, 1u64) == 0u64
+    assert pre_commit_capped(2u64, 2u64) == 0u64
+    assert pre_commit_capped(250u64, 250u64) == 247u64
+    assert progress_percent_floor(247u64, 250u64) == 98u8
+    assert progress_percent_floor(250u64, 250u64) == 100u8
+
+    let pt = ProgressTracker.recording(250u64)
+    pt.report_before_commit(100u64)
+    pt.report_before_commit(50u64) // regression ignored
+    pt.report_before_commit(250u64) // capped to 247
+    pt.report_before_commit(200u64) // regression ignored
+    assert pt.completed() == 247u64
+    pt.finish_ok()
+    assert pt.is_succeeded()
+    let evs = pt.snapshot_events()
+    assert evs.len() == 4
+    assert evs[0] == .Progress { completed: 100u64, total: .Some(250u64) }
+    assert evs[1] == .Progress { completed: 247u64, total: .Some(250u64) }
+    assert evs[2] == .Progress { completed: 250u64, total: .Some(250u64) }
+    assert evs[3] == .Finished { ok: true, cancelled: false }
+    ProgressTracker.close(move pt)
+
+    let pt_c = ProgressTracker.recording(10u64)
+    pt_c.report_before_commit(5u64)
+    pt_c.finish_cancelled()
+    assert pt_c.is_cancelled_terminal()
+    assert !pt_c.is_succeeded()
+    let evs_c = pt_c.snapshot_events()
+    assert evs_c[evs_c.len() - 1] == .Finished { ok: false, cancelled: true }
+    // Late pre-commit updates and conflicting terminal calls are ignored.
+    pt_c.report_before_commit(9u64)
+    pt_c.finish_ok()
+    assert pt_c.completed() == 5u64
+    assert pt_c.is_cancelled_terminal()
+    assert !pt_c.is_succeeded()
+    assert pt_c.snapshot_events().len() == evs_c.len()
+    ProgressTracker.close(move pt_c)
+
+    let pt_f = ProgressTracker.recording(10u64)
+    pt_f.report_before_commit(3u64)
+    pt_f.finish_failed()
+    pt_f.report_before_commit(8u64)
+    pt_f.finish_ok()
+    pt_f.finish_cancelled()
+    assert pt_f.completed() == 3u64
+    assert !pt_f.is_succeeded()
+    assert !pt_f.is_cancelled_terminal()
+    let evs_f = pt_f.snapshot_events()
+    assert evs_f.len() == 2
+    assert evs_f[0] == .Progress { completed: 3u64, total: .Some(10u64) }
+    assert evs_f[1] == .Finished { ok: false, cancelled: false }
+    ProgressTracker.close(move pt_f)
+}
+
+test "deterministic batch execution, cancellation rollback, and steady-state scratch reuse" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/batch/in")?
+        std.sys.Fs.make_dir_all("/batch/out")?
+        let seed = make_seed_qoi(16u32, 16u32)?
+        let vp = fastconv.domain.plan_image(.Qoi, .Png, false, .None, .Cpu)?
+        let jobs: Vec<BatchJob> = []
+        for i in 0u64..4 {
+            let sp = "/batch/in/img_$i.qoi"
+            let tp = "/batch/out/img_$i.png"
+            std.sys.Fs.write(sp, seed)?
+            jobs.push(BatchJob { source_path: sp, target_path: tp, plan: vp })
+        }
+
+        let budget = rt_budget(32 * 1024 * 1024, 2u32)?
+        let pt = ProgressTracker.recording(4u64)
+        let summary = execute_batch(jobs.view_of(), budget, .None, .Some(pt))
+        assert summary.succeeded == 4u64
+        assert summary.failed == 0u64
+        assert summary.cancelled == 0u64
+        assert summary.effective_workers <= 2u32
+        assert pt.is_succeeded()
+        let evs = pt.snapshot_events()
+        assert evs[evs.len() - 1] == .Finished { ok: true, cancelled: false }
+        ProgressTracker.close(move pt)
+
+        // Cancelled batch emits no outputs and reports terminal cancelled.
+        let cs = std.tasks.CancelSource.new()
+        cs.cancel()
+        let pt_c = ProgressTracker.recording(4u64)
+        let cancel_jobs: Vec<BatchJob> = [
+            BatchJob { source_path: "/batch/in/img_0.qoi", target_path: "/batch/out/c0.png", plan: vp },
+        ]
+        let c_sum = execute_batch(cancel_jobs.view_of(), budget, .Some(cs.token()), .Some(pt_c))
+        cs.close()
+        assert c_sum.cancelled == 1u64
+        assert pt_c.is_cancelled_terminal()
+        ProgressTracker.close(move pt_c)
+        assert !std.sys.Fs.exists("/batch/out/c0.png")?
+
+        // Steady-state scratch reuse keeps heap allocations flat across repeated conversions.
+        let scratch = CodecScratch.new()
+        let _w0 = convert_image_bytes_with_scratch(.Qoi, .Bmp, .Default, "w", "w", seed.view_of(), budget, .None, .None, mut scratch)?
+        scratch.reset_for_next(DEFAULT_SCRATCH_RETAIN_BYTES)
+        let a_before = std.perf.heap_allocs()
+        let _w1 = convert_image_bytes_with_scratch(.Qoi, .Bmp, .Default, "w", "w", seed.view_of(), budget, .None, .None, mut scratch)?
+        let d1 = std.perf.heap_allocs() - a_before
+        scratch.reset_for_next(DEFAULT_SCRATCH_RETAIN_BYTES)
+        let a_before2 = std.perf.heap_allocs()
+        let _w2 = convert_image_bytes_with_scratch(.Qoi, .Bmp, .Default, "w", "w", seed.view_of(), budget, .None, .None, mut scratch)?
+        let d2 = std.perf.heap_allocs() - a_before2
+        assert d2 <= d1
+
+        // Parallel BMP band decode under Tasks.Deterministic matches original pixels.
+        let tall_pb = PeakBudget.from_budget(budget)
+        let tall_rgb = std.bytes.Bytes.with_capacity(17u64 * 48u64 * 3u64)
+        for p in 0u64..(17u64 * 48u64) {
+            tall_rgb.push_byte(((p * 13) & 255).to_u8())
+            tall_rgb.push_byte(((p * 7) & 255).to_u8())
+            tall_rgb.push_byte(((p * 19) & 255).to_u8())
+        }
+        let tall_bmp = std.bytes.Bytes.new()
+        let tall_dec = std.bytes.Bytes.new()
+        let tall_meta = FrameMeta { width: 17u32, height: 48u32, format: .Rgb8 }
+        encode_bmp_into("det_tall.bmp", tall_rgb.view_of(), tall_meta, mut tall_bmp, mut tall_pb, .None)?
+        let got_meta = decode_bmp_into("det_tall.bmp", tall_bmp.view_of(), mut tall_dec, mut tall_pb, 4u32, .None)?
+        assert got_meta == tall_meta
+        assert tall_dec.view_of() == tall_rgb.view_of()
+    }
+}
+
+test "PoolTasks real multi-worker batch respects max_workers and produces exact outputs" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("fc-pipe-pool-")?
+        defer { td.close_quiet() }
+        let base = td.path()
+        let seed = make_seed_qoi(16u32, 16u32)?
+        let vp = fastconv.domain.plan_image(.Qoi, .Bmp, false, .None, .Cpu)?
+        let jobs: Vec<BatchJob> = []
+        for i in 0u64..6 {
+            let sp = "$base/in_$i.qoi"
+            let tp = "$base/out_$i.bmp"
+            std.sys.Fs.write(sp, seed)?
+            jobs.push(BatchJob { source_path: sp, target_path: tp, plan: vp })
+        }
+        let budget = rt_budget(64 * 1024 * 1024, 2u32)?
+        let pt = ProgressTracker.recording(6u64)
+        let summary = execute_batch(jobs.view_of(), budget, .None, .Some(pt))
+        assert summary.succeeded == 6u64
+        assert summary.failed == 0u64
+        assert summary.effective_workers >= 1u32
+        assert summary.effective_workers <= 2u32
+        assert pt.is_succeeded()
+        ProgressTracker.close(move pt)
+
+        // Spot-check converted BMP decodes cleanly to match original QOI pixels.
+        let orig = decode_image_bytes(.Qoi, "orig", seed.view_of(), budget, .None)?
+        let got_bytes = std.sys.Fs.read("$base/out_5.bmp")?
+        let got = decode_image_bytes(.Bmp, "got", got_bytes.view_of(), budget, .None)?
+        assert got.width == orig.width && got.height == orig.height
+        assert got.pixels.view_of() == orig.pixels.view_of()
+    }
+}
