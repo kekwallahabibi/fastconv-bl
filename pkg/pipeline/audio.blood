@@ -123,10 +123,16 @@ priv fn convert_wav_bytes_inner(
     let reader = fc.wav.WavReader.from_bytes_with_limit(data, pb.remaining()) catch {
         err => {
             if err == .BufferLimitExceeded {
-                fail .BudgetExceeded {
-                    required_bytes: pb.live() + pb.remaining() + 1,
-                    limit_bytes: pb.limit(),
-                    context: "wav ds64 table '$source_path'",
+                // Distinguish hard format cap (> 1024 ds64 entries) from caller budget exhaustion.
+                let over_format_cap = data.len() >= 48 &&
+                    tag4_eq_bytes(data, 12, 'd', 's', '6', '4') &&
+                    read_u32_le_bytes(data, 44) > 1024u64
+                if !over_format_cap {
+                    fail .BudgetExceeded {
+                        required_bytes: pb.live() + pb.remaining() + 1,
+                        limit_bytes: pb.limit(),
+                        context: "wav ds64 table '$source_path'",
+                    }
                 }
             }
             fail wav_decode_err(source_path, fc.wav.error_message(err))
@@ -207,8 +213,17 @@ priv fn convert_wav_bytes_inner(
         0u64
     }
 
+    let _ = pb.reserve(out_header_len, "wav writer header") catch {
+        err => {
+            if i16_scratch_reserve > 0 {
+                pb.release(i16_scratch_reserve)
+            }
+            fail err
+        },
+    }
     let (writer, header) = fc.wav.WavWriter.new_with_container_and_mask(spec, out_container, info.channel_mask) catch {
         err => {
+            pb.release(out_header_len)
             if i16_scratch_reserve > 0 {
                 pb.release(i16_scratch_reserve)
             }
@@ -216,6 +231,7 @@ priv fn convert_wav_bytes_inner(
         },
     }
     scratch.encoded.push_bytes(header.view_of())
+    pb.release(out_header_len)
 
     let written_samples: u64 = 0
     if spec.sample_format == .Float {

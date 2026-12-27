@@ -771,6 +771,20 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let tag_budget = test_budget(1024 * 1024, 1u32)?
         assert (try { convert_wav_bytes(tag_wav.view_of(), .None, tag_budget, .None)? }) is .Err(.UnsupportedAudioConversion { .. })
 
+        // RF64 ds64 table > 1024 entries fails DecodeFailed (not BudgetExceeded) even with ample budget.
+        let big_ds64 = std.bytes.Bytes.new()
+        big_ds64.push_str("RF64")
+        big_ds64.push_u32_le(0xFFFF_FFFFu32)
+        big_ds64.push_str("WAVE")
+        big_ds64.push_str("ds64")
+        big_ds64.push_u32_le(28u32 + 1025u32 * 12u32)
+        big_ds64.push_u64_le(100u64)
+        big_ds64.push_u64_le(0u64)
+        big_ds64.push_u64_le(0u64)
+        big_ds64.push_u32_le(1025u32)
+        for _ in 0u64..(1025u64 * 12u64) { big_ds64.push_byte(0u8) }
+        assert (try { convert_wav_bytes(big_ds64.view_of(), .None, tag_budget, .None)? }) is .Err(.DecodeFailed { .. })
+
         // WAV extensible speaker mask round-trips unchanged (e.g. 6-ch mask 0x60F).
         let w_hdr = std.bytes.Bytes.new()
         w_hdr.push_str("RIFF")
