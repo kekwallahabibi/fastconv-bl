@@ -465,6 +465,53 @@ pub fn CodecScratch.reset_for_next(mut s: CodecScratch, max_retain_bytes: u64) {
     clear_or_drop_bytes(mut s.row_b, max_retain_bytes)
 }
 
+/// Sum retained capacities of `pixels`, `encoded`, `row_a`, and `row_b` (checked).
+pub fn CodecScratch.work_retained_bytes(s: CodecScratch) -> u64 fails { Error } {
+    let a = match checked_add_u64(s.pixels.cap(), s.encoded.cap()) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: MAX_SIGNED_LEN,
+            context: "scratch retained capacity",
+        },
+    }
+    let b = match checked_add_u64(s.row_a.cap(), s.row_b.cap()) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: MAX_SIGNED_LEN,
+            context: "scratch retained capacity",
+        },
+    }
+    match checked_add_u64(a, b) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: MAX_SIGNED_LEN,
+            context: "scratch retained capacity",
+        },
+    }
+}
+
+/// Charge all coexisting retained scratch capacities (and `data.len()` once if not
+/// aliasing `scratch.input`) against `pb` before a conversion starts.
+pub fn admit_conversion_scratch(
+    mut pb: PeakBudget,
+    s: CodecScratch,
+    input_len: u64,
+    input_aliases_scratch: bool,
+    context: str,
+) -> () fails { Error } {
+    let work_cap = s.work_retained_bytes()?
+    let _ = pb.reserve(work_cap, "$context scratch")?
+    let input_charge = if input_aliases_scratch {
+        if s.input.cap() > input_len { s.input.cap() } else { input_len }
+    } else {
+        input_len
+    }
+    let _ = pb.reserve(input_charge, "$context input")?
+}
+
 /// Zero-fill `buf` to exact length `target_len`, assuming caller already charged `PeakBudget`.
 pub fn resize_bytes_zero(mut buf: std.bytes.Bytes, target_len: u64) {
     if buf.len() > target_len {

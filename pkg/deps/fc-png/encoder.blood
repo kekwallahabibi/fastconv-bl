@@ -56,22 +56,75 @@ priv fn encode_scratch_new() -> EncodeScratch {
     }
 }
 
+/// Return the conservative workspace byte footprint required by `Encoder.write_header`
+/// and `Writer.stream_writer_with_size` (excluding dynamic compressed `IDAT` output).
+pub fn stream_encoder_workspace_bytes(width: u32, color: ColorType, depth: BitDepth) -> Option<u64> {
+    let row_len = row_bytes(width.to_u64(), color.channels(), depth)?
+    let rows = checked_mul_u64(row_len, 4)?
+    let hist_bytes: u64 = 256 * 8
+    let base = checked_add_u64(rows, hist_bytes)?
+    let with_zlib = checked_add_u64(base, STREAM_ZLIB_SCRATCH_BYTES)?
+    let with_emitter = checked_add_u64(with_zlib, 128)?
+    // Account for initial chunk emitter + ihdr + optional row tail overhead.
+    checked_add_u64(with_emitter, DATA_CHUNK_BYTES)
+}
+
 /// Shared PNG chunk serializer writing length, type, payload, and CRC-32 into an owned buffer.
 priv struct ChunkEmitter {
     priv out: std.bytes.Bytes
+    priv max_bytes: Option<u64>
 }
 
 priv fn chunk_emitter_new(initial_cap: u64) -> ChunkEmitter {
-    ChunkEmitter { out: std.bytes.Bytes.with_capacity(initial_cap) }
+    ChunkEmitter { out: std.bytes.Bytes.with_capacity(initial_cap), max_bytes: .None }
 }
 
 priv fn emit_signature(mut e: ChunkEmitter) {
     e.out.push_bytes(SIGNATURE)
 }
 
+priv fn predict_emitter_grow(cur_cap: u64, want: u64) -> Option<u64> {
+    if want <= cur_cap {
+        return .Some(cur_cap)
+    }
+    let doubled = if cur_cap == 0 {
+        if want < 64 { 64 } else { want }
+    } else if cur_cap > 9223372036854775807 / 2 {
+        want
+    } else {
+        cur_cap * 2
+    }
+    let pred = if doubled > want { doubled } else { want }
+    if pred > 9223372036854775807 { .None } else { .Some(pred) }
+}
+
 priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails { EncodingError } {
     if data.len() > MAX_CHUNK_LENGTH.to_u64() {
         fail .Parameter("chunk is too large")
+    }
+    let need = match checked_add_u64(e.out.len(), 12 + data.len()) {
+        .Some(v) => v,
+        .None => fail .Parameter("PNG output size overflow"),
+    }
+    if e.max_bytes is .Some(lim) {
+        if need > lim {
+            fail .Parameter("encoded PNG output exceeds memory budget")
+        }
+        let cur_cap = e.out.cap()
+        if need > cur_cap {
+            let pred = match predict_emitter_grow(cur_cap, need) {
+                .Some(v) => v,
+                .None => fail .Parameter("encoded PNG output exceeds memory budget"),
+            }
+            // Account for transient old+new backing coexistence during reallocation.
+            let peak = match checked_add_u64(cur_cap, pred) {
+                .Some(v) => v,
+                .None => fail .Parameter("encoded PNG output exceeds memory budget"),
+            }
+            if peak > lim {
+                fail .Parameter("encoded PNG output exceeds memory budget")
+            }
+        }
     }
     e.out.push_u32_be(data.len().to_u32())
     e.out.push_bytes(kind)
@@ -545,6 +598,11 @@ priv fn emit_fctl(mut w: Writer, ctrl: FrameControl) -> () fails { EncodingError
     payload.push_byte(blend_code(ctrl.blend_op))
     emit_chunk(mut w.emitter, KIND_FCTL, payload.view_of())?
     w.sequence = next_seq
+}
+
+/// Bound total encoded output buffer growth (including reallocation coexistence) to `max_bytes`.
+pub fn Writer.set_max_output_bytes(mut w: Writer, max_bytes: u64) {
+    w.emitter.max_bytes = .Some(max_bytes)
 }
 
 /// Write one still image or APNG frame. Validation, filtering, and compression complete

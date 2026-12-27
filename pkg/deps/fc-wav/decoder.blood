@@ -81,6 +81,7 @@ pub struct HeaderParser {
     priv fmt_bytes_per_sample: u16
     priv fmt_bits: u16
     priv spec: Option<WavSpec>
+    priv channel_mask: Option<u32>
     priv info: Option<StreamInfo>
 }
 
@@ -116,6 +117,7 @@ pub fn HeaderParser.new() -> HeaderParser {
         fmt_bytes_per_sample: 0,
         fmt_bits: 0,
         spec: .None,
+        channel_mask: .None,
         info: .None,
     }
 }
@@ -367,6 +369,7 @@ priv fn process_chunk_header(mut p: HeaderParser) -> Option<StreamInfo> fails { 
             data_offset: p.pos,
             sample_count: resolved_size / frame_bytes,
             alignment: if p.is_extensible { .LeftAligned } else { .RightAligned },
+            channel_mask: p.channel_mask,
         }
         p.info = .Some(info)
         p.state = .Ready
@@ -586,7 +589,9 @@ priv fn process_fmt_extensible(mut p: HeaderParser) -> () fails { Error } {
             fail err
         },
     }
+    let ch_mask = read_u32_le(s[4], s[5], s[6], s[7])
     p.spec = .Some(spec)
+    p.channel_mask = .Some(ch_mask)
     p.is_extensible = true
     p.has_fmt = true
     p.chunk_remaining -= FMT_EXTENSIBLE_BYTES

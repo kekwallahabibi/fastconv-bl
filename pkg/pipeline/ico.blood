@@ -28,7 +28,7 @@ pub fn decode_ico_into(
             context: "ico container size",
         }
     }
-    let dir = fc.ico.IconDir.read(data) catch {
+    let dir = fc.ico.IconDir.read_with_limit(data, pb.remaining()) catch {
         err => fail ico_decode_err(path, std.text.show(err)),
     }
     if dir.resource_type() != .Icon {
@@ -38,6 +38,27 @@ pub fn decode_ico_into(
     if entries.len() == 0 {
         fail ico_decode_err(path, "ICO container contains no icon entries")
     }
+    let dir_retained: u64 = match checked_mul_u64(entries.len(), 64u64) {
+        .Some(v) => v,
+        .None => fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: pb.limit(),
+            context: "ico directory entries",
+        },
+    }
+    let e_idx: u64 = 0
+    while (e_idx < entries.len()) {
+        dir_retained = match checked_add_u64(dir_retained, entries[e_idx].data().len()) {
+            .Some(v) => v,
+            .None => fail .BudgetExceeded {
+                required_bytes: MAX_SIGNED_LEN,
+                limit_bytes: pb.limit(),
+                context: "ico directory payloads",
+            },
+        }
+        e_idx += 1
+    }
+    let _ = pb.reserve(dir_retained, "ico directory")?
     let best_idx: u64 = 0
     let best_area: u64 = 0
     let best_bpp: u32 = 0
@@ -56,15 +77,39 @@ pub fn decode_ico_into(
     }
     let bw = entries[best_idx].width()
     let bh = entries[best_idx].height()
-    let _pixels = validate_image_dims(bw, bh, path, "ico")?
-    let rgba_bytes = checked_frame_bytes(bw, bh, 4u64, "ico decode rgba")?
-    let _ = pb.reserve(rgba_bytes, "ico decode rgba")?
-    let img_res = try { entries[best_idx].decode()? }
+    let _pixels = validate_image_dims(bw, bh, path, "ico") catch {
+        err => {
+            pb.release(dir_retained)
+            fail err
+        },
+    }
+    let rgba_bytes = checked_frame_bytes(bw, bh, 4u64, "ico decode rgba") catch {
+        err => {
+            pb.release(dir_retained)
+            fail err
+        },
+    }
+    let dec_limit = pb.remaining()
+    let img_res = try { entries[best_idx].decode_with_limit(dec_limit)? }
     let img = match img_res {
         .Ok(v) => v,
         .Err(err) => {
-            pb.release(rgba_bytes)
-            fail ico_decode_err(path, std.text.show(err))
+            pb.release(dir_retained)
+            let msg = std.text.show(err)
+            if msg.contains("memory budget") {
+                fail .BudgetExceeded {
+                    required_bytes: pb.live() + rgba_bytes,
+                    limit_bytes: pb.limit(),
+                    context: "ico entry decode",
+                }
+            }
+            fail ico_decode_err(path, msg)
+        },
+    }
+    let _ = pb.reserve(rgba_bytes, "ico decode rgba") catch {
+        err => {
+            pb.release(dir_retained)
+            fail err
         },
     }
     let iw = img.width()
@@ -73,11 +118,13 @@ pub fn decode_ico_into(
     let expected_rgba = checked_frame_bytes(iw, ih, 4u64, "ico decoded raster") catch {
         err => {
             pb.release(rgba_bytes)
+            pb.release(dir_retained)
             fail err
         },
     }
     if rgba.len() != expected_rgba {
         pb.release(rgba_bytes)
+        pb.release(dir_retained)
         fail ico_decode_err(path, "decoded ICO raster has unexpected length")
     }
 
@@ -98,6 +145,7 @@ pub fn decode_ico_into(
         .Ok(_) => (),
         .Err(err) => {
             pb.release(rgba_bytes)
+            pb.release(dir_retained)
             fail err
         },
     }
@@ -110,6 +158,7 @@ pub fn decode_ico_into(
                     .Ok(_) => (),
                     .Err(err) => {
                         pb.release(rgba_bytes)
+                        pb.release(dir_retained)
                         fail err
                     },
                 }
@@ -124,6 +173,7 @@ pub fn decode_ico_into(
         out.push_bytes(rgba)
     }
     pb.release(rgba_bytes)
+    pb.release(dir_retained)
     FrameMeta { width: iw, height: ih, format: format }
 }
 
@@ -190,27 +240,81 @@ pub fn encode_ico_into(
             }
         },
     }
+    let .Some(entry_est) = fc.ico.estimate_encode_bytes(meta.width, meta.height, rgba.view_of()) else {
+        pb.release(rgba_len)
+        fail ico_encode_err(path, "ICO encode memory estimate overflows")
+    }
+    let _ = pb.reserve(entry_est, "ico entry encode") catch {
+        err => {
+            pb.release(rgba_len)
+            fail err
+        },
+    }
     let rgba_vec = std.bytes.Bytes.into_vec(move rgba)
     let icon = fc.ico.IconImage.from_rgba_data(meta.width, meta.height, move rgba_vec)
-    let entry_res = try { fc.ico.IconDirEntry.encode(icon)? }
+    let entry_res = try { fc.ico.IconDirEntry.encode_with_limit(icon, entry_est)? }
     let entry = match entry_res {
         .Ok(e) => e,
         .Err(err) => {
+            pb.release(entry_est)
             pb.release(rgba_len)
             fail ico_encode_err(path, std.text.show(err))
         },
     }
+    pb.release(entry_est)
+    let entry_len = entry.data().len()
+    let _ = pb.reserve(entry_len, "ico entry payload") catch {
+        err => {
+            pb.release(rgba_len)
+            fail err
+        },
+    }
     let dir = fc.ico.IconDir.new(.Icon)
     dir.add_entry(move entry)
+    let container_len = dir.encoded_len() catch {
+        err => {
+            pb.release(entry_len)
+            pb.release(rgba_len)
+            fail ico_encode_err(path, std.text.show(err))
+        },
+    }
+    let _ = pb.reserve(container_len, "ico serialized container") catch {
+        err => {
+            pb.release(entry_len)
+            pb.release(rgba_len)
+            fail err
+        },
+    }
     let write_res = try { dir.write()? }
+    pb.release(entry_len)
     pb.release(rgba_len)
     let bytes = match write_res {
         .Ok(v) => v,
-        .Err(err) => fail ico_encode_err(path, std.text.show(err)),
+        .Err(err) => {
+            pb.release(container_len)
+            fail ico_encode_err(path, std.text.show(err))
+        },
     }
     if bytes.len() == 0 {
+        pb.release(container_len)
         fail ico_encode_err(path, "encoded ICO directory was empty")
     }
-    let _ = reset_bytes_exact(mut out, bytes.len(), mut pb, "ico encode output")?
-    out.push_bytes(bytes.view_of())
+    let extra_cap = if bytes.cap() > container_len { bytes.cap() - container_len } else { 0u64 }
+    if extra_cap > 0 {
+        let _ = pb.reserve(extra_cap, "ico serialized container cap") catch {
+            err => {
+                pb.release(container_len)
+                fail err
+            },
+        }
+    }
+    let out_res = try { reset_bytes_exact(mut out, bytes.len(), mut pb, "ico encode output")? }
+    match out_res {
+        .Ok(_) => out.push_bytes(bytes.view_of()),
+        .Err(err) => {
+            pb.release(container_len + extra_cap)
+            fail err
+        },
+    }
+    pb.release(container_len + extra_cap)
 }

@@ -30,8 +30,8 @@ priv fn make_seed_qoi(width: u32, height: u32) -> Vec<u8> needs { std.tasks.Task
 priv fn write_and_commit_checked(
     move st: StagingTarget,
     data: [u8],
-) -> () needs { std.sys.Fs } fails { Error } {
-    let w_res = try { st.write_all(data)? }
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let w_res = try { st.write_all(data, .None)? }
     match w_res {
         .Ok(_) => StagingTarget.commit(move st)?,
         .Err(err) => {
@@ -46,7 +46,7 @@ priv fn write_and_commit_if_checked(
     data: [u8],
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let w_res = try { st.write_all(data)? }
+    let w_res = try { st.write_all(data, cancel)? }
     match w_res {
         .Ok(_) => StagingTarget.commit_if(move st, cancel)?,
         .Err(err) => {
@@ -83,7 +83,7 @@ test "staging MemFs: symlink refusal, long basename, commit, abort, cancel, zero
         // 3. Abort removes temp and never creates target.
         let st_ab = StagingTarget.reserve("/stage/never.bin", 1u64, false)?
         let tmp_ab = "${st_ab.temp_path()}"
-        let ab_w = try { st_ab.write_all(std.bytes.of_str("PARTIAL").view_of())? }
+        let ab_w = try { st_ab.write_all(std.bytes.of_str("PARTIAL").view_of(), .None)? }
         StagingTarget.abort(move st_ab)
         ab_w?
         assert !std.sys.Fs.exists(tmp_ab)?
@@ -152,26 +152,46 @@ test "staging real TempDir verifies 0o600 owner-only permissions and zero orphan
         let st1 = std.sys.Fs.lstat(p_new)?
         assert (st1.mode & 0o777u16) == 0o600u16
 
-        // Replacing an existing 0o644 file publishes mode 0o600 (Candidate 1 documented tradeoff).
+        // Replacing an existing 0o644 file is rejected rather than silently narrowing mode to 0o600.
         let p_rep = "$base/existing.bin"
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p_rep), .ReadWriteCreateNew, 0o644u32)?
         let fd_wr = try { std.sys.Fs.write_all(fd, std.bytes.of_str("old").view_of())? }
         std.sys.Fs.close_quiet(move fd)
         fd_wr?
-        let s2 = StagingTarget.reserve(p_rep, 1u64, false)?
+        let pre_mode = std.sys.Fs.lstat(p_rep)?.mode & 0o777u16
+        if pre_mode != 0o600u16 {
+            match (try { StagingTarget.reserve(p_rep, 1u64, false)? }) {
+                .Ok(st) => {
+                    StagingTarget.abort(move st)
+                    assert false
+                },
+                .Err(.Io { kind: .Denied, .. }) => (),
+                .Err(_) => assert false,
+            }
+            assert std.sys.Fs.read_text(p_rep)? == "old"
+            assert (std.sys.Fs.lstat(p_rep)?.mode & 0o777u16) == pre_mode
+        }
+
+        // Replacing an existing 0o600 file succeeds and preserves mode 0o600.
+        let p_priv = "$base/priv.bin"
+        let fd_p = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p_priv), .ReadWriteCreateNew, 0o600u32)?
+        let fd_pwr = try { std.sys.Fs.write_all(fd_p, std.bytes.of_str("old-priv").view_of())? }
+        std.sys.Fs.close_quiet(move fd_p)
+        fd_pwr?
+        let s2 = StagingTarget.reserve(p_priv, 1u64, false)?
         write_and_commit_checked(move s2, std.bytes.of_str("updated").view_of())?
-        let st2 = std.sys.Fs.lstat(p_rep)?
+        let st2 = std.sys.Fs.lstat(p_priv)?
         assert (st2.mode & 0o777u16) == 0o600u16
-        assert std.sys.Fs.read_text(p_rep)? == "updated"
+        assert std.sys.Fs.read_text(p_priv)? == "updated"
 
         // Cancelled replace leaves existing content intact and leaves no .tmp orphan.
         let cs = std.tasks.CancelSource.new()
         defer { cs.close() }
         cs.cancel()
-        let s3 = StagingTarget.reserve(p_rep, 2u64, false)?
+        let s3 = StagingTarget.reserve(p_priv, 2u64, false)?
         let c3 = try { write_and_commit_if_checked(move s3, std.bytes.of_str("nope").view_of(), .Some(cs.token()))? }
         assert c3 is .Err(.Cancelled)
-        assert std.sys.Fs.read_text(p_rep)? == "updated"
+        assert std.sys.Fs.read_text(p_priv)? == "updated"
         for e in std.sys.Fs.list(base)? {
             assert !e.name.ends_with(".tmp")
         }
@@ -234,6 +254,16 @@ test "monotonic progress caps pre-commit below 100 percent and matches terminal 
     assert pre_commit_capped(250u64, 250u64) == 247u64
     assert progress_percent_floor(247u64, 250u64) == 98u8
     assert progress_percent_floor(250u64, 250u64) == 100u8
+    assert progress_percent_floor(9223372036854775808u64, 18446744073709551615u64) == 50u8
+
+    // Non-recording tracker also blocks late updates after terminal transition.
+    let pt_nr = ProgressTracker.new(10u64)
+    pt_nr.report_before_commit(3u64)
+    pt_nr.finish_failed()
+    pt_nr.report_before_commit(8u64)
+    assert pt_nr.completed() == 3u64
+    assert !pt_nr.is_succeeded()
+    ProgressTracker.close(move pt_nr)
 
     let pt = ProgressTracker.recording(250u64)
     pt.report_before_commit(100u64)

@@ -209,8 +209,21 @@ pub fn execute_batch(
     let max_w = budget.max_workers()
     let avail_w = std.tasks.Tasks.width()
     let desired_w: u64 = if max_w.to_u64() < n { max_w.to_u64() } else { n }
-    let eff_w_u64: u64 = if avail_w < desired_w { avail_w } else { desired_w }
-    let eff_w: u32 = if eff_w_u64 == 0 { 1u32 } else { eff_w_u64.to_u32() }
+    let capped_w_u64: u64 = if avail_w < desired_w { avail_w } else { desired_w }
+    let capped_w: u64 = if capped_w_u64 == 0 { 1u64 } else { capped_w_u64 }
+    let chunk_len = if capped_w == 1 || n == 1 {
+        n
+    } else {
+        match checked_div_ceil_u64(n, capped_w) {
+            .Some(v) => if v == 0 { 1u64 } else { v },
+            .None => n,
+        }
+    }
+    let actual_chunks_u64 = match checked_div_ceil_u64(n, chunk_len) {
+        .Some(v) => if v == 0 { 1u64 } else { v },
+        .None => 1u64,
+    }
+    let eff_w: u32 = actual_chunks_u64.to_u32()
     let worker_budget = per_worker_budget(budget, eff_w) catch {
         dom_err => {
             let i: u64 = 0
@@ -231,6 +244,11 @@ pub fn execute_batch(
         },
     }
     let completed = std.sync.Atomic.new(0u64)
+    let retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < worker_budget.max_memory_bytes() {
+        DEFAULT_SCRATCH_RETAIN_BYTES
+    } else {
+        worker_budget.max_memory_bytes() / 5u64
+    }
 
     if eff_w == 1 || n == 1 {
         let scratch = CodecScratch.new()
@@ -253,16 +271,12 @@ pub fn execute_batch(
                 .Ok(bytes) => outcomes[i] = .Succeeded { bytes_written: bytes },
                 .Err(err) => outcomes[i] = .Failed { err: err },
             }
-            scratch.reset_for_next(DEFAULT_SCRATCH_RETAIN_BYTES)
+            scratch.reset_for_next(retain_cap)
             let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
             report_pre_commit(progress, done)
             i += 1
         }
     } else {
-        let chunk_len = match checked_div_ceil_u64(n, eff_w.to_u64()) {
-            .Some(v) => if v == 0 { 1u64 } else { v },
-            .None => n,
-        }
         let out_slice = outcomes.slice_mut(0, n)
         std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, |chunk_idx, mut chunk| {
             let base = chunk_idx * chunk_len
@@ -287,7 +301,7 @@ pub fn execute_batch(
                     .Ok(bytes) => chunk[k] = .Succeeded { bytes_written: bytes },
                     .Err(err) => chunk[k] = .Failed { err: err },
                 }
-                scratch.reset_for_next(DEFAULT_SCRATCH_RETAIN_BYTES)
+                scratch.reset_for_next(retain_cap)
                 let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
                 report_pre_commit(progress, done)
                 k += 1

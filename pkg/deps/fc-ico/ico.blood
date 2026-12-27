@@ -325,9 +325,22 @@ priv fn parse_entry_header(source: [u8], base: u64) -> EntryHeader fails { Error
 
 /// Validate all directory entry spans, cumulative payload budget, and non-overlap
 /// before any entry payload buffer is allocated or copied.
-priv fn validate_directory_spans(source: [u8], dir_header: DirHeader) -> () fails { Error } {
+/// Returns the summed payload byte count across all entries.
+priv fn validate_directory_spans_with_limit(
+    source: [u8],
+    dir_header: DirHeader,
+    max_bytes: u64,
+) -> u64 fails { Error } {
+    let span_table_bytes = match checked_mul_u64(dir_header.count, 16u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO span table size overflows"),
+    }
+    if span_table_bytes > max_bytes {
+        fail err_format("ICO directory span table exceeds memory budget")
+    }
     let payload_capacity = source.len() - dir_header.header_len
     let remaining_budget = payload_capacity
+    let total_payload: u64 = 0
     let spans: Vec<EntrySpan> = Vec.with_capacity(dir_header.count)
     for index in 0u64..dir_header.count {
         let base = ICONDIR_HEADER_BYTES + ICONDIRENTRY_BYTES * index
@@ -338,22 +351,27 @@ priv fn validate_directory_spans(source: [u8], dir_header: DirHeader) -> () fail
             fail err_format("ICO entry payloads exceed the ${source.len()} byte container")
         }
         remaining_budget -= span_len
+        total_payload += span_len
         spans.push(span)
     }
-    if spans.len() < 2 {
-        return
-    }
-    spans.sort_unstable_by { a, b => compare_entry_spans(a, b) }
-    let prev = spans[0]
-    for i in 1u64..spans.len() {
-        let cur = spans[i]
-        if cur.start < prev.end {
-            fail err_format("ICO entries ${prev.entry_index} (${prev.start}..${prev.end}) and ${cur.entry_index} (${cur.start}..${cur.end}) overlap")
+    if spans.len() >= 2 {
+        spans.sort_unstable_by { a, b => compare_entry_spans(a, b) }
+        let prev = spans[0]
+        for i in 1u64..spans.len() {
+            let cur = spans[i]
+            if cur.start < prev.end {
+                fail err_format("ICO entries ${prev.entry_index} (${prev.start}..${prev.end}) and ${cur.entry_index} (${cur.start}..${cur.end}) overlap")
+            }
+            if cur.end > prev.end {
+                prev = cur
+            }
         }
-        if cur.end > prev.end {
-            prev = cur
-        }
     }
+    total_payload
+}
+
+priv fn validate_directory_spans(source: [u8], dir_header: DirHeader) -> () fails { Error } {
+    let _total = validate_directory_spans_with_limit(source, dir_header, MAX_RESOURCE_BYTES)?
 }
 
 /// Preflighted layout for `IconDir.write`: validated counts, per-entry offsets, and exact byte total.
@@ -519,17 +537,37 @@ pub struct IconDirEntry {
     priv data: Vec<u8>
 }
 
-/// Encode `icon` as a directory entry: PNG for images larger than `64x64` or with
-/// non-binary alpha, and a 32-bpp BMP DIB (XOR bitmap plus AND mask) otherwise.
-///
-/// Images with an explicit `cursor_hotspot` are tagged as `.Cursor` entries with
-/// those coordinates; images without one carry ICO metadata `(1, 32)` and default
-/// to an in-bounds `(0, 0)` hotspot if added to a `.Cursor` directory.
-pub fn IconDirEntry.encode(icon: IconImage) -> IconDirEntry fails { Error } {
+/// Conservative encoded byte size estimate for a single `IconDirEntry.encode` call
+/// (exact DIB byte count for small binary-alpha icons, workspace+output bound for PNG).
+pub fn estimate_encode_bytes(width: u32, height: u32, rgba: [u8]) -> Option<u64> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let area = checked_mul_u64(w, h)?
+    if area > 64u64 * 64u64 || has_nonbinary_alpha(rgba) {
+        png_encode_peak_estimate(width, height)
+    } else {
+        let xor_stride = checked_mul_u64(w, 4u64)?
+        let xor_len = checked_mul_u64(xor_stride, h)?
+        let mask_stride = checked_mul_u64((w + 31u64) / 32u64, 4u64)?
+        let mask_len = checked_mul_u64(mask_stride, h)?
+        let body = checked_add_u64(xor_len, mask_len)?
+        checked_add_u64(40u64, body)
+    }
+}
+
+/// Encode `icon` as a directory entry enforcing `max_bytes` for working/output allocations.
+pub fn IconDirEntry.encode_with_limit(icon: IconImage, max_bytes: u64) -> IconDirEntry fails { Error } {
     let spec = validate_encode_input(icon)?
     let area = spec.width.to_u64() * spec.height.to_u64()
+    let est = match estimate_encode_bytes(spec.width, spec.height, icon.rgba_data.view_of()) {
+        .Some(v) => v,
+        .None => fail err_format("ICO entry encode memory estimate overflows"),
+    }
+    if est > max_bytes {
+        fail err_format("ICO entry encode exceeds memory budget")
+    }
     let data = if area > 64u64 * 64u64 || has_nonbinary_alpha(icon.rgba_data.view_of()) {
-        png_encode(spec.width, spec.height, icon.rgba_data.view_of())?
+        png_encode_with_limit(spec.width, spec.height, icon.rgba_data.view_of(), max_bytes)?
     } else {
         dib_encode(spec.width.to_u64(), spec.height.to_u64(), icon.rgba_data.view_of())?
     }
@@ -547,6 +585,16 @@ pub fn IconDirEntry.encode(icon: IconImage) -> IconDirEntry fails { Error } {
         word2: spec.word2,
         data: data,
     }
+}
+
+/// Encode `icon` as a directory entry: PNG for images larger than `64x64` or with
+/// non-binary alpha, and a 32-bpp BMP DIB (XOR bitmap plus AND mask) otherwise.
+///
+/// Images with an explicit `cursor_hotspot` are tagged as `.Cursor` entries with
+/// those coordinates; images without one carry ICO metadata `(1, 32)` and default
+/// to an in-bounds `(0, 0)` hotspot if added to a `.Cursor` directory.
+pub fn IconDirEntry.encode(icon: IconImage) -> IconDirEntry fails { Error } {
+    IconDirEntry.encode_with_limit(icon, MAX_RESOURCE_BYTES)?
 }
 
 /// Entry width in pixels (`0` stored byte means `256`).
@@ -601,14 +649,21 @@ pub fn IconDirEntry.validate(entry: IconDirEntry) -> () fails { Error } {
     }
 }
 
-/// Decode the entry payload into an RGBA image, restoring `cursor_hotspot` for
-/// `.Cursor` entries across both PNG and BMP payloads.
-pub fn IconDirEntry.decode(entry: IconDirEntry) -> IconImage fails { Error } {
+/// Decode the entry payload into an RGBA image enforcing `max_bytes` across decoded
+/// buffers and embedded PNG internals.
+pub fn IconDirEntry.decode_with_limit(entry: IconDirEntry, max_bytes: u64) -> IconImage fails { Error } {
     let w = entry.width()
     let h = entry.height()
     let img = if entry.is_png() {
-        png_decode(entry.data.view_of(), w, h)?
+        png_decode_with_limit(entry.data.view_of(), w, h, max_bytes)?
     } else {
+        let rgba_len = match checked_rgba_len(w, h) {
+            .Some(v) => v,
+            .None => fail err_format("ICO canvas size overflow"),
+        }
+        if rgba_len > max_bytes {
+            fail err_format("ICO BMP decode exceeds memory budget")
+        }
         let rgba = dib_decode(entry.data.view_of(), w, h)?
         IconImage.from_rgba_data(w, h, rgba)
     }
@@ -616,6 +671,12 @@ pub fn IconDirEntry.decode(entry: IconDirEntry) -> IconImage fails { Error } {
         img.set_cursor_hotspot(.Some((entry.word1, entry.word2)))
     }
     img
+}
+
+/// Decode the entry payload into an RGBA image, restoring `cursor_hotspot` for
+/// `.Cursor` entries across both PNG and BMP payloads.
+pub fn IconDirEntry.decode(entry: IconDirEntry) -> IconImage fails { Error } {
+    IconDirEntry.decode_with_limit(entry, MAX_RESOURCE_BYTES)?
 }
 
 /// An `ICONDIR` container holding its resource type and ordered directory entries.
@@ -632,16 +693,25 @@ pub fn IconDir.new(resource_type: ResourceType) -> IconDir {
     }
 }
 
-/// Parse and validate an entire ICO/CUR container (capped at `MAX_RESOURCE_BYTES`).
-///
-/// All directory offsets, sizes, cumulative payload budget, and non-overlap
-/// invariants are verified before any entry payload bytes are allocated or copied.
-pub fn IconDir.read(source: [u8]) -> IconDir fails { Error } {
+/// Parse and validate an entire ICO/CUR container enforcing `max_bytes` across the
+/// span table, entry vector, and copied payload buffers before allocation.
+pub fn IconDir.read_with_limit(source: [u8], max_bytes: u64) -> IconDir fails { Error } {
     let dir_header = DirHeader.parse(source)?
     if dir_header.count == 0 {
         return IconDir.new(dir_header.resource_type)
     }
-    validate_directory_spans(source, dir_header)?
+    let total_payload = validate_directory_spans_with_limit(source, dir_header, max_bytes)?
+    let entries_vec_bytes = match checked_mul_u64(dir_header.count, 64u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO entry table size overflows"),
+    }
+    let total_retained = match checked_add_u64(entries_vec_bytes, total_payload) {
+        .Some(v) => v,
+        .None => fail err_format("ICO directory memory estimate overflows"),
+    }
+    if total_retained > max_bytes {
+        fail err_format("ICO directory exceeds memory budget")
+    }
     let entries: Vec<IconDirEntry> = Vec.with_capacity(dir_header.count)
     for index in 0u64..dir_header.count {
         let base = ICONDIR_HEADER_BYTES + ICONDIRENTRY_BYTES * index
@@ -668,6 +738,14 @@ pub fn IconDir.read(source: [u8]) -> IconDir fails { Error } {
         resource_type: dir_header.resource_type,
         entries: entries,
     }
+}
+
+/// Parse and validate an entire ICO/CUR container (capped at `MAX_RESOURCE_BYTES`).
+///
+/// All directory offsets, sizes, cumulative payload budget, and non-overlap
+/// invariants are verified before any entry payload bytes are allocated or copied.
+pub fn IconDir.read(source: [u8]) -> IconDir fails { Error } {
+    IconDir.read_with_limit(source, MAX_RESOURCE_BYTES)?
 }
 
 /// Resource type stored in the directory header.
@@ -697,6 +775,12 @@ pub fn IconDir.add_entry(mut dir: IconDir, move entry: IconDirEntry) {
     }
     entry.resource_type = dir.resource_type
     dir.entries.push(move entry)
+}
+
+/// Return the exact serialized container size in bytes for `dir`, or fail if invalid.
+pub fn IconDir.encoded_len(dir: IconDir) -> u64 fails { Error } {
+    let plan = WritePlan.build(dir)?
+    plan.total_bytes
 }
 
 /// Serialize the directory header, entry records, and payloads into a single pre-sized buffer.

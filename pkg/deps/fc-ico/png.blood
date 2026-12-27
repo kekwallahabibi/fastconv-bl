@@ -57,12 +57,18 @@ priv fn PngLayout.from_reader(reader: fc.png.Reader, width: u32, height: u32) ->
 
 /// Open an embedded PNG reader with normalized 8-bit output, capped memory, APNG
 /// rejection, and strict IHDR dimension matching against the directory entry.
-priv fn png_open_and_check(data: [u8], width: u32, height: u32) -> fc.png.Reader fails { Error } {
+priv fn png_open_and_check_with_limit(
+    data: [u8],
+    width: u32,
+    height: u32,
+    max_bytes: u64,
+) -> fc.png.Reader fails { Error } {
     let options = fc.png.DecodeOptions.default()
     fc.png.DecodeOptions.set_skip_ancillary_crc_failures(mut options, false)
     let decoder = fc.png.Decoder.new_with_options(data, options)
     fc.png.Decoder.set_transformations(mut decoder, fc.png.Transformations.normalize_to_color8())
-    fc.png.Decoder.set_limits(mut decoder, fc.png.Limits { bytes: MAX_RESOURCE_BYTES })
+    let eff_limit = if max_bytes < MAX_RESOURCE_BYTES { max_bytes } else { MAX_RESOURCE_BYTES }
+    fc.png.Decoder.set_limits(mut decoder, fc.png.Limits { bytes: eff_limit })
     let reader = fc.png.Decoder.read_info(move decoder) catch {
         err => fail err_format("invalid embedded PNG: ${std.text.show(err)}"),
     }
@@ -76,6 +82,10 @@ priv fn png_open_and_check(data: [u8], width: u32, height: u32) -> fc.png.Reader
     reader
 }
 
+priv fn png_open_and_check(data: [u8], width: u32, height: u32) -> fc.png.Reader fails { Error } {
+    png_open_and_check_with_limit(data, width, height, MAX_RESOURCE_BYTES)?
+}
+
 /// Validate an embedded PNG header, chunk stream, CRCs, and `IEND` trailer without
 /// inflating pixel data.
 priv fn png_validate(data: [u8], width: u32, height: u32) -> () fails { Error } {
@@ -85,10 +95,21 @@ priv fn png_validate(data: [u8], width: u32, height: u32) -> () fails { Error } 
     }
 }
 
-/// Decode an embedded PNG payload whose `IHDR` dimensions match the directory entry.
-priv fn png_decode(data: [u8], width: u32, height: u32) -> IconImage fails { Error } {
-    let reader = png_open_and_check(data, width, height)?
+/// Decode an embedded PNG payload whose `IHDR` dimensions match the directory entry,
+/// enforcing `max_bytes` across decoder internals, decoded frame, and RGBA expansion.
+priv fn png_decode_with_limit(data: [u8], width: u32, height: u32, max_bytes: u64) -> IconImage fails { Error } {
+    let reader = png_open_and_check_with_limit(data, width, height, max_bytes)?
     let layout = PngLayout.from_reader(reader, width, height)?
+    let expand_extra: u64 = if layout.channels == 4 { 0u64 } else { layout.rgba_len }
+    let frame_plus_expand = match checked_add_u64(layout.buffer_size, expand_extra) {
+        .Some(v) => v,
+        .None => fail err_format("embedded PNG memory estimate overflows"),
+    }
+    if frame_plus_expand > max_bytes {
+        fail err_format("embedded PNG decode exceeds memory budget")
+    }
+    let dec_rem = max_bytes - frame_plus_expand
+    fc.png.Reader.set_limits(mut reader, fc.png.Limits { bytes: dec_rem })
     let buffer: Vec<u8> = Vec.filled(layout.buffer_size, 0u8)
     let frame = fc.png.Reader.next_frame(mut reader, mut buffer.view_of_mut()) catch {
         err => fail err_format("failed to decode embedded PNG: ${std.text.show(err)}"),
@@ -98,6 +119,11 @@ priv fn png_decode(data: [u8], width: u32, height: u32) -> IconImage fails { Err
     }
     let rgba = expand_png_to_rgba(move buffer, frame, layout, width, height)?
     IconImage.from_rgba_data(width, height, rgba)
+}
+
+/// Decode an embedded PNG payload whose `IHDR` dimensions match the directory entry.
+priv fn png_decode(data: [u8], width: u32, height: u32) -> IconImage fails { Error } {
+    png_decode_with_limit(data, width, height, MAX_RESOURCE_BYTES)?
 }
 
 /// Expand validated 8-bit post-transform PNG samples into tightly packed RGBA.
@@ -169,15 +195,42 @@ priv fn expand_png_to_rgba(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encode RGBA pixels into an 8-bit RGBA PNG payload, consuming `fc.png.Writer`
-/// linearly on every error path via `Writer.abort`.
-priv fn png_encode(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { Error } {
+/// Conservative workspace + output upper bound for encoding an 8-bit RGBA PNG payload.
+priv fn png_encode_peak_estimate(width: u32, height: u32) -> Option<u64> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row = checked_mul_u64(w, 4u64)?
+    let filter_rows = checked_mul_u64(row, 3u64)?
+    let filtered_row = checked_add_u64(row, 1u64)?
+    let filtered_len = checked_mul_u64(filtered_row, h)?
+    let comp_bound = checked_add_u64(filtered_len, 1024u64)?
+    let hist_and_hdr: u64 = 256 * 8 + 256
+    let ws = checked_add_u64(filter_rows, hist_and_hdr)?
+    let with_filt = checked_add_u64(ws, filtered_len)?
+    checked_add_u64(with_filt, comp_bound)
+}
+
+/// Encode RGBA pixels into an 8-bit RGBA PNG payload with a hard `max_bytes` output bound,
+/// consuming `fc.png.Writer` linearly on every error path via `Writer.abort`.
+priv fn png_encode_with_limit(width: u32, height: u32, rgba: [u8], max_bytes: u64) -> Vec<u8> fails { Error } {
+    let est = match png_encode_peak_estimate(width, height) {
+        .Some(v) => v,
+        .None => fail err_format("ICO PNG encode memory estimate overflows"),
+    }
+    if est > max_bytes {
+        fail err_format("ICO PNG encode exceeds memory budget")
+    }
+    let out_cap = match checked_add_u64(checked_mul_u64(checked_add_u64(checked_mul_u64(width.to_u64(), 4u64) ?? 0u64, 1u64) ?? 0u64, height.to_u64()) ?? 0u64, 1024u64) {
+        .Some(v) => if v < max_bytes { v } else { max_bytes },
+        .None => fail err_format("ICO PNG encode memory estimate overflows"),
+    }
     let encoder = fc.png.Encoder.new(width, height)
     fc.png.Encoder.set_color(mut encoder, .Rgba)
     fc.png.Encoder.set_depth(mut encoder, .Eight)
     let writer = fc.png.Encoder.write_header(move encoder) catch {
         err => fail err_format("failed to encode ICO PNG entry: ${std.text.show(err)}"),
     }
+    fc.png.Writer.set_max_output_bytes(mut writer, out_cap)
     let write_res = try { fc.png.Writer.write_image_data(mut writer, rgba)? }
     match write_res {
         .Ok(_) => (),
@@ -189,4 +242,10 @@ priv fn png_encode(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { Error
     fc.png.Writer.finish(move writer) catch {
         err => fail err_format("failed to encode ICO PNG entry: ${std.text.show(err)}"),
     }
+}
+
+/// Encode RGBA pixels into an 8-bit RGBA PNG payload, consuming `fc.png.Writer`
+/// linearly on every error path via `Writer.abort`.
+priv fn png_encode(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { Error } {
+    png_encode_with_limit(width, height, rgba, MAX_RESOURCE_BYTES)?
 }

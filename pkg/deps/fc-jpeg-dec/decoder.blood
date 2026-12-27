@@ -303,7 +303,8 @@ priv fn parse_frame(
     // Preflight unified memory accounting across all live coeffs + planes.
     let coeff_bytes = checked_mul_u64(total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
     let frame_mem = checked_add_u64(coeff_bytes, total_plane_bytes, "JPEG decode memory budget overflows")?
-    if frame_mem > MAX_DECODE_BYTES {
+    let max_mem = effective_max_memory(options)
+    if frame_mem > max_mem {
         fail .Limit("JPEG decode memory exceeds the decoder limit")
     }
     Frame {
@@ -318,14 +319,22 @@ priv fn parse_frame(
     }
 }
 
-priv fn preflight_unified_budget(frame: Frame, output_bytes: u64) fails { Error } {
+priv fn effective_max_memory(options: DecoderOptions) -> u64 {
+    match options.max_memory_bytes {
+        .Some(v) => if v < MAX_DECODE_BYTES { v } else { MAX_DECODE_BYTES },
+        .None => MAX_DECODE_BYTES,
+    }
+}
+
+priv fn preflight_unified_budget(frame: Frame, output_bytes: u64, options: DecoderOptions) fails { Error } {
     if frame.total_coeff_elems > MAX_COEFF_ELEMENTS {
         fail .Limit("JPEG coefficient buffer exceeds the decoder limit")
     }
     let coeff_bytes = checked_mul_u64(frame.total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
     let live_planes_and_coeffs = checked_add_u64(coeff_bytes, frame.total_plane_bytes, "JPEG decode memory budget overflows")?
     let total_bytes = checked_add_u64(live_planes_and_coeffs, output_bytes, "JPEG decode memory budget overflows")?
-    if total_bytes > MAX_DECODE_BYTES {
+    let max_mem = effective_max_memory(options)
+    if total_bytes > max_mem {
         fail .Limit("JPEG decode memory exceeds the decoder limit")
     }
 }
@@ -1219,7 +1228,7 @@ priv fn decode_all_impl(
             if use_dst && dst.len() < required {
                 fail .Limit("output buffer too small for decoded JPEG")
             }
-            preflight_unified_budget(parsed, required)?
+            preflight_unified_budget(parsed, required, options)?
             allocate_coefficients(mut parsed)?
             scan_state.component_seen = Vec.filled<bool>(parsed.components.len(), false)
             scan_state.coeff_al = Vec.filled<i8>(parsed.components.len() * 64, -1)

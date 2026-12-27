@@ -8,7 +8,6 @@ namespace fastconv.pipeline
 // cancellation across sample chunks, and monotonic pre-commit progress.
 
 priv const WAV_CHUNK_SAMPLES: u64 = 4096
-priv const WAV_RIFF_MAX_DATA_BYTES: u64 = 0xFFFF_FFFF - 36
 
 priv fn wav_decode_err(path: str, reason: str) -> Error {
     .DecodeFailed { path: path.clone(), format: "wav", reason: reason.clone() }
@@ -19,10 +18,12 @@ priv fn wav_encode_err(path: str, reason: str) -> Error {
 }
 
 /// Convert a WAV (RIFF or RF64) byte slice into a normalized WAV byte buffer inside
-/// `scratch.encoded`, preserving sample format, channels, sample rate, and bit depth.
+/// `scratch.encoded`, preserving sample format, channels, sample rate, bit depth,
+/// and any `WAVE_FORMAT_EXTENSIBLE` speaker assignment mask.
 ///
 /// Pass `container_override: .Some(.Rf64)` to force RF64 framing; `.None` preserves
-/// the source container (and auto-promotes to RF64 when `data_len` exceeds RIFF limits).
+/// the source container (and auto-promotes to RF64 when the actual emitted RIFF size
+/// `header_len + payload_len + pad_len - 8` exceeds `u32.MAX`).
 pub fn convert_wav_bytes_with_scratch(
     source_path: str,
     target_path: str,
@@ -33,9 +34,33 @@ pub fn convert_wav_bytes_with_scratch(
     progress: Option<view ProgressTracker>,
     mut scratch: CodecScratch,
 ) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    convert_wav_bytes_inner(
+        source_path,
+        target_path,
+        data,
+        container_override,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        false,
+    )?
+}
+
+priv fn convert_wav_bytes_inner(
+    source_path: str,
+    target_path: str,
+    data: [u8],
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    input_aliases_scratch: bool,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
     check_cancelled(cancel)?
     let pb = PeakBudget.from_budget(budget)
-    let _ = pb.reserve(data.len(), "wav input bytes")?
+    admit_conversion_scratch(mut pb, scratch, data.len(), input_aliases_scratch, "wav conversion")?
 
     let reader = fc.wav.WavReader.from_bytes(data) catch {
         err => fail wav_decode_err(source_path, fc.wav.error_message(err)),
@@ -72,31 +97,55 @@ pub fn convert_wav_bytes_with_scratch(
         .Some(v) => v,
         .None => fail wav_encode_err(target_path, "WAV output data byte size overflow"),
     }
+    let pad_reserve: u64 = if (out_data_bytes & 1) == 1 { 1 } else { 0 }
+    let riff_header_len = fc.wav.header_len_for(spec, .Riff, info.channel_mask)
+    let riff_payload_plus_pad = match checked_add_u64(out_data_bytes, pad_reserve) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV output total size overflow"),
+    }
+    let riff_size = match checked_add_u64(riff_header_len - 8, riff_payload_plus_pad) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV RIFF size overflow"),
+    }
+    let exceeds_riff = riff_size > std.u32.MAX_U64
     let out_container: fc.wav.ContainerFormat = match container_override {
         .Some(c) => {
-            if c == .Riff && out_data_bytes > WAV_RIFF_MAX_DATA_BYTES {
+            if c == .Riff && exceeds_riff {
                 fail wav_encode_err(target_path, "WAV output exceeds 4 GiB RIFF limit; use RF64")
             }
             c
         },
         .None => {
-            if info.container == .Rf64 || out_data_bytes > WAV_RIFF_MAX_DATA_BYTES {
+            if info.container == .Rf64 || exceeds_riff {
                 .Rf64
             } else {
                 .Riff
             }
         },
     }
-    let max_header_bytes: u64 = 128
-    let pad_reserve: u64 = if (out_data_bytes & 1) == 1 { 1 } else { 0 }
-    let projected_out = match checked_add_u64(max_header_bytes + pad_reserve, out_data_bytes) {
+    let out_header_len = fc.wav.header_len_for(spec, out_container, info.channel_mask)
+    let projected_out = match checked_add_u64(out_header_len, riff_payload_plus_pad) {
         .Some(v) => v,
         .None => fail wav_encode_err(target_path, "WAV output total size overflow"),
     }
     let _ = reset_bytes_exact(mut scratch.encoded, projected_out, mut pb, "wav encode output")?
 
-    let (writer, header) = fc.wav.WavWriter.new_with_container(spec, out_container) catch {
-        err => fail wav_encode_err(target_path, fc.wav.error_message(err)),
+    let i16_scratch_reserve: u64 = if spec.sample_format == .Int && spec.bits_per_sample == 16 && total_samples > 0 {
+        let hint_samples: u64 = if total_samples < WAV_CHUNK_SAMPLES { total_samples } else { WAV_CHUNK_SAMPLES }
+        let need = fc.wav.clamp_i16_buffer_bytes(hint_samples.to_u32())
+        let _ = pb.reserve(need, "wav i16 writer scratch")?
+        need
+    } else {
+        0u64
+    }
+
+    let (writer, header) = fc.wav.WavWriter.new_with_container_and_mask(spec, out_container, info.channel_mask) catch {
+        err => {
+            if i16_scratch_reserve > 0 {
+                pb.release(i16_scratch_reserve)
+            }
+            fail wav_encode_err(target_path, fc.wav.error_message(err))
+        },
     }
     scratch.encoded.push_bytes(header.view_of())
 
@@ -293,7 +342,32 @@ pub fn convert_wav_file_with_scratch(
     mut scratch: CodecScratch,
     staging_tag: u64,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let read_res = try { read_file_bounded(source_path, budget.max_memory_bytes(), mut scratch.input, cancel)? }
+    let work_cap = scratch.work_retained_bytes() catch {
+        err => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    if work_cap >= budget.max_memory_bytes() {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap,
+            limit_bytes: budget.max_memory_bytes(),
+            context: "wav retained scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_cap = budget.max_memory_bytes() - work_cap
+    if scratch.input.cap() > read_cap {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap + scratch.input.cap(),
+            limit_bytes: budget.max_memory_bytes(),
+            context: "wav retained input scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
     match read_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -302,7 +376,7 @@ pub fn convert_wav_file_with_scratch(
         },
     }
     let conv_res = try {
-        convert_wav_bytes_with_scratch(
+        convert_wav_bytes_inner(
             source_path,
             target_path,
             scratch.input.view_of(),
@@ -311,6 +385,7 @@ pub fn convert_wav_file_with_scratch(
             cancel,
             progress,
             mut scratch,
+            true,
         )?
     }
     let out_len = match conv_res {
@@ -328,7 +403,7 @@ pub fn convert_wav_file_with_scratch(
             fail err
         },
     }
-    let wr_res = try { staging.write_all(scratch.encoded.view_of())? }
+    let wr_res = try { staging.write_all(scratch.encoded.view_of(), cancel)? }
     match wr_res {
         .Ok(_) => (),
         .Err(err) => {

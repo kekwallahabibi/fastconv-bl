@@ -64,6 +64,8 @@ pub fn decode_png_into(
     }
     let _ = reset_bytes_exact(mut out, needed, mut pb, "png decode output")?
     resize_bytes_zero(mut out, needed)
+    // Deduct caller-owned output buffer from the decoder's shared remainder before decoding.
+    fc.png.Reader.set_limits(mut reader, fc.png.Limits { bytes: pb.remaining() })
     check_cancelled(cancel)?
     let frame_info = fc.png.Reader.next_frame(mut reader, mut out.slice_mut(0, needed)) catch {
         err => fail png_decode_err(path, std.text.show(err)),
@@ -105,15 +107,31 @@ pub fn encode_png_into(
         .Rgb8 => .Rgb,
         .Rgba8 => .Rgba,
     }
+    let .Some(ws_bytes) = fc.png.stream_encoder_workspace_bytes(meta.width, color, .Eight) else {
+        fail .BudgetExceeded {
+            required_bytes: MAX_SIGNED_LEN,
+            limit_bytes: pb.limit(),
+            context: "png encode workspace",
+        }
+    }
+    let _ = pb.reserve(ws_bytes, "png encode workspace")?
+    let out_budget = pb.remaining()
     let enc = fc.png.Encoder.new(meta.width, meta.height)
     fc.png.Encoder.set_color(mut enc, color)
     fc.png.Encoder.set_depth(mut enc, .Eight)
     fc.png.Encoder.set_compression(mut enc, png_comp)
     let writer = fc.png.Encoder.write_header(move enc) catch {
-        err => fail png_encode_err(path, std.text.show(err)),
+        err => {
+            pb.release(ws_bytes)
+            fail png_encode_err(path, std.text.show(err))
+        },
     }
+    fc.png.Writer.set_max_output_bytes(mut writer, out_budget)
     let sw = fc.png.Writer.stream_writer_with_size(move writer, fc.png.DATA_CHUNK_BYTES) catch {
-        err => fail png_encode_err(path, std.text.show(err)),
+        err => {
+            pb.release(ws_bytes)
+            fail png_encode_err(path, std.text.show(err))
+        },
     }
     let row_bytes = meta.width.to_u64() * meta.format.bpp()
     let h = meta.height.to_u64()
@@ -125,6 +143,7 @@ pub fn encode_png_into(
                 .Ok(_) => (),
                 .Err(err) => {
                     fc.png.StreamWriter.abort(move sw)
+                    pb.release(ws_bytes)
                     fail err
                 },
             }
@@ -135,19 +154,65 @@ pub fn encode_png_into(
             .Ok(_) => (),
             .Err(err) => {
                 fc.png.StreamWriter.abort(move sw)
-                fail png_encode_err(path, std.text.show(err))
+                pb.release(ws_bytes)
+                let msg = std.text.show(err)
+                if msg.contains("memory budget") {
+                    fail .BudgetExceeded {
+                        required_bytes: pb.live() + out_budget,
+                        limit_bytes: pb.limit(),
+                        context: "png encode output",
+                    }
+                }
+                fail png_encode_err(path, msg)
             },
         }
         y += 1
     }
     let finished_writer = fc.png.StreamWriter.finish(move sw) catch {
-        err => fail png_encode_err(path, std.text.show(err)),
+        err => {
+            pb.release(ws_bytes)
+            fail png_encode_err(path, std.text.show(err))
+        },
     }
     let png_vec = fc.png.Writer.finish(move finished_writer) catch {
-        err => fail png_encode_err(path, std.text.show(err)),
+        err => {
+            pb.release(ws_bytes)
+            let msg = std.text.show(err)
+            if msg.contains("memory budget") {
+                fail .BudgetExceeded {
+                    required_bytes: pb.live() + out_budget,
+                    limit_bytes: pb.limit(),
+                    context: "png encode output",
+                }
+            }
+            fail png_encode_err(path, msg)
+        },
     }
-    let _ = reset_bytes_exact(mut out, png_vec.len(), mut pb, "png encode output")?
-    out.push_bytes(png_vec.view_of())
+    pb.release(ws_bytes)
+    let png_cap = png_vec.cap()
+    let _ = pb.reserve(png_cap, "png encoded vector")?
+    let copy_res = try { reset_bytes_exact(mut out, png_vec.len(), mut pb, "png encode output")? }
+    match copy_res {
+        .Ok(_) => out.push_bytes(png_vec.view_of()),
+        .Err(err) => {
+            pb.release(png_cap)
+            fail err
+        },
+    }
+    pb.release(png_cap)
+}
+
+priv fn jpeg_decode_fail(path: str, err: fc.jpeg_dec.Error, pb: PeakBudget) -> Error {
+    let msg = fc.jpeg_dec.error_message(err)
+    if err is .Limit(_) && msg.contains("memory") {
+        .BudgetExceeded {
+            required_bytes: pb.live() + pb.remaining(),
+            limit_bytes: pb.limit(),
+            context: "jpeg decode '$path'",
+        }
+    } else {
+        jpeg_decode_err(path, msg)
+    }
 }
 
 /// Decode a baseline or progressive JPEG into reusable `out` (`Luma` for grayscale, `RGB` otherwise).
@@ -168,9 +233,12 @@ pub fn decode_jpeg_into(
     }
     let pb_copy = data.len()
     let _ = pb.reserve(pb_copy, "jpeg decoder input copy")?
+    let dec_mem = pb.remaining()
     let opts = fc.jpeg_dec.DecoderOptions.default()
+    opts = fc.jpeg_dec.DecoderOptions.set_strict_mode(opts, true)
     opts = fc.jpeg_dec.DecoderOptions.set_max_width(opts, MAX_DIMENSION.to_u64())
     opts = fc.jpeg_dec.DecoderOptions.set_max_height(opts, MAX_DIMENSION.to_u64())
+    opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(opts, dec_mem)
     let dec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, opts) catch {
         err => {
             pb.release(pb_copy)
@@ -180,7 +248,7 @@ pub fn decode_jpeg_into(
     fc.jpeg_dec.JpegDecoder.decode_headers(mut dec) catch {
         err => {
             pb.release(pb_copy)
-            fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err))
+            fail jpeg_decode_fail(path, err, pb)
         },
     }
     let .Some(info) = fc.jpeg_dec.JpegDecoder.info(dec) else {
@@ -222,11 +290,16 @@ pub fn decode_jpeg_into(
             let _ = pb.reserve(ldec_copy, "jpeg luma decoder input copy")?
             let luma_res = try {
                 let luma_opts = fc.jpeg_dec.DecoderOptions.set_out_colorspace(opts, .Luma)
+                let ldec_mem = match checked_add_u64(pb.remaining(), out_len) {
+                    .Some(v) => v,
+                    .None => pb.remaining(),
+                }
+                luma_opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(luma_opts, ldec_mem)
                 let ldec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, luma_opts) catch {
                     err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
                 }
                 fc.jpeg_dec.JpegDecoder.decode_headers(mut ldec) catch {
-                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                    err => fail jpeg_decode_fail(path, err, pb),
                 }
                 let .Some(l_needed) = fc.jpeg_dec.JpegDecoder.output_buffer_size(ldec) else {
                     fail jpeg_decode_err(path, "JPEG luma output buffer size overflow")
@@ -236,7 +309,7 @@ pub fn decode_jpeg_into(
                 }
                 check_cancelled(cancel)?
                 fc.jpeg_dec.JpegDecoder.decode_into(mut ldec, mut out.slice_mut(0, out_len)) catch {
-                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                    err => fail jpeg_decode_fail(path, err, pb),
                 }
             }
             pb.release(ldec_copy)
@@ -250,7 +323,7 @@ pub fn decode_jpeg_into(
             }
             check_cancelled(cancel)?
             fc.jpeg_dec.JpegDecoder.decode_into(mut dec, mut out.slice_mut(0, out_len)) catch {
-                err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
+                err => fail jpeg_decode_fail(path, err, pb),
             }
         }
     }
@@ -336,8 +409,17 @@ pub fn encode_jpeg_into(
             fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
         },
     }
-    let _ = reset_bytes_exact(mut out, encoded_vec.len(), mut pb, "jpeg encode output")?
-    out.push_bytes(encoded_vec.view_of())
+    let enc_cap = encoded_vec.cap()
+    let _ = pb.reserve(enc_cap, "jpeg encoded vector")?
+    let copy_res = try { reset_bytes_exact(mut out, encoded_vec.len(), mut pb, "jpeg encode output")? }
+    match copy_res {
+        .Ok(_) => out.push_bytes(encoded_vec.view_of()),
+        .Err(err) => {
+            pb.release(enc_cap)
+            fail err
+        },
+    }
+    pb.release(enc_cap)
 }
 
 /// Decode any supported Phase 1 image format (`PNG, JPEG, BMP, QOI, PNM, ICO`) into `out`.
@@ -426,6 +508,34 @@ pub fn convert_image_bytes_with_scratch(
     progress: Option<view ProgressTracker>,
     mut scratch: CodecScratch,
 ) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    convert_image_bytes_inner(
+        source_format,
+        target_format,
+        compression,
+        source_path,
+        target_path,
+        data,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        false,
+    )?
+}
+
+priv fn convert_image_bytes_inner(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    data: [u8],
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    input_aliases_scratch: bool,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
     if !is_supported_image_format(source_format) {
         fail .UnsupportedImageFormat { format: source_format, operation: "decode" }
     }
@@ -433,7 +543,7 @@ pub fn convert_image_bytes_with_scratch(
         fail .UnsupportedImageFormat { format: target_format, operation: "encode" }
     }
     let pb = PeakBudget.from_budget(budget)
-    let _ = pb.reserve(data.len(), "image source bytes")?
+    admit_conversion_scratch(mut pb, scratch, data.len(), input_aliases_scratch, "image conversion")?
     let meta = decode_image_into(
         source_format,
         source_path,
@@ -512,7 +622,32 @@ pub fn convert_image_file_with_scratch(
         finish_progress_for_error(progress, err)
         fail err
     }
-    let read_res = try { read_file_bounded(source_path, budget.max_memory_bytes(), mut scratch.input, cancel)? }
+    let work_cap = scratch.work_retained_bytes() catch {
+        err => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    if work_cap >= budget.max_memory_bytes() {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap,
+            limit_bytes: budget.max_memory_bytes(),
+            context: "image retained scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_cap = budget.max_memory_bytes() - work_cap
+    if scratch.input.cap() > read_cap {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap + scratch.input.cap(),
+            limit_bytes: budget.max_memory_bytes(),
+            context: "image retained input scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
     match read_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -521,7 +656,7 @@ pub fn convert_image_file_with_scratch(
         },
     }
     let conv_res = try {
-        convert_image_bytes_with_scratch(
+        convert_image_bytes_inner(
             source_format,
             target_format,
             compression,
@@ -532,6 +667,7 @@ pub fn convert_image_file_with_scratch(
             cancel,
             progress,
             mut scratch,
+            true,
         )?
     }
     let out_len = match conv_res {
@@ -549,7 +685,7 @@ pub fn convert_image_file_with_scratch(
             fail err
         },
     }
-    let wr_res = try { staging.write_all(scratch.encoded.view_of())? }
+    let wr_res = try { staging.write_all(scratch.encoded.view_of(), cancel)? }
     match wr_res {
         .Ok(_) => (),
         .Err(err) => {
