@@ -1413,22 +1413,14 @@ priv fn probe_pam_header(
     if mv < 1 || mv > 65535 {
         fail .InvalidImage { path: path.clone(), reason: "invalid PAM MAXVAL $mv (expected 1..=65535)" }
     }
-    let has_alpha: bool = match tuple_info {
-        .Some((expected_depth, tuple_alpha)) => {
-            if d != expected_depth {
-                fail .InvalidImage { path: path.clone(), reason: "PAM TUPLTYPE does not match DEPTH $d" }
-            }
-            tuple_alpha
-        },
-        .None => {
-            if d == 2 || d == 4 {
-                fail .InvalidImage {
-                    path: path.clone(),
-                    reason: "PAM header with DEPTH $d requires TUPLTYPE to determine alpha",
-                }
-            }
-            false
-        },
+    let .Some((expected_depth, has_alpha)) = tuple_info else {
+        fail .InvalidImage {
+            path: path.clone(),
+            reason: "PAM header requires TUPLTYPE to determine tuple semantics and alpha",
+        }
+    }
+    if d != expected_depth {
+        fail .InvalidImage { path: path.clone(), reason: "PAM TUPLTYPE does not match DEPTH $d" }
     }
     let dims = pnm_checked_dims(path, w, h)?
     let sample_bytes: u64 = if mv > 255 { 2 } else { 1 }
