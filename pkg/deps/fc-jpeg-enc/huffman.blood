@@ -47,6 +47,13 @@ priv const HUFF_TABLE_INLINE_BYTES: u64 = 16 + 1024 + 256
 /// Minimum storage for the four standard Annex K Huffman tables before allocation.
 priv const STANDARD_TABLES_MIN_BYTES: u64 = 4 * HUFF_TABLE_INLINE_BYTES + 12 + 12 + 162 + 162
 
+/// Peak temporary headroom while building optimized tables alongside live fallback
+/// tables and `coeffs`: `FreqTables` (`4 * 256 * 8`), 4 replacement `HuffTable`s
+/// with worst-case 256-symbol `Vec`s, and the transient 256 B symbol `Vec` inside
+/// `table_from_lengths`.
+priv const OPT_TABLE_BUILD_HEADROOM_BYTES: u64 =
+    4 * 256 * 8 + 4 * (HUFF_TABLE_INLINE_BYTES + 256) + 256
+
 /// Canonical baseline Huffman table ready for DHT emission and code lookup.
 priv struct HuffTable {
     priv bits: [u8; 16]

@@ -146,6 +146,30 @@ priv fn predict_vec_reserve_cap(cur_cap: u64, want: u64) -> u64 fails { Error } 
     pred
 }
 
+/// Reserve and append one row into `target`, charging old and predicted
+/// replacement capacities together whenever `Vec.reserve` will reallocate.
+priv fn reserve_plane_row(
+    mut target: Vec<u8>,
+    src: [u8],
+    all_planes_cap: u64,
+    staging_cap: u64,
+    max_memory: u64,
+) fails { Error } {
+    let row_len = src.len()
+    let cur_cap = target.cap()
+    let pred_cap = predict_vec_reserve_cap(cur_cap, checked_add_u64(target.len(), row_len)?)?
+    let live = checked_add_u64(all_planes_cap, staging_cap)?
+    if pred_cap > cur_cap {
+        check_memory_budget(checked_add_u64(live, pred_cap)?, max_memory)?
+    } else {
+        check_memory_budget(live, max_memory)?
+    }
+    target.reserve(row_len)
+    for x in 0..row_len {
+        target.push(src[x])
+    }
+}
+
 /// Collect planar rows via callback, reserving per delivered row rather than
 /// upfront from declared dimensions so short/lying sources cannot force huge
 /// pre-allocations.
@@ -181,49 +205,19 @@ priv fn collect_planar_rows(
         if ncomp > 2 && rows.p2.len() != row_len { fail .InvalidBufferLength }
         if ncomp > 3 && rows.p3.len() != row_len { fail .InvalidBufferLength }
 
-        let pred_cap0 = predict_vec_reserve_cap(planes.p0.cap(), checked_add_u64(planes.p0.len(), row_len)?)?
-        let pred_cap1: u64 = if ncomp > 1 {
-            predict_vec_reserve_cap(planes.p1.cap(), checked_add_u64(planes.p1.len(), row_len)?)?
-        } else {
-            0
-        }
-        let pred_cap2: u64 = if ncomp > 2 {
-            predict_vec_reserve_cap(planes.p2.cap(), checked_add_u64(planes.p2.len(), row_len)?)?
-        } else {
-            0
-        }
-        let pred_cap3: u64 = if ncomp > 3 {
-            predict_vec_reserve_cap(planes.p3.cap(), checked_add_u64(planes.p3.len(), row_len)?)?
-        } else {
-            0
-        }
-        let pred_planes = checked_add_u64(
-            checked_add_u64(pred_cap0, pred_cap1)?,
-            checked_add_u64(pred_cap2, pred_cap3)?,
-        )?
-        check_memory_budget(checked_add_u64(pred_planes, staging_cap)?, max_memory)?
-
-        planes.p0.reserve(row_len)
-        for x in 0..row_len {
-            planes.p0.push(rows.p0[x])
-        }
+        let live0 = plane_set_total_cap(planes)
+        reserve_plane_row(mut planes.p0, rows.p0.view_of(), live0, staging_cap, max_memory)?
         if ncomp > 1 {
-            planes.p1.reserve(row_len)
-            for x in 0..row_len {
-                planes.p1.push(rows.p1[x])
-            }
+            let live1 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p1, rows.p1.view_of(), live1, staging_cap, max_memory)?
         }
         if ncomp > 2 {
-            planes.p2.reserve(row_len)
-            for x in 0..row_len {
-                planes.p2.push(rows.p2[x])
-            }
+            let live2 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p2, rows.p2.view_of(), live2, staging_cap, max_memory)?
         }
         if ncomp > 3 {
-            planes.p3.reserve(row_len)
-            for x in 0..row_len {
-                planes.p3.push(rows.p3[x])
-            }
+            let live3 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p3, rows.p3.view_of(), live3, staging_cap, max_memory)?
         }
         // Defense-in-depth after `reserve` in case allocator class rounding exceeded prediction.
         check_memory_budget(checked_add_u64(plane_set_total_cap(planes), staging_cap)?, max_memory)?

@@ -605,7 +605,8 @@ priv fn build_optimized_or_standard(
     if !enc.optimized_huffman {
         return (std_tbl, [], 0, std_bytes)
     }
-    let (coeffs, coeff_bytes) = collect_flat_coeffs(prep, std_live, enc.max_memory_bytes)?
+    let opt_peak_base = checked_add_u64(std_live, OPT_TABLE_BUILD_HEADROOM_BYTES)?
+    let (coeffs, coeff_bytes) = collect_flat_coeffs(prep, opt_peak_base, enc.max_memory_bytes)?
     let freqs = count_frequencies(coeffs.view_of(), prep, enc.restart_interval)
     let tables = HuffTables {
         dc0: optimized_table(freqs.dc0, std_tbl.dc0),

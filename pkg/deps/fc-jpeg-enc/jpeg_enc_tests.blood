@@ -1041,6 +1041,19 @@ test "encode_image zero double-live copy and slack cap enforcement" {
     } }
     assert got_slack_owned
 
+    // Separating budget (220000): compact plane succeeds while retained slack plane fails.
+    let compact_opt_p0 = Vec.filled<u8>(npix, 128)
+    let img_compact_opt = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: compact_opt_p0, p1: [], p2: [], p3: [],
+    }
+    let opt_dst = Vec.zeroed_u8(ref_luma_jpg.len() + 2048)
+    let compact_opt_written = JpegEncoder.new(85)
+        .set_optimized_huffman_tables(true)
+        .set_max_memory_bytes(220000)
+        .encode_image_into(move img_compact_opt, mut opt_dst.view_of_mut())?
+    assert compact_opt_written > 0
+
     let slack_opt_p0 = Vec.with_capacity<u8>(100000)
     for _ in 0..npix {
         slack_opt_p0.push(128)
@@ -1049,18 +1062,33 @@ test "encode_image zero double-live copy and slack cap enforcement" {
         color: .Luma, width: w, height: h,
         p0: slack_opt_p0, p1: [], p2: [], p3: [],
     }
-    let opt_dst = Vec.zeroed_u8(ref_luma_jpg.len() + 2048)
     let got_slack_opt = false
     let zero_u64: u64 = 0
     let _ = JpegEncoder.new(85)
         .set_optimized_huffman_tables(true)
-        .set_max_memory_bytes(200000)
+        .set_max_memory_bytes(220000)
         .encode_image_into(move img_slack_opt, mut opt_dst.view_of_mut()) catch { e => {
             assert_error_is(e, .MemoryLimitExceeded)
             got_slack_opt = true
             zero_u64
         } }
     assert got_slack_opt
+
+    // Optimized-table build headroom must reject when coeffs fit alone but build peak does not.
+    let tight_opt_img = ImageBuffer {
+        color: .Luma, width: w, height: h,
+        p0: Vec.filled<u8>(npix, 128), p1: [], p2: [], p3: [],
+    }
+    let got_opt_headroom = false
+    let _ = JpegEncoder.new(85)
+        .set_optimized_huffman_tables(true)
+        .set_max_memory_bytes(202500)
+        .encode_image_into(move tight_opt_img, mut opt_dst.view_of_mut()) catch { e => {
+            assert_error_is(e, .MemoryLimitExceeded)
+            got_opt_headroom = true
+            zero_u64
+        } }
+    assert got_opt_headroom
 
     // Subsampling preflight uses actual plane capacities rather than pixels * count.
     let slack_sub_p0 = Vec.with_capacity<u8>(100000)
@@ -1162,6 +1190,19 @@ test "encode_planar charges row staging and rejects before Vec doubling" {
     // Cumulative growth up to 65,792 B stays well below the 131,072 B doubling
     // allocation (~197 KiB total before fix); allow 4 KiB slack for `--guard` redzones.
     assert h_delta < 2 * 66049 + 4096
+
+    // 257x257 Luma cap=140000 admits final 131584+512 B but must reject the 65792+131584+512 B reserve peak.
+    let got_coexist = false
+    let _ = JpegEncoder.new(85).set_max_memory_bytes(140000).encode_planar(257, 257, .Luma, { _, mut bufs => {
+        for _ in 0..257 {
+            bufs.p0.push(42)
+        }
+    } }) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_coexist = true
+        empty_fb.clone()
+    } }
+    assert got_coexist
 }
 
 test "OwnedBytes realloc coexistence respects mem_room boundary" {
