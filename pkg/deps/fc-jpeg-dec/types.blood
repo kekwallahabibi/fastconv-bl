@@ -268,11 +268,14 @@ priv struct Scan {
 priv struct ScanState {
     priv scan_count: u64
     priv component_seen: Vec<bool>
+    /// Per-component, per-coefficient last progressive `Al` value (`-1` = uninitialized).
+    priv coeff_al: Vec<i8>
 }
 
 priv fn default_scan_state() -> ScanState {
     ScanState {
         scan_count: 0,
         component_seen: [],
+        coeff_al: [],
     }
 }

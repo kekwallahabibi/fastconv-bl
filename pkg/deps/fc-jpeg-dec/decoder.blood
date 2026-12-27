@@ -979,7 +979,7 @@ priv fn validate_scan(frame: Frame, scan: Scan, ss: u64, se: u64, ah: u32, al: u
             if se != 0 {
                 fail .Format("progressive DC scan band must be 0..=0")
             }
-            if ah > 0 && al >= ah {
+            if ah > 0 && al + 1 != ah {
                 fail .Format("successive approximation points out of order")
             }
         } else {
@@ -989,12 +989,42 @@ priv fn validate_scan(frame: Frame, scan: Scan, ss: u64, se: u64, ah: u32, al: u
             if se < ss || se > 63 {
                 fail .Format("invalid spectral selection in AC scan")
             }
-            if ah > 0 && al >= ah {
+            if ah > 0 && al + 1 != ah {
                 fail .Format("successive approximation points out of order")
             }
         }
     } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
         fail .Format("sequential scan header must be Ss=0 Se=63 Ah=Al=0")
+    }
+}
+
+priv fn validate_and_record_progressive_history(
+    mut state: ScanState,
+    scan: Scan,
+    ss: u64,
+    se: u64,
+    ah: u32,
+    al: u32,
+) fails { Error } {
+    for sc in scan.components {
+        let base = sc.component_index * 64
+        for k in ss..=se {
+            let prev = state.coeff_al[base + k].to_i32()
+            if ah == 0 {
+                if prev != -1 {
+                    fail .Format("progressive first scan repeats an initialized coefficient")
+                }
+            } else if prev != ah.to_i32() {
+                fail .Format("progressive refinement does not match previous approximation level")
+            }
+        }
+    }
+    let next = al.to_i8()
+    for sc in scan.components {
+        let base = sc.component_index * 64
+        for k in ss..=se {
+            state.coeff_al[base + k] = next
+        }
     }
 }
 
@@ -1073,16 +1103,19 @@ priv fn decode_one_scan(
     if state.scan_count > max_scans {
         fail .Limit("too many JPEG scans")
     }
+    let kind = scan_kind_of(frame.progressive, ss, se, ah, al)
+    let scan = Scan { components, kind }
+    validate_scan(frame, scan, ss, se, ah, al)?
+    if frame.progressive {
+        validate_and_record_progressive_history(mut state, scan, ss, se, ah, al)?
+    }
     if !frame.progressive || (ss == 0 && ah == 0) {
-        for sc in components {
+        for sc in scan.components {
             if sc.component_index < state.component_seen.len() {
                 state.component_seen[sc.component_index] = true
             }
         }
     }
-    let kind = scan_kind_of(frame.progressive, ss, se, ah, al)
-    let scan = Scan { components, kind }
-    validate_scan(frame, scan, ss, se, ah, al)?
     let bit_reader = new_bit_reader(reader.pos, options.strict)
     decode_scan(mut frame, scan, tables, restart_interval, mut bit_reader, data)?
     reader.pos = br_finish_pos(mut bit_reader)
@@ -1189,6 +1222,7 @@ priv fn decode_all_impl(
             preflight_unified_budget(parsed, required)?
             allocate_coefficients(mut parsed)?
             scan_state.component_seen = Vec.filled<bool>(parsed.components.len(), false)
+            scan_state.coeff_al = Vec.filled<i8>(parsed.components.len() * 64, -1)
             frame_opt = .Some(move parsed)
             continue
         }

@@ -1377,19 +1377,25 @@ test "progressive scan bound admits 65 scans and caps at 1024 per component" {
     let px65 = d65.decode()?
     assert px65.len() == 8 * 8 * 3
 
-    // 1-component progressive stream exceeding 1024 scans fails with .Limit.
+    // 1-component progressive stream exceeding 1024 valid scans (64 bands * 16 levels) fails with .Limit.
     let s1025: Vec<u8> = []
     s1025.push(0xFF)
     s1025.push(0xD8)
     push_dqt_ones(mut s1025, 0, false)
     push_test_dht(mut s1025)
     push_sof(mut s1025, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+    for k in 0..64 {
+        push_sos(mut s1025, ids.view_of(), k.to_u8(), k.to_u8(), 0x0F)
+        s1025.push(0x00)
+        for step in 0..15 {
+            let ah = (15 - step).to_u8()
+            let al = (14 - step).to_u8()
+            push_sos(mut s1025, ids.view_of(), k.to_u8(), k.to_u8(), (ah << 4) | al)
+            s1025.push(0x00)
+        }
+    }
     push_sos(mut s1025, ids.view_of(), 0, 0, 0x00)
     s1025.push(0x00)
-    for _ in 0..1024 {
-        push_sos(mut s1025, ids.view_of(), 1, 1, 0x00)
-        s1025.push(0x00)
-    }
     s1025.push(0xFF)
     s1025.push(0xD9)
 
@@ -1402,4 +1408,110 @@ test "progressive scan bound admits 65 scans and caps at 1024 per component" {
         empty_l
     } }
     assert hit_limit
+}
+
+test "progressive approximation history rejects invalid scan sequences" {
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let qtabs: Vec<u8> = [0]
+
+    // Cases: (scans [(ss, se, ahal)], expected Error)
+    let header_base: Vec<u8> = []
+    header_base.push(0xFF)
+    header_base.push(0xD8)
+    push_dqt_ones(mut header_base, 0, false)
+    push_test_dht(mut header_base)
+    push_sof(mut header_base, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+
+    // 1. Ah=2, Al=0 (skips a bit plane; must be Al = Ah - 1).
+    let skip_dc = header_base.clone()
+    push_sos(mut skip_dc, ids.view_of(), 0, 0, 0x02)
+    skip_dc.push(0x00)
+    push_sos(mut skip_dc, ids.view_of(), 0, 0, 0x20)
+    skip_dc.push(0x00)
+    skip_dc.push(0xFF)
+    skip_dc.push(0xD9)
+    let d_skip_dc = JpegDecoder.new_with_options(move skip_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_skip_dc = false
+    let empty1: Vec<u8> = []
+    let _ = d_skip_dc.decode() catch { e => {
+        assert e == .Format("successive approximation points out of order")
+        got_skip_dc = true
+        empty1
+    } }
+    assert got_skip_dc
+
+    // 2. Refinement before first scan (DC).
+    let refine_first_dc = header_base.clone()
+    push_sos(mut refine_first_dc, ids.view_of(), 0, 0, 0x10)
+    refine_first_dc.push(0x00)
+    refine_first_dc.push(0xFF)
+    refine_first_dc.push(0xD9)
+    let d_rf_dc = JpegDecoder.new_with_options(move refine_first_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_rf_dc = false
+    let empty2: Vec<u8> = []
+    let _ = d_rf_dc.decode() catch { e => {
+        assert e == .Format("progressive refinement does not match previous approximation level")
+        got_rf_dc = true
+        empty2
+    } }
+    assert got_rf_dc
+
+    // 3. Repeated first scan (DC).
+    let repeat_dc = header_base.clone()
+    push_sos(mut repeat_dc, ids.view_of(), 0, 0, 0x01)
+    repeat_dc.push(0x00)
+    push_sos(mut repeat_dc, ids.view_of(), 0, 0, 0x00)
+    repeat_dc.push(0x00)
+    repeat_dc.push(0xFF)
+    repeat_dc.push(0xD9)
+    let d_rep_dc = JpegDecoder.new_with_options(move repeat_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_rep_dc = false
+    let empty3: Vec<u8> = []
+    let _ = d_rep_dc.decode() catch { e => {
+        assert e == .Format("progressive first scan repeats an initialized coefficient")
+        got_rep_dc = true
+        empty3
+    } }
+    assert got_rep_dc
+
+    // 4. Refinement Ah differs from prior Al (AC: first Al=2, refine Ah=1 Al=0).
+    let mismatch_ac = header_base.clone()
+    push_sos(mut mismatch_ac, ids.view_of(), 0, 0, 0x00)
+    mismatch_ac.push(0x00)
+    push_sos(mut mismatch_ac, ids.view_of(), 1, 5, 0x02)
+    mismatch_ac.push(0x00)
+    push_sos(mut mismatch_ac, ids.view_of(), 1, 5, 0x10)
+    mismatch_ac.push(0x00)
+    mismatch_ac.push(0xFF)
+    mismatch_ac.push(0xD9)
+    let d_mis_ac = JpegDecoder.new_with_options(move mismatch_ac, DecoderOptions.default().set_strict_mode(true))
+    let got_mis_ac = false
+    let empty4: Vec<u8> = []
+    let _ = d_mis_ac.decode() catch { e => {
+        assert e == .Format("progressive refinement does not match previous approximation level")
+        got_mis_ac = true
+        empty4
+    } }
+    assert got_mis_ac
+
+    // 5. Overlapping AC first scan (1..=5 then 5..=10).
+    let overlap_ac = move header_base
+    push_sos(mut overlap_ac, ids.view_of(), 0, 0, 0x00)
+    overlap_ac.push(0x00)
+    push_sos(mut overlap_ac, ids.view_of(), 1, 5, 0x00)
+    overlap_ac.push(0x00)
+    push_sos(mut overlap_ac, ids.view_of(), 5, 10, 0x00)
+    overlap_ac.push(0x00)
+    overlap_ac.push(0xFF)
+    overlap_ac.push(0xD9)
+    let d_ov_ac = JpegDecoder.new_with_options(move overlap_ac, DecoderOptions.default().set_strict_mode(true))
+    let got_ov_ac = false
+    let empty5: Vec<u8> = []
+    let _ = d_ov_ac.decode() catch { e => {
+        assert e == .Format("progressive first scan repeats an initialized coefficient")
+        got_ov_ac = true
+        empty5
+    } }
+    assert got_ov_ac
 }
