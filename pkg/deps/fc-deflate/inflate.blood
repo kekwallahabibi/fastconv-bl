@@ -1,0 +1,308 @@
+namespace fc.deflate
+
+/// Reusable scratch state for inflate so multi-block streams allocate decode tables at most once.
+priv struct InflateScratch {
+    priv build: HuffBuildScratch
+    priv fixed_ready: bool
+    priv fixed_litlen: DecodeTable
+    priv fixed_dist: DecodeTable
+    priv cl_table: DecodeTable
+    priv dyn_litlen: DecodeTable
+    priv dyn_dist: DecodeTable
+    priv code_lengths: Vec<u8>
+    priv all_lengths: Vec<u8>
+}
+
+/// Allocate reusable inflate scratch storage.
+priv fn inflate_scratch_new() -> InflateScratch {
+    InflateScratch {
+        build: huff_build_scratch_new(),
+        fixed_ready: false,
+        fixed_litlen: decode_table_new(),
+        fixed_dist: decode_table_new(),
+        cl_table: decode_table_new(),
+        dyn_litlen: decode_table_new(),
+        dyn_dist: decode_table_new(),
+        code_lengths: Vec.filled(19, 0u8),
+        all_lengths: Vec.filled(MAX_LITLEN_SYMS + MAX_DIST_HEADER, 0u8),
+    }
+}
+
+/// Lazily build RFC 1951 section 3.2.6 fixed Huffman tables inside `scratch`.
+priv fn ensure_fixed_tables(mut scratch: InflateScratch) fails { Error } {
+    if scratch.fixed_ready {
+        return
+    }
+    for sym in 0u64..288 {
+        if sym >= 144 && sym <= 255 {
+            scratch.all_lengths[sym] = 9u8
+        } else if sym >= 256 && sym <= 279 {
+            scratch.all_lengths[sym] = 7u8
+        } else {
+            scratch.all_lengths[sym] = 8u8
+        }
+    }
+    build_decode_table_into(
+        scratch.all_lengths.view_of()[0..288],
+        MAX_CODE_BITS,
+        .Forbid,
+        mut scratch.fixed_litlen,
+        mut scratch.build,
+    )?
+    for sym in 0u64..32 {
+        scratch.all_lengths[sym] = 5u8
+    }
+    build_decode_table_into(
+        scratch.all_lengths.view_of()[0..32],
+        MAX_CODE_BITS,
+        .Forbid,
+        mut scratch.fixed_dist,
+        mut scratch.build,
+    )?
+    scratch.fixed_ready = true
+}
+
+/// Decode a stored (uncompressed) block (BTYPE 0).
+priv fn decode_stored_block(
+    mut r: BitReader,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+    max_output: u64,
+) fails { Error } {
+    br_align_to_byte(mut r)
+    let len = br_read(mut r, input, 16)?
+    let nlen = br_read(mut r, input, 16)?
+    if (len ^ nlen) != 0xFFFF {
+        fail .InvalidStoredLength
+    }
+    br_copy_aligned_bytes(mut r, input, mut out, len.to_u64(), max_output)?
+}
+
+/// Append an LZ77 back-reference without zero-filling spare capacity, honoring overlap and `max_output`.
+priv fn copy_match(
+    mut out: std.bytes.Bytes,
+    distance: u64,
+    length: u64,
+    max_output: u64,
+) fails { Error } {
+    if distance == 0 || distance > out.len() {
+        fail .InvalidDistanceTooFar
+    }
+    check_output(max_output, out.len(), length)?
+    let _ = out.write_spare(length, { mut w =>
+        if distance == 1 {
+            w.fill(w.last_byte(), length)
+        } else {
+            w.copy_within(distance, length)
+        }
+    })
+}
+
+/// Decode literal/length and distance symbols until end-of-block (symbol 256).
+priv fn decode_huffman_block(
+    mut r: BitReader,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+    litlen: DecodeTable,
+    dist: DecodeTable,
+    max_output: u64,
+) fails { Error } {
+    loop {
+        let sym = decode_symbol(litlen, mut r, input)?
+        if sym < 256 {
+            if out.len() >= max_output {
+                fail .OutputTooLarge
+            }
+            out.push_byte(sym.to_u8())
+        } else if sym == 256 {
+            return
+        } else {
+            let lidx = (sym - 257).to_u64()
+            if lidx >= 29 {
+                fail .InvalidCode
+            }
+            let base = LENGTH_BASE[lidx].to_u64()
+            let extra = LENGTH_EXTRA[lidx].to_u32()
+            let length = base + br_read(mut r, input, extra)?.to_u64()
+
+            let dsym = decode_symbol(dist, mut r, input)?
+            let didx = dsym.to_u64()
+            if didx >= 30 {
+                fail .InvalidCode
+            }
+            let dbase = DIST_BASE[didx].to_u64()
+            let dextra = DIST_EXTRA[didx].to_u32()
+            let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
+
+            copy_match(mut out, distance, length, max_output)?
+        }
+    }
+}
+
+/// Parse a dynamic block header (RFC 1951 section 3.2.7) and rebuild tables in `scratch`.
+priv fn load_dynamic_tables(
+    mut r: BitReader,
+    input: [u8],
+    mut scratch: InflateScratch,
+) fails { Error } {
+    let hlit = br_read(mut r, input, 5)?.to_u64() + 257
+    let hdist = br_read(mut r, input, 5)?.to_u64() + 1
+    let hclen = br_read(mut r, input, 4)?.to_u64() + 4
+    if hlit > MAX_LITLEN_SYMS || hdist > MAX_DIST_HEADER {
+        fail .InvalidCode
+    }
+    for i in 0u64..19 {
+        scratch.code_lengths[i] = 0u8
+    }
+    for i in 0u64..hclen {
+        let sym = CODE_LENGTH_ORDER[i]
+        scratch.code_lengths[sym] = br_read(mut r, input, 3)?.to_u8()
+    }
+    build_decode_table_into(
+        scratch.code_lengths.view_of()[0..19],
+        7u8,
+        .Forbid,
+        mut scratch.cl_table,
+        mut scratch.build,
+    )?
+
+    let total = hlit + hdist
+    let idx: u64 = 0
+    while (idx < total) {
+        let sym = decode_symbol(scratch.cl_table, mut r, input)?
+        if sym <= 15 {
+            scratch.all_lengths[idx] = sym.to_u8()
+            idx += 1
+        } else if sym == 16 {
+            if idx == 0 {
+                fail .InvalidCode
+            }
+            let prev = scratch.all_lengths[idx - 1]
+            let repeat = br_read(mut r, input, 2)?.to_u64() + 3
+            if repeat > total - idx {
+                fail .InvalidCode
+            }
+            for _ in 0u64..repeat {
+                scratch.all_lengths[idx] = prev
+                idx += 1
+            }
+        } else if sym == 17 || sym == 18 {
+            let extra_bits: u32 = if sym == 17 { 3 } else { 7 }
+            let base: u64 = if sym == 17 { 3 } else { 11 }
+            let repeat = br_read(mut r, input, extra_bits)?.to_u64() + base
+            if repeat > total - idx {
+                fail .InvalidCode
+            }
+            // Write zeros explicitly because `all_lengths` is reused across dynamic blocks.
+            for _ in 0u64..repeat {
+                scratch.all_lengths[idx] = 0u8
+                idx += 1
+            }
+        } else {
+            fail .InvalidCode
+        }
+    }
+
+    if scratch.all_lengths[256] == 0 {
+        fail .InvalidCode
+    }
+    build_decode_table_into(
+        scratch.all_lengths.view_of()[0..hlit],
+        MAX_CODE_BITS,
+        .AllowSingle,
+        mut scratch.dyn_litlen,
+        mut scratch.build,
+    )?
+    build_decode_table_into(
+        scratch.all_lengths.view_of()[hlit..total],
+        MAX_CODE_BITS,
+        .AllowSingleOrEmpty,
+        mut scratch.dyn_dist,
+        mut scratch.build,
+    )?
+}
+
+/// Core inflate driver returning decompressed output and exact input bytes consumed.
+priv fn inflate_with_scratch(
+    input: [u8],
+    max_output: u64,
+    mut scratch: InflateScratch,
+) -> (Vec<u8>, u64) fails { Error } {
+    let cap = initial_inflate_cap(input.len(), max_output)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let r = br_new()
+    loop {
+        let is_final = br_read(mut r, input, 1)? == 1
+        let btype = br_read(mut r, input, 2)?
+        if btype == 0 {
+            decode_stored_block(mut r, input, mut out, max_output)?
+        } else if btype == 1 {
+            ensure_fixed_tables(mut scratch)?
+            decode_huffman_block(
+                mut r,
+                input,
+                mut out,
+                scratch.fixed_litlen,
+                scratch.fixed_dist,
+                max_output,
+            )?
+        } else if btype == 2 {
+            load_dynamic_tables(mut r, input, mut scratch)?
+            decode_huffman_block(
+                mut r,
+                input,
+                mut out,
+                scratch.dyn_litlen,
+                scratch.dyn_dist,
+                max_output,
+            )?
+        } else {
+            fail .InvalidBlockType
+        }
+        if is_final {
+            let consumed = br_bytes_consumed(r)
+            return (std.bytes.Bytes.into_vec(move out), consumed)
+        }
+    }
+}
+
+/// Inflate a raw RFC 1951 stream, ignoring bytes after the final block.
+pub fn inflate(input: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    let scratch = inflate_scratch_new()
+    let (out, _consumed) = inflate_with_scratch(input, max_output, mut scratch)?
+    out
+}
+
+/// Decompress an RFC 1950 zlib stream, verifying Adler-32 and rejecting trailing bytes.
+pub fn zlib_decompress(input: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    if input.len() < 2 {
+        fail .Truncated
+    }
+    let cmf = input[0]
+    let flg = input[1]
+    let header = (cmf.to_u16() << 8) | flg.to_u16()
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 || (header % 31) != 0 {
+        fail .InvalidZlibHeader
+    }
+    if (flg & 0x20) != 0 {
+        fail .UnsupportedZlibHeader
+    }
+    let body = input[2..input.len()]
+    let scratch = inflate_scratch_new()
+    let (out, consumed) = inflate_with_scratch(body, max_output, mut scratch)?
+    if consumed > body.len() || body.len() - consumed < 4 {
+        fail .Truncated
+    }
+    let t = consumed
+    let expected = (body[t].to_u32() << 24)
+        | (body[t + 1].to_u32() << 16)
+        | (body[t + 2].to_u32() << 8)
+        | body[t + 3].to_u32()
+    if expected != adler32(out.view_of()) {
+        fail .ChecksumMismatch
+    }
+    if t + 4 != body.len() {
+        fail .InvalidCode
+    }
+    out
+}

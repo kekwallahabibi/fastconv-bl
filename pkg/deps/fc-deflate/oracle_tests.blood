@@ -1,0 +1,161 @@
+namespace fc.deflate
+
+priv fn test_corpus_by_name(name: str) -> Option<Vec<u8>> {
+    if name == "empty" {
+        return .Some(Vec.new())
+    } else if name == "one_a" {
+        let v = Vec.new()
+        v.push('a')
+        return .Some(v)
+    } else if name == "digits" {
+        return .Some(std.bytes.of_str("123456789"))
+    } else if name == "abc_repeat" {
+        return .Some(test_abc_repeat())
+    } else if name == "english" {
+        return .Some(test_english())
+    } else if name == "random" {
+        return .Some(test_random_block())
+    } else if name == "patterned_100k" {
+        return .Some(test_patterned(100 * 1024))
+    } else if name == "png_like" {
+        return .Some(test_png_like())
+    }
+    .None
+}
+
+test "oracle decodes all 156 python zlib vectors" {
+    provide { std.sys.SystemFs } {
+        let source = test_load_oracle()?
+        let at: u64 = 0
+        let checked_raw: u64 = 0
+        let checked_zlib: u64 = 0
+        while (at < source.len()) {
+            let start = at
+            let end = std.bytes.next_line(source, mut at)
+            if start == end || source.byte(start) == '#' {
+                continue
+            }
+            let line: str = source[start..end].clone()
+            let parts = line.split(" ")
+            assert parts.len() == 5
+            let name: str = parts[0].clone()
+            let kind: str = parts[3].clone()
+            let payload = test_hex(parts[4].clone())
+            let .Some(expected) = test_corpus_by_name(name) else {
+                assert false
+                return
+            }
+            if kind == "raw" {
+                let dec = inflate(payload.view_of(), DEFAULT_MAX_OUTPUT)?
+                assert_bytes_eq(dec.view_of(), expected.view_of())
+                checked_raw += 1
+            } else if kind == "zlib" {
+                let dec = zlib_decompress(payload.view_of(), DEFAULT_MAX_OUTPUT)?
+                assert_bytes_eq(dec.view_of(), expected.view_of())
+                checked_zlib += 1
+            } else {
+                assert false
+            }
+        }
+        assert checked_raw == 82
+        assert checked_zlib == 74
+        assert checked_raw + checked_zlib == 156
+    }
+}
+
+priv fn find_oracle_payload(source: str, prefix: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while (at < bytes.len()) {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line: view str = source[start..end]
+        if line.starts_with(prefix) {
+            let hex_part: view str = line[prefix.len()..line.len()]
+            return .Some(test_hex(hex_part.clone()))
+        }
+    }
+    .None
+}
+
+test "raw inflate ignores trailing bytes and zlib rejects trailing garbage" {
+    provide { std.sys.SystemFs } {
+        let source = test_load_oracle()?
+        let eng = test_english()
+
+        let .Some(raw_payload) = find_oracle_payload(source, "english 6 default raw ") else {
+            assert false
+            return
+        }
+        raw_payload.append_copy(std.bytes.of_str("trailing garbage"))
+        let dec = inflate(raw_payload.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(dec.view_of(), eng.view_of())
+
+        let .Some(zlib_payload) = find_oracle_payload(source, "english 6 default zlib ") else {
+            assert false
+            return
+        }
+        zlib_payload.push('x')
+        let bad = try { zlib_decompress(zlib_payload.view_of(), DEFAULT_MAX_OUTPUT)? }
+        assert bad is .Err(.InvalidCode)
+    }
+}
+
+priv fn check_std_cross_oracle(data: [u8]) fails { Error, std.compress.deflate.Error } {
+    let std_levels: [u8; 4] = [0, 1, 6, 9]
+    let fc_levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    let opts = std.compress.deflate.Options.default()
+    for sl in std_levels {
+        let sraw = std.compress.deflate.deflate_level(data, sl)
+        let dec = inflate(sraw.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(dec.view_of(), data)
+        let szlib = std.compress.deflate.deflate_zlib_level(data, sl)
+        let zdec = zlib_decompress(szlib.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(zdec.view_of(), data)
+    }
+    for fl in fc_levels {
+        let fraw = deflate(data, fl)
+        let sdec = std.compress.deflate.inflate_raw(fraw.view_of(), DEFAULT_MAX_OUTPUT)?
+        assert_bytes_eq(sdec.view_of(), data)
+        let fzlib = zlib_compress(data, fl)
+        let szdec = std.compress.deflate.inflate_zlib(fzlib.view_of(), opts)?
+        assert_bytes_eq(szdec.view_of(), data)
+    }
+}
+
+test "differential cross oracle against std.compress.deflate and std.hash.crc32" {
+    check_std_cross_oracle(b"")?
+    check_std_cross_oracle(b"Z")?
+    let abc = test_abc_repeat()
+    check_std_cross_oracle(abc.view_of())?
+    let eng = test_english()
+    check_std_cross_oracle(eng.view_of())?
+    let png = test_png_like()
+    check_std_cross_oracle(png.view_of())?
+    let pat = test_patterned(70000)
+    check_std_cross_oracle(pat.view_of())?
+    let rnd = test_xorshift(0xCAFE_BABE, 20000)
+    check_std_cross_oracle(rnd.view_of())?
+
+    // Cross-check CRC-32 and Adler-32 across chunked boundaries.
+    let pv = pat.view_of()
+    assert crc32(pv) == std.hash.crc32(pv)
+    assert adler32(pv) == std.compress.deflate.adler32(pv)
+    let left = pv[0..12345]
+    let right = pv[12345..pv.len()]
+    assert crc32_update(crc32(left), right) == std.hash.crc32_from(std.hash.crc32(left), right)
+    assert adler32_update(adler32(left), right) == std.compress.deflate.adler32_from(std.compress.deflate.adler32(left), right)
+}
+
+test "deterministic seeded roundtrip fuzz loop" (seed: u64) {
+    let s: u32 = seed.to_u32() ^ 0x9E37_79B9u32
+    let len = (test_xorshift_step(s).to_u64() % 4096) + 1
+    let data = test_xorshift(s, len)
+    let dv = data.view_of()
+    let raw = deflate(dv, .Default)
+    let dec = inflate(raw.view_of(), DEFAULT_MAX_OUTPUT)?
+    assert_bytes_eq(dec.view_of(), dv)
+    let framed = zlib_compress(dv, .Fast)
+    let zdec = zlib_decompress(framed.view_of(), DEFAULT_MAX_OUTPUT)?
+    assert_bytes_eq(zdec.view_of(), dv)
+}
