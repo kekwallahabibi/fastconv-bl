@@ -1,0 +1,285 @@
+namespace fc.png
+
+// Encode/decode roundtrips through the public fc.png API, including all
+// compression presets and linear StreamWriter split-row validation.
+
+test "eight bit roundtrips are pixel exact" {
+    let formats: [ColorType; 4] = [.Grayscale, .GrayscaleAlpha, .Rgb, .Rgba]
+    let channels: [u64; 4] = [1, 2, 3, 4]
+    let ws: [u32; 3] = [1, 3, 17]
+    let hs: [u32; 3] = [1, 2, 5]
+    for fi in 0u64..4 {
+        let color = formats[fi]
+        let ch = channels[fi]
+        for di in 0u64..3 {
+            let w = ws[di]
+            let h = hs[di]
+            let pixels = test_pattern(w, h, ch)
+            let bytes = test_encode(w, h, color, .Eight, pixels.view_of())?
+            let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+            assert dw == w && dh == h
+            assert_bytes_eq(decoded.view_of(), pixels.view_of())
+        }
+    }
+}
+
+test "all compression presets roundtrip pixel exact and adaptive compresses gradients" {
+    let w: u32 = 32
+    let h: u32 = 32
+    let pixels = Vec.with_capacity(w.to_u64() * h.to_u64() * 3)
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            pixels.push(((x * 7 + y * 3) % 256).to_u8())
+            pixels.push(((x * 2 + y * 5) % 256).to_u8())
+            pixels.push(((x + y) % 256).to_u8())
+        }
+    }
+    let presets: [Compression; 4] = [.Fastest, .Fast, .Balanced, .High]
+    let sizes: [u64; 4] = [0; 4]
+    for pi in 0u64..4 {
+        let bytes = test_encode_with(w, h, .Rgb, .Eight, presets[pi], pixels.view_of())?
+        sizes[pi] = bytes.len()
+        let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+        assert dw == w && dh == h
+        assert_bytes_eq(decoded.view_of(), pixels.view_of())
+    }
+    // Fixed-point adaptive filtering on smooth gradient must match or beat Up-only Fast.
+    assert sizes[2] <= sizes[1]
+    assert sizes[3] <= sizes[2]
+}
+
+test "sixteen bit roundtrips are pixel exact" {
+    let w: u32 = 3
+    let h: u32 = 2
+    let samples = w.to_u64() * h.to_u64() * 4
+    let pixels = std.bytes.Bytes.with_capacity(samples * 2)
+    for idx in 0u64..samples {
+        let val = ((idx * 4321) % 65536).to_u16()
+        pixels.push_u16_be(val)
+    }
+    let bytes = test_encode(w, h, .Rgba, .Sixteen, pixels.view_of())?
+    let (decoded, _dw, _dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert_bytes_eq(decoded.view_of(), pixels.view_of())
+}
+
+test "stream writer roundtrip handles split rows" {
+    let w: u32 = 5
+    let h: u32 = 3
+    let pixels = test_pattern(w, h, 4)
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    let writer = Encoder.write_header(move enc)?
+    let sw = Writer.stream_writer_with_size(move writer, 7)?
+    let pview = pixels.view_of()
+    let pos: u64 = 0
+    let wr = try {
+        while (pos < pview.len()) {
+            let end = std.num.min(pos + 3, pview.len())
+            let wrote = StreamWriter.write(mut sw, pview[pos..end])?
+            assert wrote == (end - pos)
+            pos = end
+        }
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            StreamWriter.abort(move sw)
+            fail err
+        },
+    }
+    let writer2 = StreamWriter.finish(move sw)?
+    let bytes = Writer.finish(move writer2)?
+    let (decoded, _dw, _dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert_bytes_eq(decoded.view_of(), pview)
+}
+
+test "write image data rejects wrong length and stays usable" {
+    let enc = Encoder.new(2, 2)
+    Encoder.set_color(mut enc, .Rgb)
+    Encoder.set_depth(mut enc, .Eight)
+    let writer = Encoder.write_header(move enc)?
+    let short_buf = Vec.filled(11, 0u8)
+    let bad = try { Writer.write_image_data(mut writer, short_buf.view_of())? }
+    assert bad is .Err(.Parameter(_))
+    let good_buf = Vec.filled(12, 0u8)
+    let wr = try { Writer.write_image_data(mut writer, good_buf.view_of())? }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+    assert bytes.len() > 8
+}
+
+test "stream writer rejects short and overlong input" {
+    let enc1 = Encoder.new(2, 2)
+    Encoder.set_color(mut enc1, .Rgb)
+    Encoder.set_depth(mut enc1, .Eight)
+    let w1 = Encoder.write_header(move enc1)?
+    let sw1 = Writer.stream_writer_with_size(move w1, 8)?
+    let six = Vec.filled(6, 0u8)
+    let wr1 = try { StreamWriter.write(mut sw1, six.view_of())? }
+    match wr1 {
+        .Ok(_) => (),
+        .Err(err) => {
+            StreamWriter.abort(move sw1)
+            fail err
+        },
+    }
+    let r_short = try { StreamWriter.finish(move sw1)? }
+    match r_short {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Parameter(_),
+    }
+
+    let enc2 = Encoder.new(2, 2)
+    Encoder.set_color(mut enc2, .Rgb)
+    Encoder.set_depth(mut enc2, .Eight)
+    let w2 = Encoder.write_header(move enc2)?
+    let sw2 = Writer.stream_writer_with_size(move w2, 8)?
+    let thirteen = Vec.filled(13, 0u8)
+    let r_long = try { StreamWriter.write(mut sw2, thirteen.view_of())? }
+    assert r_long is .Err(.Parameter(_))
+    let r_poison = try { StreamWriter.finish(move sw2)? }
+    match r_poison {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Parameter(_),
+    }
+}
+
+test "output color type reflects transformations" {
+    let pixels = test_pattern(2, 1, 1)
+    let bytes = test_encode(2, 1, .Grayscale, .Eight, pixels.view_of())?
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let (ct, bd) = Reader.output_color_type(reader)
+    assert ct == .Grayscale && bd == .Eight
+}
+
+test "encoder rejects indexed colour and zero dimensions" {
+    let enc = Encoder.new(1, 1)
+    Encoder.set_color(mut enc, .Indexed)
+    Encoder.set_depth(mut enc, .Eight)
+    let r1 = try { Encoder.write_header(move enc)? }
+    match r1 {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+
+    let enc_z = Encoder.new(0, 4)
+    let r2 = try { Encoder.write_header(move enc_z)? }
+    match r2 {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+}
+
+test "writer status helpers and stream writer write_all work cleanly" {
+    let enc = Encoder.new(2, 2)
+    Encoder.set_color(mut enc, .Rgb)
+    Encoder.set_depth(mut enc, .Eight)
+    let w = Encoder.write_header(move enc)?
+    assert !Writer.is_poisoned(w)
+    assert Writer.bytes_written(w) > 0
+    let sw = Writer.stream_writer_with_size(move w, 5)?
+    let px = test_pattern(2, 2, 3)
+    let wr = try { StreamWriter.write_all(mut sw, px.view_of())? }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            StreamWriter.abort(move sw)
+            fail err
+        },
+    }
+    let w2 = StreamWriter.finish(move sw)?
+    assert !Writer.is_poisoned(w2)
+    let bytes = Writer.finish(move w2)?
+    let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert dw == 2 && dh == 2
+    assert_bytes_eq(decoded.view_of(), px.view_of())
+}
+
+test "encoder rejects dimensions above 2^31 - 1" {
+    let enc_w = Encoder.new(0x8000_0000u32, 1)
+    let rw = try { Encoder.write_header(move enc_w)? }
+    match rw {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+
+    let enc_h = Encoder.new(1, 0x8000_0000u32)
+    let rh = try { Encoder.write_header(move enc_h)? }
+    match rh {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+}
+
+test "stream writer roundtrips multi-block image incrementally" {
+    let w: u32 = 256
+    let h: u32 = 256
+    let len = w.to_u64() * h.to_u64() * 4
+    let pixels = test_noise(len, 42)
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_compression(mut enc, .Balanced)
+    let writer = Encoder.write_header(move enc)?
+    let sw = Writer.stream_writer_with_size(move writer, 4096)?
+    let pview = pixels.view_of()
+    let row_bytes = w.to_u64() * 4
+    let wr = try {
+        for y in 0u64..h.to_u64() {
+            let start = y * row_bytes
+            let _n = StreamWriter.write(mut sw, pview[start..(start + row_bytes)])?
+        }
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            StreamWriter.abort(move sw)
+            fail err
+        },
+    }
+    let w2 = StreamWriter.finish(move sw)?
+    let bytes = Writer.finish(move w2)?
+    let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert dw == w && dh == h
+    assert_bytes_eq(decoded.view_of(), pview)
+}
+
+test "stream writer rejects extreme row scratch width before allocating" {
+    let enc = Encoder.new(0x7FFF_FFFFu32, 1)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Sixteen)
+    let w = Encoder.write_header(move enc)?
+    let res = try { Writer.stream_writer_with_size(move w, 8192)? }
+    match res {
+        .Ok(sw_ok) => {
+            StreamWriter.abort(move sw_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Parameter(_),
+    }
+}

@@ -696,8 +696,8 @@ pub fn deflate(input: [u8], level: Compression) -> Vec<u8> {
     std.bytes.Bytes.into_vec(bw_finish_bytes(move w))
 }
 
-/// Compress `input` to an RFC 1950 zlib stream (CMF 0x78, FLEVEL per level, Adler-32 trailer).
-pub fn zlib_compress(input: [u8], level: Compression) -> Vec<u8> {
+/// Compute the two-byte RFC 1950 zlib header for `level`.
+priv fn zlib_header_bytes(level: Compression) -> (u8, u8) {
     let flevel: u8 = match level {
         .Stored => 0,
         .Fast => 0,
@@ -709,11 +709,124 @@ pub fn zlib_compress(input: [u8], level: Compression) -> Vec<u8> {
     while (((cmf.to_u16() << 8) | flg.to_u16()) % 31) != 0 {
         flg += 1
     }
+    (cmf, flg)
+}
+
+/// Clear LZ77 matcher tables so the next streamed block starts with no stale indices.
+priv fn clear_matcher(mut s: DeflateScratch) {
+    for i in 0u64..HASH_SIZE {
+        s.head[i] = 0u64
+    }
+    for i in 0u64..WINDOW {
+        s.prev[i] = 0u64
+    }
+}
+
+/// Compress `input` to an RFC 1950 zlib stream (CMF 0x78, FLEVEL per level, Adler-32 trailer).
+pub fn zlib_compress(input: [u8], level: Compression) -> Vec<u8> {
+    let (cmf, flg) = zlib_header_bytes(level)
     let w = bw_with_capacity(initial_deflate_cap(input.len(), level))
     bw_write(mut w, cmf.to_u32(), 8)
     bw_write(mut w, flg.to_u32(), 8)
     deflate_into(input, level, mut w)
     let out = bw_finish_bytes(move w)
     out.push_u32_be(adler32(input))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Streaming RFC 1950 zlib encoder that compresses input in bounded blocks
+/// (`<= BLOCK_INPUT` bytes) so callers never stage whole frames in memory.
+pub struct ZlibEncoder {
+    priv writer: BitWriter
+    priv scratch: DeflateScratch
+    priv level: Compression
+    priv params: SearchParams
+    priv pending: Vec<u8>
+    priv adler: u32
+}
+
+/// Start a new streaming zlib encoder writing the RFC 1950 header immediately.
+pub fn ZlibEncoder.new(level: Compression) -> ZlibEncoder {
+    let (cmf, flg) = zlib_header_bytes(level)
+    let w = bw_with_capacity(4096)
+    bw_write(mut w, cmf.to_u32(), 8)
+    bw_write(mut w, flg.to_u32(), 8)
+    let token_cap: u64 = if level == .Stored { 0 } else { BLOCK_INPUT }
+    ZlibEncoder {
+        writer: w,
+        scratch: deflate_scratch_new(token_cap),
+        level: level,
+        params: search_params(level),
+        pending: Vec.with_capacity(BLOCK_INPUT),
+        adler: 1u32,
+    }
+}
+
+priv fn zlib_encoder_flush_block(mut enc: ZlibEncoder, is_last: bool) {
+    let n = enc.pending.len()
+    if n == 0 && !is_last {
+        return
+    }
+    if n == 0 {
+        if enc.level == .Stored {
+            write_stored(mut enc.writer, enc.pending.view_of(), 0, 0, true)
+        } else {
+            bw_write(mut enc.writer, 1, 1)
+            bw_write(mut enc.writer, 1, 2)
+            bw_write(mut enc.writer, 0, 7)
+        }
+        return
+    }
+    if enc.level == .Stored {
+        write_stored(mut enc.writer, enc.pending.view_of(), 0, n, is_last)
+    } else {
+        tokenize_block(mut enc.scratch, enc.pending.view_of(), 0, n, enc.params)
+        emit_block(mut enc.writer, enc.pending.view_of(), 0, n, is_last, mut enc.scratch)
+        if !is_last {
+            clear_matcher(mut enc.scratch)
+        }
+    }
+    enc.pending.clear()
+}
+
+/// Feed bytes into the streaming zlib encoder, flushing independent non-final blocks
+/// whenever the bounded `BLOCK_INPUT` staging buffer fills.
+pub fn ZlibEncoder.push(mut enc: ZlibEncoder, data: [u8]) {
+    if data.len() == 0 {
+        return
+    }
+    enc.adler = adler32_update(enc.adler, data)
+    let pos: u64 = 0
+    let total = data.len()
+    while (pos < total) {
+        let space = BLOCK_INPUT - enc.pending.len()
+        let take = std.num.min(space, total - pos)
+        let prev_len = enc.pending.len()
+        enc.pending.resize_u8(prev_len + take, 0u8)
+        enc.pending.copy_from_slice(prev_len, data, pos, take)
+        pos += take
+        if enc.pending.len() == BLOCK_INPUT {
+            zlib_encoder_flush_block(mut enc, false)
+        }
+    }
+}
+
+/// Drain all whole compressed bytes produced so far, keeping any sub-byte bit accumulator.
+pub fn ZlibEncoder.take_bytes(mut enc: ZlibEncoder) -> Vec<u8> {
+    bw_flush_bytes(mut enc.writer)
+    if enc.writer.out.len() == 0 {
+        return Vec.new()
+    }
+    let taken = std.bytes.Bytes.new()
+    std.mem.swap(mut enc.writer.out, mut taken)
+    std.bytes.Bytes.into_vec(move taken)
+}
+
+/// Emit the final block, flush trailing bits, append the Adler-32 trailer, and return
+/// any remaining compressed bytes not already drained via `take_bytes`.
+pub fn ZlibEncoder.finish(move enc: ZlibEncoder) -> Vec<u8> {
+    zlib_encoder_flush_block(mut enc, true)
+    let out = bw_finish_bytes(move enc.writer)
+    out.push_u32_be(enc.adler)
     std.bytes.Bytes.into_vec(move out)
 }

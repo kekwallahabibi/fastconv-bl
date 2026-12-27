@@ -1,0 +1,224 @@
+namespace fc.png
+
+// Scanline filters (RFC 2083 section 6) and integer fixed-point per-row
+// entropy cost scoring (Candidate B: zero floats, zero heap allocations).
+
+/// PNG filter type code: None.
+pub const FILTER_NONE: u8 = 0
+/// PNG filter type code: Sub.
+pub const FILTER_SUB: u8 = 1
+/// PNG filter type code: Up.
+pub const FILTER_UP: u8 = 2
+/// PNG filter type code: Average.
+pub const FILTER_AVERAGE: u8 = 3
+/// PNG filter type code: Paeth.
+pub const FILTER_PAETH: u8 = 4
+
+/// All five scanline filters in the evaluation order used by adaptive presets.
+pub const FILTERS: [u8; 5] = [
+    FILTER_NONE,
+    FILTER_SUB,
+    FILTER_UP,
+    FILTER_AVERAGE,
+    FILTER_PAETH,
+]
+
+/// Isolated single-byte wrapping addition required by RFC 2083 modulo-256 filters.
+@overflow(wrap)
+priv fn wrap_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+/// Isolated single-byte wrapping subtraction required by RFC 2083 modulo-256 filters.
+@overflow(wrap)
+priv fn wrap_sub_u8(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+/// Floor average of two bytes without widening past `u8` (never overflows).
+priv fn average(left: u8, above: u8) -> u8 {
+    (left & above) + ((left ^ above) >> 1)
+}
+
+/// Absolute value of a small `i32` difference (range bounded by Paeth predictor).
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// The Paeth predictor (RFC 2083 section 6.6).
+pub fn paeth(left: u8, above: u8, upper_left: u8) -> u8 {
+    let l = left.to_i32()
+    let a = above.to_i32()
+    let ul = upper_left.to_i32()
+    let p = l + a - ul
+    let dl = abs_i32(p - l)
+    let da = abs_i32(p - a)
+    let dul = abs_i32(p - ul)
+    if dl <= da && dl <= dul {
+        left
+    } else if da <= dul {
+        above
+    } else {
+        upper_left
+    }
+}
+
+/// Reverse one PNG scanline filter in place with zero heap allocations.
+/// `prev` must be at least as long as `row` (all zeros for the first row),
+/// and `bpp` must be at least 1.
+pub fn unfilter_row(filter: u8, mut row: [u8], prev: [u8], bpp: u64) -> () fails { DecodingError } {
+    let len = row.len()
+    if prev.len() < len {
+        fail .Format("previous scanline is shorter than current row")
+    }
+    if bpp == 0 {
+        fail .Format("filter bytes per pixel must be nonzero")
+    }
+    match filter {
+        0 => (),
+        1 => {
+            let start = bpp
+            while (start < len) {
+                row[start] = wrap_add_u8(row[start], row[start - bpp])
+                start += 1
+            }
+        },
+        2 => {
+            for i in 0u64..len {
+                row[i] = wrap_add_u8(row[i], prev[i])
+            }
+        },
+        3 => {
+            let split = std.num.min(bpp, len)
+            for i in 0u64..split {
+                row[i] = wrap_add_u8(row[i], prev[i] >> 1)
+            }
+            let i = split
+            while (i < len) {
+                row[i] = wrap_add_u8(row[i], average(row[i - bpp], prev[i]))
+                i += 1
+            }
+        },
+        4 => {
+            let split = std.num.min(bpp, len)
+            for i in 0u64..split {
+                row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
+            }
+            let i = split
+            while (i < len) {
+                row[i] = wrap_add_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+                i += 1
+            }
+        },
+        _ => fail .Format("invalid scanline filter type"),
+    }
+}
+
+/// Apply one PNG scanline filter into a pre-sized output slice with zero heap allocations.
+/// Validates `prev.len() >= row.len()`, `out.len() >= row.len()`, and `bpp >= 1`.
+pub fn filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: [u8]) -> () fails { EncodingError } {
+    let len = row.len()
+    if prev.len() < len {
+        fail .Format("previous scanline is shorter than current row")
+    }
+    if out.len() < len {
+        fail .Format("filter output buffer is shorter than current row")
+    }
+    if bpp == 0 {
+        fail .Format("filter bytes per pixel must be nonzero")
+    }
+    let split = std.num.min(bpp, len)
+    match filter {
+        1 => {
+            for i in 0u64..split {
+                out[i] = row[i]
+            }
+            let i = split
+            while (i < len) {
+                out[i] = wrap_sub_u8(row[i], row[i - bpp])
+                i += 1
+            }
+        },
+        2 => {
+            for i in 0u64..len {
+                out[i] = wrap_sub_u8(row[i], prev[i])
+            }
+        },
+        3 => {
+            for i in 0u64..split {
+                out[i] = wrap_sub_u8(row[i], prev[i] >> 1)
+            }
+            let i = split
+            while (i < len) {
+                out[i] = wrap_sub_u8(row[i], average(row[i - bpp], prev[i]))
+                i += 1
+            }
+        },
+        4 => {
+            for i in 0u64..split {
+                out[i] = wrap_sub_u8(row[i], paeth(0, prev[i], 0))
+            }
+            let i = split
+            while (i < len) {
+                out[i] = wrap_sub_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+                i += 1
+            }
+        },
+        _ => {
+            for i in 0u64..len {
+                out[i] = row[i]
+            }
+        },
+    }
+}
+
+/// Fixed-point Q12 base-2 logarithm for positive integers (`x >= 1`), returning `floor(log2(x) * 4096)`.
+/// Uses 12 repeated Q16 squarings with zero floating-point operations and zero lookup tables.
+priv fn log2_q12(x: u64) -> u64 {
+    if x <= 1 {
+        return 0
+    }
+    let k = 63u64 - std.u64.leading_zeros(x)
+    // Exact fast path for powers of two (common in uniform/low-entropy rows).
+    if (x & (x - 1)) == 0 {
+        return k << 12
+    }
+    // Normalize mantissa into Q16 range [65536, 131071] representing [1.0, 2.0).
+    let y = if k >= 16 { x >> (k - 16) } else { x << (16 - k) }
+    let frac: u64 = 0
+    for _ in 0u64..12 {
+        y = (y * y) >> 16
+        frac = frac << 1
+        if y >= 131072 {
+            y = y >> 1
+            frac = frac | 1
+        }
+    }
+    (k << 12) | frac
+}
+
+/// Fixed-point Q12 total Shannon entropy cost for a filtered scanline (`N * H(bytes) * 4096`).
+/// Lower cost corresponds directly to lower byte entropy. Uses a caller-provided 256-bin histogram
+/// slice so adaptive filtering performs zero heap allocations per row.
+priv fn entropy_cost_q12(bytes: [u8], mut hist: [u64]) -> u64 {
+    let total = bytes.len()
+    if total <= 1 {
+        return 0
+    }
+    for i in 0u64..256 {
+        hist[i] = 0
+    }
+    for i in 0u64..total {
+        let bin = bytes[i].to_u64()
+        hist[bin] = hist[bin] + 1
+    }
+    let neg_sum: u64 = 0
+    for i in 0u64..256 {
+        let count = hist[i]
+        if count > 1 {
+            neg_sum = std.u64.saturating_add(neg_sum, std.u64.saturating_mul(count, log2_q12(count)))
+        }
+    }
+    let max_term = std.u64.saturating_mul(total, log2_q12(total))
+    std.u64.saturating_sub(max_term, neg_sum)
+}

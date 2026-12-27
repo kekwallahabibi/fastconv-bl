@@ -1,0 +1,796 @@
+namespace fc.png
+
+// APNG encode/decode roundtrips, validation, and Candidate B DecodeScratch
+// reuse allocation-budget verification.
+
+test "apng roundtrip preserves frame metadata" {
+    let w: u32 = 4
+    let h: u32 = 3
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 3)?
+    let writer = Encoder.write_header(move enc)?
+    let f1_px = test_solid_rgba(w, h, 1, 2, 3, 4)
+    let f2_px = test_solid_rgba(2, 2, 5, 6, 7, 8)
+    let wr = try {
+        Writer.set_frame_delay(mut writer, 1, 10)?
+        Writer.set_dispose_op(mut writer, .None)?
+        Writer.set_blend_op(mut writer, .Source)?
+        Writer.write_image_data(mut writer, f1_px.view_of())?
+        Writer.set_frame_dimension(mut writer, 2, 2)?
+        Writer.set_frame_position(mut writer, 1, 1)?
+        Writer.set_frame_delay(mut writer, 3, 100)?
+        Writer.set_dispose_op(mut writer, .Background)?
+        Writer.set_blend_op(mut writer, .Over)?
+        Writer.write_image_data(mut writer, f2_px.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let .Some(anim) = Info.animation_control(Reader.info(reader)) else {
+        assert false
+        return
+    }
+    assert anim.num_frames == 2 && anim.num_plays == 3
+    let .Some(first) = Info.frame_control(Reader.info(reader)) else {
+        assert false
+        return
+    }
+    assert first.width == w && first.height == h && first.x_offset == 0 && first.y_offset == 0
+    assert first.delay_num == 1 && first.delay_den == 10
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let fr1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    assert fr1.width == w && fr1.height == h && fr1.line_size == 16
+    assert_bytes_eq(buf.view_of(), f1_px.view_of())
+
+    let second = Reader.next_frame_info(mut reader)?
+    assert second.width == 2 && second.height == 2 && second.x_offset == 1 && second.y_offset == 1
+    assert second.delay_num == 3 && second.delay_den == 100
+    assert second.dispose_op == .Background && second.blend_op == .Over
+    let fr2 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    assert fr2.width == 2 && fr2.height == 2
+    assert_bytes_eq(buf.view_of()[0..16], f2_px.view_of())
+
+    let end_r = try { Reader.next_frame_info(mut reader)? }
+    assert end_r is .Err(.Parameter(_))
+    Reader.finish(mut reader)?
+}
+
+test "apng separate default image roundtrip" {
+    let w: u32 = 3
+    let h: u32 = 3
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 0)?
+    Encoder.set_sep_def_img(mut enc, true)?
+    let writer = Encoder.write_header(move enc)?
+    let def_px = test_solid_rgba(w, h, 9, 9, 9, 255)
+    let wr = try {
+        Writer.write_image_data(mut writer, def_px.view_of())?
+        for frame in 0u8..2 {
+            Writer.set_frame_delay(mut writer, 1, 25)?
+            let px = test_solid_rgba(w, h, frame, 0, 0, 255)
+            Writer.write_image_data(mut writer, px.view_of())?
+        }
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    assert Info.frame_control(Reader.info(reader)).is_none()
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let _f0 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    assert buf[0] == 9
+    for frame in 0u8..2 {
+        let ctrl = Reader.next_frame_info(mut reader)?
+        assert ctrl.delay_num == 1 && ctrl.delay_den == 25
+        let _fn = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+        assert buf[0] == frame
+    }
+    let end_r = try { Reader.next_frame_info(mut reader)? }
+    assert end_r is .Err(.Parameter(_))
+}
+
+test "apng frame dimension is validated" {
+    let enc = Encoder.new(2, 2)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let res = try {
+        let r1 = try { Writer.set_frame_dimension(mut writer, 3, 2)? }
+        assert r1 is .Err(.Parameter(_))
+        let r2 = try { Writer.set_frame_position(mut writer, 2, 0)? }
+        assert r2 is .Err(.Parameter(_))
+        Writer.set_frame_dimension(mut writer, 1, 1)?
+        let px1 = test_solid_rgba(1, 1, 0, 0, 0, 0)
+        let r3 = try { Writer.write_image_data(mut writer, px1.view_of())? }
+        assert r3 is .Err(.Parameter(_))
+        Writer.set_frame_dimension(mut writer, 2, 2)?
+        let px2 = test_solid_rgba(2, 2, 0, 0, 0, 0)
+        Writer.write_image_data(mut writer, px2.view_of())?
+        Writer.set_frame_dimension(mut writer, 1, 1)?
+        Writer.set_frame_position(mut writer, 1, 1)?
+        Writer.write_image_data(mut writer, px1.view_of())?
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+    assert bytes.len() > 0
+}
+
+test "duplicate fctl before image data is rejected" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(1)
+    anim.push_u32_be(0)
+    let ctrl = std.bytes.Bytes.with_capacity(26)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_byte(0)
+    ctrl.push_byte(0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim.view_of())
+    out.push_bytes(actl.view_of())
+    let fctl0 = test_chunk(KIND_FCTL, ctrl.view_of())
+    out.push_bytes(fctl0.view_of())
+    ctrl.put_u32_be(0, 1u32)
+    let fctl1 = test_chunk(KIND_FCTL, ctrl.view_of())
+    out.push_bytes(fctl1.view_of())
+    let filt: [u8; 5] = [0, 0, 0, 0, 0]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = try { Decoder.read_info(Decoder.new(bytes.view_of()))? }
+    assert r is .Err(.Format(_))
+}
+
+test "truncated animation errors instead of ending silently" {
+    let w: u32 = 2
+    let h: u32 = 2
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, std.u32.MAX, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let p1 = test_solid_rgba(w, h, 1, 2, 3, 4)
+    let p2 = test_solid_rgba(w, h, 5, 6, 7, 8)
+    let wr = try {
+        Writer.write_image_data(mut writer, p1.view_of())?
+        Writer.write_image_data(mut writer, p2.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    // Patch acTL num_frames at fixed offset 41..45 to claim 3 frames, recompute CRC at 49..53.
+    bytes[41] = 0
+    bytes[42] = 0
+    bytes[43] = 0
+    bytes[44] = 3
+    let crc = fc.deflate.crc32(bytes.view_of()[37..49])
+    bytes[49] = ((crc >> 24) & 0xFF).to_u8()
+    bytes[50] = ((crc >> 16) & 0xFF).to_u8()
+    bytes[51] = ((crc >> 8) & 0xFF).to_u8()
+    bytes[52] = (crc & 0xFF).to_u8()
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let _f1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let _c2 = Reader.next_frame_info(mut reader)?
+    let _f2 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let err_r = try { Reader.next_frame_info(mut reader)? }
+    assert err_r is .Err(.Format(_))
+}
+
+test "malformed actl is ignored like the replaced png crate" {
+    let anim: [u8; 8] = [0; 8]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 2, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim)
+    out.push_bytes(actl.view_of())
+    let filt: [u8; 4] = [0, 1, 2, 3]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    assert Info.animation_control(Reader.info(reader)).is_none()
+    let buf: [u8; 3] = [0; 3]
+    let _f = Reader.next_frame(mut reader, mut buf)?
+    let want: [u8; 3] = [1, 2, 3]
+    assert_bytes_eq(buf, want)
+}
+
+test "ancillary chunks between frames are skipped" {
+    let w: u32 = 2
+    let h: u32 = 2
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let p1 = test_solid_rgba(w, h, 1, 2, 3, 4)
+    let p2 = test_solid_rgba(w, h, 5, 6, 7, 8)
+    let wr = try {
+        Writer.write_image_data(mut writer, p1.view_of())?
+        Writer.write_image_data(mut writer, p2.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    let kind_text: [u8; 4] = [0x74, 0x45, 0x58, 0x74]
+    let text = test_chunk(kind_text, b"key\0value")
+    let .Some(s1) = test_splice_after(bytes.view_of(), KIND_IDAT, 0, text.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(s2) = test_splice_after(s1.view_of(), KIND_FCTL, 1, text.view_of()) else {
+        assert false
+        return
+    }
+    let reader = Decoder.read_info(Decoder.new(s2.view_of()))?
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let _f1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let _c2 = Reader.next_frame_info(mut reader)?
+    let _f2 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    assert_bytes_eq(buf.view_of(), p2.view_of())
+}
+
+test "default image fctl must match the canvas" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(1)
+    anim.push_u32_be(0)
+    let ctrl = std.bytes.Bytes.with_capacity(26)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_byte(0)
+    ctrl.push_byte(0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(2, 2, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim.view_of())
+    out.push_bytes(actl.view_of())
+    let fctl = test_chunk(KIND_FCTL, ctrl.view_of())
+    out.push_bytes(fctl.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = try { Decoder.read_info(Decoder.new(bytes.view_of()))? }
+    assert r is .Err(.Format(_))
+}
+
+test "encoder enforces declared frame counts and rejects empty finish" {
+    let enc1 = Encoder.new(2, 2)
+    Encoder.set_color(mut enc1, .Rgba)
+    Encoder.set_depth(mut enc1, .Eight)
+    Encoder.set_animated(mut enc1, 1, 0)?
+    let w1 = Encoder.write_header(move enc1)?
+    let px = test_solid_rgba(2, 2, 0, 0, 0, 0)
+    let wr1 = try { Writer.write_image_data(mut w1, px.view_of())? }
+    match wr1 {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move w1)
+            fail err
+        },
+    }
+    let over = try { Writer.write_image_data(mut w1, px.view_of())? }
+    assert over is .Err(.Parameter(_))
+    let _b1 = Writer.finish(move w1)?
+
+    let enc2 = Encoder.new(1, 1)
+    Encoder.set_color(mut enc2, .Rgba)
+    Encoder.set_depth(mut enc2, .Eight)
+    Encoder.set_animated(mut enc2, 2, 0)?
+    let w2 = Encoder.write_header(move enc2)?
+    let px1 = test_solid_rgba(1, 1, 0, 0, 0, 0)
+    let wr2 = try { Writer.write_image_data(mut w2, px1.view_of())? }
+    match wr2 {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move w2)
+            fail err
+        },
+    }
+    let under = try { Writer.finish(move w2)? }
+    assert under is .Err(.Parameter(_))
+
+    let enc3 = Encoder.new(1, 1)
+    Encoder.set_color(mut enc3, .Rgba)
+    Encoder.set_depth(mut enc3, .Eight)
+    let w3 = Encoder.write_header(move enc3)?
+    let empty = try { Writer.finish(move w3)? }
+    assert empty is .Err(.Parameter(_))
+
+    let enc4 = Encoder.new(1, 1)
+    let bad_plays = try { Encoder.set_animated(mut enc4, 2, 0x8000_0000)? }
+    assert bad_plays is .Err(.Parameter(_))
+    let bad_frames = try { Encoder.set_animated(mut enc4, 0x8000_0000, 0)? }
+    assert bad_frames is .Err(.Parameter(_))
+    Encoder.set_animated(mut enc4, 2, 1)?
+    let bad_sep = Encoder.new(1, 1)
+    let sep_err = try { Encoder.set_sep_def_img(mut bad_sep, true)? }
+    assert sep_err is .Err(.Parameter(_))
+}
+
+test "frame data is collected across ancillary chunks" {
+    let w: u32 = 128
+    let h: u32 = 128
+    let len = w.to_u64() * h.to_u64() * 4
+    let first = test_noise(len, 1)
+    let second = test_noise(len, 2)
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let wr = try {
+        Writer.write_image_data(mut writer, first.view_of())?
+        Writer.write_image_data(mut writer, second.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    let kind_text: [u8; 4] = [0x74, 0x45, 0x58, 0x74]
+    let text = test_chunk(kind_text, b"key\0value")
+    let .Some(spliced) = test_splice_after(bytes.view_of(), KIND_FDAT, 0, text.view_of()) else {
+        assert false
+        return
+    }
+    let reader = Decoder.read_info(Decoder.new(spliced.view_of()))?
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let _f1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let _c2 = Reader.next_frame_info(mut reader)?
+    let _f2 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    assert_bytes_eq(buf.view_of(), second.view_of())
+}
+
+test "apng decode scratch is reused across frames with bounded alloc delta" {
+    let w: u32 = 32
+    let h: u32 = 32
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 4, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let f0 = test_solid_rgba(w, h, 10, 20, 30, 255)
+    let f1 = test_solid_rgba(w, h, 40, 50, 60, 255)
+    let f2 = test_solid_rgba(w, h, 70, 80, 90, 255)
+    let f3 = test_solid_rgba(w, h, 100, 110, 120, 255)
+    let wr = try {
+        Writer.write_image_data(mut writer, f0.view_of())?
+        Writer.write_image_data(mut writer, f1.view_of())?
+        Writer.write_image_data(mut writer, f2.view_of())?
+        Writer.write_image_data(mut writer, f3.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let a0 = std.perf.heap_allocs()
+    let _r0 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let d0 = std.perf.heap_allocs() - a0
+
+    let _c1 = Reader.next_frame_info(mut reader)?
+    let a1 = std.perf.heap_allocs()
+    let _r1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let d1 = std.perf.heap_allocs() - a1
+
+    let _c2 = Reader.next_frame_info(mut reader)?
+    let a2 = std.perf.heap_allocs()
+    let _r2 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let d2 = std.perf.heap_allocs() - a2
+
+    let _c3 = Reader.next_frame_info(mut reader)?
+    let a3 = std.perf.heap_allocs()
+    let _r3 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let d3 = std.perf.heap_allocs() - a3
+
+    // Frame 0 allocates DecodeScratch buffers (prev_row, curr_row, compressed);
+    // subsequent same-size frames reuse them via clear/truncate so alloc delta drops strictly.
+    assert d1 < d0
+    assert d2 == d1
+    assert d3 == d1
+    assert_bytes_eq(buf.view_of(), f3.view_of())
+}
+
+test "multi fdat split by ancillary chunk still errors on truncated animation" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(3)
+    anim.push_u32_be(0)
+
+    let ctrl0 = std.bytes.Bytes.with_capacity(26)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u16_be(1)
+    ctrl0.push_u16_be(10)
+    ctrl0.push_byte(0)
+    ctrl0.push_byte(0)
+
+    let ctrl1 = std.bytes.Bytes.with_capacity(26)
+    ctrl1.push_u32_be(1)
+    ctrl1.push_u32_be(1)
+    ctrl1.push_u32_be(1)
+    ctrl1.push_u32_be(0)
+    ctrl1.push_u32_be(0)
+    ctrl1.push_u16_be(1)
+    ctrl1.push_u16_be(10)
+    ctrl1.push_byte(0)
+    ctrl1.push_byte(0)
+
+    let filt: [u8; 5] = [0, 10, 20, 30, 255]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let cview = comp.view_of()
+    let split = cview.len() / 2
+
+    let fdat0 = std.bytes.Bytes.with_capacity(4 + split)
+    fdat0.push_u32_be(2)
+    fdat0.push_bytes(cview[0..split])
+    let fdat1 = std.bytes.Bytes.with_capacity(4 + (cview.len() - split))
+    fdat1.push_u32_be(3)
+    fdat1.push_bytes(cview[split..cview.len()])
+
+    let kind_text: [u8; 4] = [0x74, 0x45, 0x58, 0x74]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim.view_of())
+    out.push_bytes(actl.view_of())
+    let fc0 = test_chunk(KIND_FCTL, ctrl0.view_of())
+    out.push_bytes(fc0.view_of())
+    let idat = test_chunk(KIND_IDAT, cview)
+    out.push_bytes(idat.view_of())
+    let fc1 = test_chunk(KIND_FCTL, ctrl1.view_of())
+    out.push_bytes(fc1.view_of())
+    let fd0 = test_chunk(KIND_FDAT, fdat0.view_of())
+    out.push_bytes(fd0.view_of())
+    let txt = test_chunk(kind_text, b"k\0v")
+    out.push_bytes(txt.view_of())
+    let fd1 = test_chunk(KIND_FDAT, fdat1.view_of())
+    out.push_bytes(fd1.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf: [u8; 4] = [0; 4]
+    let _f0 = Reader.next_frame(mut reader, mut buf)?
+    let _c1 = Reader.next_frame_info(mut reader)?
+    let err_r = try { Reader.next_frame_info(mut reader)? }
+    assert err_r is .Err(.Format(_))
+}
+
+test "fdat bad crc and bad sequence are rejected even when lenient" {
+    let enc = Encoder.new(2, 2)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, 2, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let f1 = test_solid_rgba(2, 2, 1, 2, 3, 4)
+    let f2 = test_solid_rgba(2, 2, 5, 6, 7, 8)
+    let wr = try {
+        Writer.write_image_data(mut writer, f1.view_of())?
+        Writer.write_image_data(mut writer, f2.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let bytes = Writer.finish(move writer)?
+    let .Some(crc_pos) = test_crc_offset(bytes.view_of(), KIND_FDAT) else {
+        assert false
+        return
+    }
+    let corrupt = bytes.clone()
+    corrupt[crc_pos] = corrupt[crc_pos] ^ 0xFF
+    let reader = Decoder.read_info(Decoder.new(corrupt.view_of()))?
+    let buf = Vec.filled(16, 0u8)
+    let _f1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    let _c2 = Reader.next_frame_info(mut reader)?
+    let res = try { Reader.next_frame(mut reader, mut buf.view_of_mut())? }
+    assert res is .Err(.Format(_))
+
+    // Bad fcTL sequence number.
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(1)
+    anim.push_u32_be(0)
+    let ctrl = std.bytes.Bytes.with_capacity(26)
+    ctrl.push_u32_be(9)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_byte(0)
+    ctrl.push_byte(0)
+    let bad_seq = test_build_png(
+        1,
+        1,
+        8,
+        6,
+        0,
+        [test_chunk(KIND_ACTL, anim.view_of()), test_chunk(KIND_FCTL, ctrl.view_of())],
+        [0u8, 0u8, 0u8, 0u8, 0u8],
+    )
+    let seq_res = try { Decoder.read_info(Decoder.new(bad_seq.view_of()))? }
+    assert seq_res is .Err(.Format(_))
+
+    // fcTL rectangle overflow (x_offset + width wraps u32).
+    ctrl.put_u32_be(0, 0u32)
+    ctrl.put_u32_be(12, std.u32.MAX)
+    let ovf = test_build_png(
+        1,
+        1,
+        8,
+        6,
+        0,
+        [test_chunk(KIND_ACTL, anim.view_of()), test_chunk(KIND_FCTL, ctrl.view_of())],
+        [0u8, 0u8, 0u8, 0u8, 0u8],
+    )
+    let ovf_res = try { Decoder.read_info(Decoder.new(ovf.view_of()))? }
+    assert ovf_res is .Err(.Format(_))
+}
+
+test "actl and fctl bad crc are lenient by default and strict on request" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(1)
+    anim.push_u32_be(0)
+    let ctrl = std.bytes.Bytes.with_capacity(26)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(1)
+    ctrl.push_u32_be(0)
+    ctrl.push_u32_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_u16_be(0)
+    ctrl.push_byte(0)
+    ctrl.push_byte(0)
+    let png = test_build_png(
+        1,
+        1,
+        8,
+        6,
+        0,
+        [test_chunk(KIND_ACTL, anim.view_of()), test_chunk(KIND_FCTL, ctrl.view_of())],
+        [0u8, 1u8, 2u8, 3u8, 4u8],
+    )
+
+    let bad_actl = png.clone()
+    let .Some(ac_crc) = test_crc_offset(bad_actl.view_of(), KIND_ACTL) else {
+        assert false
+        return
+    }
+    bad_actl[ac_crc] = bad_actl[ac_crc] ^ 0xFF
+    let r_len = Decoder.read_info(Decoder.new(bad_actl.view_of()))?
+    assert Info.animation_control(Reader.info(r_len)).is_none()
+    let strict = DecodeOptions.default()
+    DecodeOptions.set_skip_ancillary_crc_failures(mut strict, false)
+    let r_str = try { Decoder.read_info(Decoder.new_with_options(bad_actl.view_of(), strict))? }
+    assert r_str is .Err(.CrcMismatch { .. })
+
+    let bad_fctl = png.clone()
+    let .Some(fc_crc) = test_crc_offset(bad_fctl.view_of(), KIND_FCTL) else {
+        assert false
+        return
+    }
+    bad_fctl[fc_crc] = bad_fctl[fc_crc] ^ 0xFF
+    let rf_len = Decoder.read_info(Decoder.new(bad_fctl.view_of()))?
+    assert Info.frame_control(Reader.info(rf_len)).is_none()
+    let rf_str = try { Decoder.read_info(Decoder.new_with_options(bad_fctl.view_of(), strict))? }
+    assert rf_str is .Err(.CrcMismatch { .. })
+}
+
+test "orphan fdat is rejected by next_frame_info and finish" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(2)
+    anim.push_u32_be(0)
+    let ctrl0 = std.bytes.Bytes.with_capacity(26)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u16_be(1)
+    ctrl0.push_u16_be(10)
+    ctrl0.push_byte(0)
+    ctrl0.push_byte(0)
+
+    let filt: [u8; 5] = [0, 1, 2, 3, 255]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let fdat = std.bytes.Bytes.with_capacity(4 + comp.len())
+    fdat.push_u32_be(1)
+    fdat.push_bytes(comp.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim.view_of())
+    out.push_bytes(actl.view_of())
+    let fc0 = test_chunk(KIND_FCTL, ctrl0.view_of())
+    out.push_bytes(fc0.view_of())
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let orphan = test_chunk(KIND_FDAT, fdat.view_of())
+    out.push_bytes(orphan.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+
+    let r1 = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf: [u8; 4] = [0; 4]
+    let _f0 = Reader.next_frame(mut r1, mut buf)?
+    let e_info = try { Reader.next_frame_info(mut r1)? }
+    assert e_info is .Err(.Format(_))
+    let e_fin1 = try { Reader.finish(mut r1)? }
+    assert e_fin1 is .Err(.Format(_))
+
+    let r2 = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let _f0b = Reader.next_frame(mut r2, mut buf)?
+    let e_fin2 = try { Reader.finish(mut r2)? }
+    assert e_fin2 is .Err(.Format(_))
+}
+
+test "finish validates declared frame count and allows skipping valid frames" {
+    let w: u32 = 2
+    let h: u32 = 2
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, std.u32.MAX, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let p1 = test_solid_rgba(w, h, 1, 2, 3, 4)
+    let p2 = test_solid_rgba(w, h, 5, 6, 7, 8)
+    let wr = try {
+        Writer.write_image_data(mut writer, p1.view_of())?
+        Writer.write_image_data(mut writer, p2.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let valid_bytes = Writer.finish(move writer)?
+
+    // Valid animation patched to 2 frames finishes cleanly when skipping both frames or frame 2.
+    valid_bytes[41] = 0
+    valid_bytes[42] = 0
+    valid_bytes[43] = 0
+    valid_bytes[44] = 2
+    let crc2 = fc.deflate.crc32(valid_bytes.view_of()[37..49])
+    valid_bytes[49] = ((crc2 >> 24) & 0xFF).to_u8()
+    valid_bytes[50] = ((crc2 >> 16) & 0xFF).to_u8()
+    valid_bytes[51] = ((crc2 >> 8) & 0xFF).to_u8()
+    valid_bytes[52] = (crc2 & 0xFF).to_u8()
+
+    let r_skip_all = Decoder.read_info(Decoder.new(valid_bytes.view_of()))?
+    Reader.finish(mut r_skip_all)?
+
+    let r_skip_second = Decoder.read_info(Decoder.new(valid_bytes.view_of()))?
+    let buf = Vec.filled(16, 0u8)
+    let _f1 = Reader.next_frame(mut r_skip_second, mut buf.view_of_mut())?
+    Reader.finish(mut r_skip_second)?
+
+    // Patch acTL to claim 3 frames while only 2 exist: finish and post-next_frame_info finish fail.
+    let trunc_bytes = valid_bytes.clone()
+    trunc_bytes[44] = 3
+    let crc3 = fc.deflate.crc32(trunc_bytes.view_of()[37..49])
+    trunc_bytes[49] = ((crc3 >> 24) & 0xFF).to_u8()
+    trunc_bytes[50] = ((crc3 >> 16) & 0xFF).to_u8()
+    trunc_bytes[51] = ((crc3 >> 8) & 0xFF).to_u8()
+    trunc_bytes[52] = (crc3 & 0xFF).to_u8()
+
+    let r_trunc1 = Decoder.read_info(Decoder.new(trunc_bytes.view_of()))?
+    let _t1 = Reader.next_frame(mut r_trunc1, mut buf.view_of_mut())?
+    let _tc2 = Reader.next_frame_info(mut r_trunc1)?
+    let _t2 = Reader.next_frame(mut r_trunc1, mut buf.view_of_mut())?
+    let e_fin_trunc = try { Reader.finish(mut r_trunc1)? }
+    assert e_fin_trunc is .Err(.Format(_))
+
+    let r_trunc2 = Decoder.read_info(Decoder.new(trunc_bytes.view_of()))?
+    let _u1 = Reader.next_frame(mut r_trunc2, mut buf.view_of_mut())?
+    let _uc2 = Reader.next_frame_info(mut r_trunc2)?
+    let _u2 = Reader.next_frame(mut r_trunc2, mut buf.view_of_mut())?
+    let e_info_trunc = try { Reader.next_frame_info(mut r_trunc2)? }
+    assert e_info_trunc is .Err(.Format(_))
+    // Fatal truncated error stays latched on subsequent finish().
+    let e_fin_latched = try { Reader.finish(mut r_trunc2)? }
+    assert e_fin_latched is .Err(.Format(_))
+}
