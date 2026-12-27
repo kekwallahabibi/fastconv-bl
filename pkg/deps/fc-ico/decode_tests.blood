@@ -330,9 +330,9 @@ test "rejects apng payload in both validate and decode" {
     let entry = test_first_entry(container.view_of())?
     assert entry.is_png()
     let v_res = try { entry.validate()? }
-    assert v_res.is_err()
+    test_assert_err_format(v_res, "animated PNG (APNG) is not supported inside ICO entries")
     let d_res = try { entry.decode()? }
-    assert d_res.is_err()
+    test_assert_err_format(d_res, "animated PNG (APNG) is not supported inside ICO entries")
 }
 
 test "validate matches decode admission" {
@@ -344,7 +344,19 @@ test "validate matches decode admission" {
     let bad_entry = test_first_entry(test_single_entry_container(2u8, 1u8, 1u16, 32u16, bad_payload.view_of()).view_of())?
     let bad_v = try { bad_entry.validate()? }
     let bad_d = try { bad_entry.decode()? }
-    assert bad_v.is_err() && bad_d.is_err()
+    test_assert_err_format(bad_v, "truncated ICO BMP AND mask")
+    test_assert_err_format(bad_d, "truncated ICO BMP AND mask")
+
+    let oob_buf = std.bytes.Bytes.from_vec(move test_dib_header(1, 2, 8u16, 1u32))
+    oob_buf.push_bytes([0u8, 0u8, 0u8, 0u8])
+    oob_buf.push_bytes(test_pack_8bpp([5]).view_of())
+    oob_buf.push_bytes(test_pack_mask([false]).view_of())
+    let oob_payload = std.bytes.Bytes.into_vec(move oob_buf)
+    let oob_entry = test_first_entry(test_single_entry_container(1u8, 1u8, 1u16, 32u16, oob_payload.view_of()).view_of())?
+    let oob_v = try { oob_entry.validate()? }
+    let oob_d = try { oob_entry.decode()? }
+    test_assert_err_format(oob_v, "ICO BMP palette index 5 is out of range (1 entries)")
+    test_assert_err_format(oob_d, "ICO BMP palette index 5 is out of range (1 entries)")
 
     let good_payload = test_dib(
         1u32,

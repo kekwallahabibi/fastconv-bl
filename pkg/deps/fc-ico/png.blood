@@ -58,7 +58,9 @@ priv fn PngLayout.from_reader(reader: fc.png.Reader, width: u32, height: u32) ->
 /// Open an embedded PNG reader with normalized 8-bit output, capped memory, APNG
 /// rejection, and strict IHDR dimension matching against the directory entry.
 priv fn png_open_and_check(data: [u8], width: u32, height: u32) -> fc.png.Reader fails { Error } {
-    let decoder = fc.png.Decoder.new(data)
+    let options = fc.png.DecodeOptions.default()
+    fc.png.DecodeOptions.set_skip_ancillary_crc_failures(mut options, false)
+    let decoder = fc.png.Decoder.new_with_options(data, options)
     fc.png.Decoder.set_transformations(mut decoder, fc.png.Transformations.normalize_to_color8())
     fc.png.Decoder.set_limits(mut decoder, fc.png.Limits { bytes: MAX_RESOURCE_BYTES })
     let reader = fc.png.Decoder.read_info(move decoder) catch {

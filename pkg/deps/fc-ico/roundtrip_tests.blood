@@ -119,6 +119,51 @@ test "cursor hotspot roundtrips" {
     assert std.bytes.load_u16_le(bytes.view_of(), 6u64 + 6u64) == 9
     let decoded = pe.decode()?
     assert decoded.width() == 16 && decoded.height() == 16
+    assert decoded.cursor_hotspot() == .Some((7u16, 9u16))
+
+    // PNG-backed CUR entries also preserve cursor_hotspot across roundtrips.
+    let png_img = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Semitransparent))
+    png_img.set_cursor_hotspot(.Some((3u16, 11u16)))
+    let png_entry = IconDirEntry.encode(png_img)?
+    assert png_entry.is_png()
+    let png_dir = IconDir.new(.Cursor)
+    png_dir.add_entry(move png_entry)
+    let png_parsed = IconDir.read(png_dir.write()?.view_of())?
+    let .Some(ppe) = png_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    let png_dec = ppe.decode()?
+    assert png_dec.cursor_hotspot() == .Some((3u16, 11u16))
+
+    // Adding an icon without explicit hotspot to a CUR directory uses in-bounds (0, 0), not (1, 32).
+    let no_hs = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Opaque))
+    let no_hs_entry = IconDirEntry.encode(no_hs)?
+    let cur_default = IconDir.new(.Cursor)
+    cur_default.add_entry(move no_hs_entry)
+    let cur_default_bytes = cur_default.write()?
+    let cur_default_parsed = IconDir.read(cur_default_bytes.view_of())?
+    let .Some(def_e) = cur_default_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert def_e.planes_or_hotspot_x() == 0
+    assert def_e.bits_per_pixel() == 0
+    let def_dec = def_e.decode()?
+    assert def_dec.cursor_hotspot() == .Some((0u16, 0u16))
+
+    // Decoding an ICO entry never interprets planes/bpp as a cursor hotspot.
+    let ico_img = IconImage.from_rgba_data(16u32, 16u32, test_pattern(16u32, 16u32, .Opaque))
+    ico_img.set_cursor_hotspot(.Some((7u16, 9u16)))
+    let ico_entry = IconDirEntry.encode(ico_img)?
+    let ico_dir = IconDir.new(.Icon)
+    ico_dir.add_entry(move ico_entry)
+    let ico_parsed = IconDir.read(ico_dir.write()?.view_of())?
+    let .Some(ie) = ico_parsed.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert ie.decode()?.cursor_hotspot().is_none()
 }
 
 test "empty directory parses and roundtrips" {
@@ -131,13 +176,20 @@ test "empty directory parses and roundtrips" {
 }
 
 test "large icons encode as png and stay compact" {
-    let pixels: Vec<u8> = Vec.filled(256u64 * 256u64 * 4u64, 7u8)
+    // Opaque alpha (255) isolates the size-based PNG selection predicate.
+    let pixels: Vec<u8> = Vec.filled(256u64 * 256u64 * 4u64, 255u8)
     let image = IconImage.from_rgba_data(256u32, 256u32, move pixels)
     let entry = IconDirEntry.encode(image)?
     assert entry.is_png()
     assert entry.data().len() < 4096
     let decoded = entry.decode()?
     test_assert_bytes_eq(decoded.rgba_data(), image.rgba_data())
+}
+
+test "small non-binary alpha icon encodes as png" {
+    let pixels: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 7u8)
+    let entry = IconDirEntry.encode(IconImage.from_rgba_data(16u32, 16u32, move pixels))?
+    assert entry.is_png()
 }
 
 test "small opaque icon encodes as 32bpp bmp" {

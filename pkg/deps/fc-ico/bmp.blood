@@ -279,9 +279,27 @@ priv fn sample_palette_index(data: [u8], xor_row_start: u64, bits: IndexedBits, 
     }
 }
 
-/// Validate a BMP DIB entry payload without decoding pixels.
+/// Validate a BMP DIB entry payload without decoding pixels, including
+/// out-of-range palette index checks for indexed DIBs.
 priv fn dib_validate(data: [u8], entry_width: u32, entry_height: u32) -> () fails { Error } {
-    let _layout = parse_dib_layout(data, entry_width, entry_height)?
+    let layout = parse_dib_layout(data, entry_width, entry_height)?
+    match layout.kind {
+        .Indexed(bits) => {
+            let palette_count = layout.palette_entries.to_u64()
+            let width = layout.width.to_u64()
+            let height = layout.height.to_u64()
+            for y in 0u64..height {
+                let xor_row = layout.xor_row_start(y)
+                for x in 0u64..width {
+                    let idx = sample_palette_index(data, xor_row, bits, x)
+                    if idx >= palette_count {
+                        fail err_format("ICO BMP palette index ${idx} is out of range (${palette_count} entries)")
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
 }
 
 /// Decode a validated BMP DIB entry payload (no `BITMAPFILEHEADER`) into RGBA pixels.

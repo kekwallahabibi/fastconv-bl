@@ -118,6 +118,26 @@ priv fn test_dib_header(width: i32, stored_height: i32, bpp: u16, clr_used: u32)
     test_dib_header_full(width, stored_height, 1u16, bpp, 0u32, clr_used)
 }
 
+/// Assert `result` is `Err(.Format(message))` matching `expected` exactly.
+priv fn test_assert_err_format<T>(result: Result<T, Error>, expected: str) {
+    match result {
+        .Err(.Format(message)) => {
+            if message != expected {
+                assert message == expected
+            }
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+/// Assert `result` is `Err(.Format(message))` containing `needle`.
+priv fn test_assert_err_contains<T>(result: Result<T, Error>, needle: str) {
+    match result {
+        .Err(.Format(message)) => assert message.contains(needle),
+        .Ok(_) => assert false,
+    }
+}
+
 /// Build a complete BMP DIB payload with bottom-up XOR and mask rows.
 /// An empty `mask_rows` stores `biHeight == height`.
 priv fn test_dib(

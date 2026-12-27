@@ -8,7 +8,7 @@ namespace fc.ico
 // `IconDirEntry.validate` and `IconDirEntry.decode` share the exact same
 // `DibLayout` and `PngLayout` validation paths.
 
-/// Largest ICO/CUR container `IconDir.read` accepts: 32 MiB.
+/// Largest ICO/CUR container `IconDir.read` and `IconDir.write` accept: 32 MiB.
 pub const MAX_RESOURCE_BYTES: u64 = 33554432
 
 /// Eight-byte signature marking a directory entry payload as PNG.
@@ -404,6 +404,7 @@ priv fn WritePlan.build(dir: IconDir) -> WritePlan fails { Error } {
     if cursor > MAX_U32_U64 {
         fail err_format("ICO container size exceeds u32")
     }
+    validate_container_len(cursor)?
     WritePlan {
         type_code: type_code,
         count: entry_count.to_u16(),
@@ -506,8 +507,9 @@ priv fn has_nonbinary_alpha(rgba: [u8]) -> bool {
     false
 }
 
-/// One `ICONDIRENTRY` record together with its raw payload bytes.
+/// One `ICONDIRENTRY` record together with its raw payload bytes and owning resource type.
 pub struct IconDirEntry {
+    priv resource_type: ResourceType
     priv width: u8
     priv height: u8
     priv color_count: u8
@@ -519,6 +521,10 @@ pub struct IconDirEntry {
 
 /// Encode `icon` as a directory entry: PNG for images larger than `64x64` or with
 /// non-binary alpha, and a 32-bpp BMP DIB (XOR bitmap plus AND mask) otherwise.
+///
+/// Images with an explicit `cursor_hotspot` are tagged as `.Cursor` entries with
+/// those coordinates; images without one carry ICO metadata `(1, 32)` and default
+/// to an in-bounds `(0, 0)` hotspot if added to a `.Cursor` directory.
 pub fn IconDirEntry.encode(icon: IconImage) -> IconDirEntry fails { Error } {
     let spec = validate_encode_input(icon)?
     let area = spec.width.to_u64() * spec.height.to_u64()
@@ -527,7 +533,12 @@ pub fn IconDirEntry.encode(icon: IconImage) -> IconDirEntry fails { Error } {
     } else {
         dib_encode(spec.width.to_u64(), spec.height.to_u64(), icon.rgba_data.view_of())?
     }
+    let resource_type: ResourceType = match icon.cursor_hotspot {
+        .Some(_) => .Cursor,
+        .None => .Icon,
+    }
     IconDirEntry {
+        resource_type: resource_type,
         width: spec.width_byte,
         height: spec.height_byte,
         color_count: 0u8,
@@ -590,16 +601,21 @@ pub fn IconDirEntry.validate(entry: IconDirEntry) -> () fails { Error } {
     }
 }
 
-/// Decode the entry payload into an RGBA image.
+/// Decode the entry payload into an RGBA image, restoring `cursor_hotspot` for
+/// `.Cursor` entries across both PNG and BMP payloads.
 pub fn IconDirEntry.decode(entry: IconDirEntry) -> IconImage fails { Error } {
     let w = entry.width()
     let h = entry.height()
-    if entry.is_png() {
+    let img = if entry.is_png() {
         png_decode(entry.data.view_of(), w, h)?
     } else {
         let rgba = dib_decode(entry.data.view_of(), w, h)?
         IconImage.from_rgba_data(w, h, rgba)
     }
+    if entry.resource_type == .Cursor {
+        img.set_cursor_hotspot(.Some((entry.word1, entry.word2)))
+    }
+    img
 }
 
 /// An `ICONDIR` container holding its resource type and ordered directory entries.
@@ -638,6 +654,7 @@ pub fn IconDir.read(source: [u8]) -> IconDir fails { Error } {
             []
         }
         entries.push(IconDirEntry {
+            resource_type: dir_header.resource_type,
             width: hdr.width,
             height: hdr.height,
             color_count: hdr.color_count,
@@ -664,7 +681,17 @@ pub fn IconDir.entries(dir: IconDir) -> [IconDirEntry] {
 }
 
 /// Append an entry to the directory.
+///
+/// Entries tagged as `.Icon` carry planes/bpp metadata rather than cursor
+/// coordinates; adding one to a `.Cursor` directory resets its hotspot to the
+/// in-bounds default `(0, 0)`. Adding a `.Cursor` entry to an `.Icon` directory
+/// retags it as `.Icon` so decoding never treats its words as a hotspot.
 pub fn IconDir.add_entry(mut dir: IconDir, move entry: IconDirEntry) {
+    if dir.resource_type == .Cursor && entry.resource_type == .Icon {
+        entry.word1 = 0u16
+        entry.word2 = 0u16
+    }
+    entry.resource_type = dir.resource_type
     dir.entries.push(move entry)
 }
 
