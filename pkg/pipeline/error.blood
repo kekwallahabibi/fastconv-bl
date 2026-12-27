@@ -35,6 +35,8 @@ pub enum Error {
     InvalidInput { reason: str },
     /// Filesystem operation failed with an explicit OS error kind.
     Io { path: str, kind: std.sys.IoKind, detail: str },
+    /// Destination was already replaced atomically, but parent-directory sync failed.
+    PublishedUnsynced { path: str, kind: std.sys.IoKind, detail: str },
     /// Image or audio decoding failed on malformed or unsupported input bytes.
     DecodeFailed { path: str, format: str, reason: str },
     /// Image or audio encoding failed or violated codec format limits.
@@ -90,6 +92,10 @@ pub fn error_message(err: Error) -> str {
         .Io { path, kind, detail } => {
             let _ = kind
             "filesystem error on '$path': $detail"
+        },
+        .PublishedUnsynced { path, kind, detail } => {
+            let _ = kind
+            "output published at '$path' but directory sync failed (durability unconfirmed): $detail"
         },
         .DecodeFailed { path, format, reason } =>
             "failed to decode $format '$path': $reason",

@@ -99,13 +99,18 @@ priv fn png_validate(data: [u8], width: u32, height: u32) -> () fails { Error } 
 /// enforcing `max_bytes` across decoder internals, decoded frame, and RGBA expansion.
 priv fn png_decode_with_limit(data: [u8], width: u32, height: u32, max_bytes: u64) -> IconImage fails { Error } {
     let reader = png_open_and_check_with_limit(data, width, height, max_bytes)?
+    let meta_bytes = fc.png.Reader.metadata_bytes(reader)
     let layout = PngLayout.from_reader(reader, width, height)?
     let expand_extra: u64 = if layout.channels == 4 { 0u64 } else { layout.rgba_len }
     let frame_plus_expand = match checked_add_u64(layout.buffer_size, expand_extra) {
         .Some(v) => v,
         .None => fail err_format("embedded PNG memory estimate overflows"),
     }
-    if frame_plus_expand > max_bytes {
+    let total_needed = match checked_add_u64(meta_bytes, frame_plus_expand) {
+        .Some(v) => v,
+        .None => fail err_format("embedded PNG memory estimate overflows"),
+    }
+    if total_needed > max_bytes {
         fail err_format("embedded PNG decode exceeds memory budget")
     }
     let dec_rem = max_bytes - frame_plus_expand
@@ -195,7 +200,25 @@ priv fn expand_png_to_rgba(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Conservative workspace + output upper bound for encoding an 8-bit RGBA PNG payload.
+/// Compute the repeated-doubling emitter allocation peak (`prev_cap + next_cap`)
+/// required to hold up to `target_bytes` starting from an initial 128-byte buffer.
+priv fn emitter_realloc_peak(target_bytes: u64) -> Option<u64> {
+    if target_bytes <= 128u64 {
+        return .Some(128u64)
+    }
+    let cap: u64 = 128u64
+    let prev: u64 = 128u64
+    while (cap < target_bytes) {
+        prev = cap
+        if cap > 9223372036854775807u64 / 2u64 {
+            return checked_add_u64(prev, target_bytes)
+        }
+        cap = cap * 2u64
+    }
+    checked_add_u64(prev, cap)
+}
+
+/// Conservative workspace + DEFLATE + emitter-peak upper bound for encoding an 8-bit RGBA PNG payload.
 priv fn png_encode_peak_estimate(width: u32, height: u32) -> Option<u64> {
     let w = width.to_u64()
     let h = height.to_u64()
@@ -204,10 +227,13 @@ priv fn png_encode_peak_estimate(width: u32, height: u32) -> Option<u64> {
     let filtered_row = checked_add_u64(row, 1u64)?
     let filtered_len = checked_mul_u64(filtered_row, h)?
     let comp_bound = checked_add_u64(filtered_len, 1024u64)?
+    let emitter_peak = emitter_realloc_peak(comp_bound)?
+    let deflate_ws = fc.deflate.zlib_compress_scratch_bytes(filtered_len)
     let hist_and_hdr: u64 = 256 * 8 + 256
     let ws = checked_add_u64(filter_rows, hist_and_hdr)?
     let with_filt = checked_add_u64(ws, filtered_len)?
-    checked_add_u64(with_filt, comp_bound)
+    let with_deflate = checked_add_u64(with_filt, deflate_ws)?
+    checked_add_u64(with_deflate, emitter_peak)
 }
 
 /// Encode RGBA pixels into an 8-bit RGBA PNG payload with a hard `max_bytes` output bound,
@@ -220,7 +246,15 @@ priv fn png_encode_with_limit(width: u32, height: u32, rgba: [u8], max_bytes: u6
     if est > max_bytes {
         fail err_format("ICO PNG encode exceeds memory budget")
     }
-    let out_cap = match checked_add_u64(checked_mul_u64(checked_add_u64(checked_mul_u64(width.to_u64(), 4u64) ?? 0u64, 1u64) ?? 0u64, height.to_u64()) ?? 0u64, 1024u64) {
+    let filtered_len = match checked_mul_u64(checked_add_u64(checked_mul_u64(width.to_u64(), 4u64) ?? 0u64, 1u64) ?? 0u64, height.to_u64()) {
+        .Some(v) => v,
+        .None => fail err_format("ICO PNG encode memory estimate overflows"),
+    }
+    let comp_bound = match checked_add_u64(filtered_len, 1024u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO PNG encode memory estimate overflows"),
+    }
+    let out_cap = match emitter_realloc_peak(comp_bound) {
         .Some(v) => if v < max_bytes { v } else { max_bytes },
         .None => fail err_format("ICO PNG encode memory estimate overflows"),
     }

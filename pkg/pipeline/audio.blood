@@ -47,6 +47,64 @@ pub fn convert_wav_bytes_with_scratch(
     )?
 }
 
+priv fn tag4_eq_bytes(data: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    data[off] == c0 && data[off + 1] == c1 && data[off + 2] == c2 && data[off + 3] == c3
+}
+
+priv fn read_u32_le_bytes(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() |
+    (data[off + 1].to_u64() << 8) |
+    (data[off + 2].to_u64() << 16) |
+    (data[off + 3].to_u64() << 24)
+}
+
+/// Reject WAV streams containing metadata/tag chunks (before or after `data`) that
+/// the Phase 1 PCM-normalizing writer does not preserve (`R-CODEC-05`).
+priv fn reject_unpreserved_wav_chunks(
+    source_path: str,
+    data: [u8],
+    info: fc.wav.StreamInfo,
+) -> () fails { Error } {
+    if data.len() < 12 {
+        return
+    }
+    let pos: u64 = 12
+    let end = data.len()
+    while (pos + 8 <= end) {
+        let is_fmt = tag4_eq_bytes(data, pos, 'f', 'm', 't', ' ')
+        let is_ds64 = tag4_eq_bytes(data, pos, 'd', 's', '6', '4')
+        let is_data = tag4_eq_bytes(data, pos, 'd', 'a', 't', 'a')
+        let is_junk = tag4_eq_bytes(data, pos, 'J', 'U', 'N', 'K')
+        let is_pad = tag4_eq_bytes(data, pos, 'P', 'A', 'D', ' ')
+        let is_fact = tag4_eq_bytes(data, pos, 'f', 'a', 'c', 't')
+        let chunk_size = if is_data && info.container == .Rf64 && pos + 8 == info.data_offset {
+            info.data_len
+        } else {
+            read_u32_le_bytes(data, pos + 4)
+        }
+        if !is_fmt && !is_ds64 && !is_data && !is_junk && !is_pad && !is_fact {
+            let t0 = data[pos]
+            let t1 = data[pos + 1]
+            let t2 = data[pos + 2]
+            let t3 = data[pos + 3]
+            let tag_bytes: [u8; 4] = [t0, t1, t2, t3]
+            let tag_label = std.text.from_utf8_lossy(tag_bytes)
+            fail .UnsupportedAudioConversion {
+                reason: "WAV '$source_path' contains metadata chunk '$tag_label' which CPU pipeline cannot preserve",
+            }
+        }
+        let body_start = pos + 8
+        let padded = match checked_add_u64(chunk_size, chunk_size & 1) {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = match checked_add_u64(body_start, padded) {
+            .Some(v) => v,
+            .None => break,
+        }
+    }
+}
+
 priv fn convert_wav_bytes_inner(
     source_path: str,
     target_path: str,
@@ -62,10 +120,20 @@ priv fn convert_wav_bytes_inner(
     let pb = PeakBudget.from_budget(budget)
     admit_conversion_scratch(mut pb, scratch, data.len(), input_aliases_scratch, "wav conversion")?
 
-    let reader = fc.wav.WavReader.from_bytes(data) catch {
-        err => fail wav_decode_err(source_path, fc.wav.error_message(err)),
+    let reader = fc.wav.WavReader.from_bytes_with_limit(data, pb.remaining()) catch {
+        err => {
+            if err == .BufferLimitExceeded {
+                fail .BudgetExceeded {
+                    required_bytes: pb.live() + pb.remaining() + 1,
+                    limit_bytes: pb.limit(),
+                    context: "wav ds64 table '$source_path'",
+                }
+            }
+            fail wav_decode_err(source_path, fc.wav.error_message(err))
+        },
     }
     let info = reader.info()
+    reject_unpreserved_wav_chunks(source_path, data, info)?
     let spec = info.spec
     if info.block_align == 0 {
         fail wav_decode_err(source_path, "WAV block_align is zero")

@@ -29,7 +29,17 @@ pub fn decode_ico_into(
         }
     }
     let dir = fc.ico.IconDir.read_with_limit(data, pb.remaining()) catch {
-        err => fail ico_decode_err(path, std.text.show(err)),
+        err => {
+            let msg = std.text.show(err)
+            if msg.contains("memory budget") {
+                fail .BudgetExceeded {
+                    required_bytes: pb.live() + 1,
+                    limit_bytes: pb.limit(),
+                    context: "ico directory '$path'",
+                }
+            }
+            fail ico_decode_err(path, msg)
+        },
     }
     if dir.resource_type() != .Icon {
         fail ico_decode_err(path, "CUR cursor files are not supported (expected ICO icon resource)")
@@ -94,11 +104,15 @@ pub fn decode_ico_into(
     let img = match img_res {
         .Ok(v) => v,
         .Err(err) => {
+            let req = match checked_add_u64(pb.live(), rgba_bytes) {
+                .Some(v) => v,
+                .None => MAX_SIGNED_LEN,
+            }
             pb.release(dir_retained)
             let msg = std.text.show(err)
             if msg.contains("memory budget") {
                 fail .BudgetExceeded {
-                    required_bytes: pb.live() + rgba_bytes,
+                    required_bytes: req,
                     limit_bytes: pb.limit(),
                     context: "ico entry decode",
                 }

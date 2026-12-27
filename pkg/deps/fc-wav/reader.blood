@@ -11,6 +11,25 @@ pub struct WavReader {
     priv remaining: u64
 }
 
+/// Parse a WAV or RF64 header from an in-memory byte slice, bounding any `ds64` override
+/// table allocation to `max_table_bytes`, and position at the first sample.
+pub fn WavReader.from_bytes_with_limit(bytes: [u8], max_table_bytes: u64) -> WavReader fails { Error } {
+    let parser = HeaderParser.with_stream_len_and_budget(bytes.len(), max_table_bytes)
+    let info = match parser.feed(bytes)? {
+        .Ready { info, consumed } => {
+            let _ = consumed
+            info
+        },
+        .NeedMore => parser.finish()?,
+    }
+    WavReader {
+        bytes: bytes,
+        info: info,
+        pos: info.data_offset,
+        remaining: info.data_len,
+    }
+}
+
 /// Parse a WAV or RF64 header from an in-memory byte slice and position at the first sample.
 pub fn WavReader.from_bytes(bytes: [u8]) -> WavReader fails { Error } {
     let parser = HeaderParser.with_stream_len(bytes.len())

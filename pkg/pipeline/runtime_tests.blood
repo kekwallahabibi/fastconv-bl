@@ -89,16 +89,30 @@ test "staging MemFs: symlink refusal, long basename, commit, abort, cancel, zero
         assert !std.sys.Fs.exists(tmp_ab)?
         assert !std.sys.Fs.exists("/stage/never.bin")?
 
-        // 4. Pre-commit cancel deletes temp, returns .Cancelled, and preserves existing target.
+        // 4. Pre-commit cancel (after writing completes) deletes temp, returns .Cancelled, preserves existing target.
         std.sys.Fs.write("/stage/existing.bin", std.bytes.of_str("ORIG"))?
         let cs = std.tasks.CancelSource.new()
         defer { cs.close() }
-        cs.cancel()
         let st_c = StagingTarget.reserve("/stage/existing.bin", 2u64, false)?
         let tmp_c = "${st_c.temp_path()}"
-        let c_res = try { write_and_commit_if_checked(move st_c, std.bytes.of_str("BROKEN").view_of(), .Some(cs.token()))? }
+        let cw_res = try { st_c.write_all(std.bytes.of_str("BROKEN").view_of(), .Some(cs.token()))? }
+        cs.cancel()
+        let c_res = try { StagingTarget.commit_if(move st_c, .Some(cs.token()))? }
+        cw_res?
         assert c_res is .Err(.Cancelled)
         assert !std.sys.Fs.exists(tmp_c)?
+        assert std.sys.Fs.read_text("/stage/existing.bin")? == "ORIG"
+
+        // 5. Cancel during write_buffered poisons handle and leaves no orphan.
+        let cs_wb = std.tasks.CancelSource.new()
+        defer { cs_wb.close() }
+        cs_wb.cancel()
+        let st_wb = StagingTarget.reserve("/stage/existing.bin", 3u64, false)?
+        let wb_scratch = std.bytes.Bytes.new()
+        let wb_res = try { st_wb.write_buffered(std.bytes.of_str("TAIL").view_of(), mut wb_scratch, .Some(cs_wb.token()))? }
+        assert wb_res is .Err(.Cancelled)
+        let wb_commit = try { StagingTarget.commit(move st_wb)? }
+        assert wb_commit is .Err(.Io { kind: .Invalid, .. })
         assert std.sys.Fs.read_text("/stage/existing.bin")? == "ORIG"
 
         // Verify zero leftover .tmp files in /stage.
@@ -184,12 +198,14 @@ test "staging real TempDir verifies 0o600 owner-only permissions and zero orphan
         assert (st2.mode & 0o777u16) == 0o600u16
         assert std.sys.Fs.read_text(p_priv)? == "updated"
 
-        // Cancelled replace leaves existing content intact and leaves no .tmp orphan.
+        // Cancelled replace (after write finishes) hits commit_if, leaves existing intact and zero .tmp orphans.
         let cs = std.tasks.CancelSource.new()
         defer { cs.close() }
-        cs.cancel()
         let s3 = StagingTarget.reserve(p_priv, 2u64, false)?
-        let c3 = try { write_and_commit_if_checked(move s3, std.bytes.of_str("nope").view_of(), .Some(cs.token()))? }
+        let w3 = try { s3.write_all(std.bytes.of_str("nope").view_of(), .Some(cs.token()))? }
+        cs.cancel()
+        let c3 = try { StagingTarget.commit_if(move s3, .Some(cs.token()))? }
+        w3?
         assert c3 is .Err(.Cancelled)
         assert std.sys.Fs.read_text(p_priv)? == "updated"
         for e in std.sys.Fs.list(base)? {

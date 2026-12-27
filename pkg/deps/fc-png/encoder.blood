@@ -97,11 +97,8 @@ priv fn predict_emitter_grow(cur_cap: u64, want: u64) -> Option<u64> {
     .Some(cap)
 }
 
-priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails { EncodingError } {
-    if data.len() > MAX_CHUNK_LENGTH.to_u64() {
-        fail .Parameter("chunk is too large")
-    }
-    let need = match checked_add_u64(e.out.len(), 12 + data.len()) {
+priv fn reserve_emitter_bytes(e: ChunkEmitter, extra_bytes: u64) -> () fails { EncodingError } {
+    let need = match checked_add_u64(e.out.len(), extra_bytes) {
         .Some(v) => v,
         .None => fail .Parameter("PNG output size overflow"),
     }
@@ -125,6 +122,13 @@ priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails {
             }
         }
     }
+}
+
+priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails { EncodingError } {
+    if data.len() > MAX_CHUNK_LENGTH.to_u64() {
+        fail .Parameter("chunk is too large")
+    }
+    reserve_emitter_bytes(e, 12 + data.len())?
     e.out.push_u32_be(data.len().to_u32())
     e.out.push_bytes(kind)
     if data.len() > 0 {
@@ -170,6 +174,7 @@ priv fn emit_data_chunks(
                 (seq & 0xFF).to_u8(),
             ]
             let part = compressed[pos..(pos + take)]
+            reserve_emitter_bytes(e, 12 + chunk_len)?
             e.out.push_u32_be(chunk_len.to_u32())
             e.out.push_bytes(kind)
             e.out.push_bytes(seq_be)

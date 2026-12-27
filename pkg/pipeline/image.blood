@@ -8,6 +8,31 @@ priv fn png_decode_err(path: str, reason: str) -> Error {
     .DecodeFailed { path: path.clone(), format: "png", reason: reason.clone() }
 }
 
+priv fn png_decode_fail(path: str, err: fc.png.DecodingError, pb: PeakBudget) -> Error {
+    if err == .LimitsExceeded {
+        .BudgetExceeded {
+            required_bytes: pb.live() + pb.remaining(),
+            limit_bytes: pb.limit(),
+            context: "png decode '$path'",
+        }
+    } else {
+        png_decode_err(path, std.text.show(err))
+    }
+}
+
+priv fn png_encode_fail(path: str, err: fc.png.EncodingError, pb: PeakBudget, out_budget: u64) -> Error {
+    let msg = std.text.show(err)
+    if msg.contains("memory budget") {
+        .BudgetExceeded {
+            required_bytes: pb.live() + out_budget,
+            limit_bytes: pb.limit(),
+            context: "png encode output",
+        }
+    } else {
+        png_encode_err(path, msg)
+    }
+}
+
 priv fn png_encode_err(path: str, reason: str) -> Error {
     .EncodeFailed { path: path.clone(), format: "png", reason: reason.clone() }
 }
@@ -42,7 +67,7 @@ pub fn decode_png_into(
     fc.png.Decoder.set_limits(mut dec, fc.png.Limits { bytes: rem_budget })
     fc.png.Decoder.set_transformations(mut dec, fc.png.Transformations.normalize_to_color8())
     let reader = fc.png.Decoder.read_info(move dec) catch {
-        err => fail png_decode_err(path, std.text.show(err)),
+        err => fail png_decode_fail(path, err, pb),
     }
     let info = fc.png.Reader.info(reader)
     let width = info.width
@@ -91,8 +116,9 @@ pub fn decode_png_into(
     }
     let frame_info = fc.png.Reader.next_frame(mut reader, mut out.slice_mut(0, needed)) catch {
         err => {
+            let mapped = png_decode_fail(path, err, pb)
             pb.release(meta_bytes)
-            fail png_decode_err(path, std.text.show(err))
+            fail mapped
         },
     }
     let expected = checked_frame_bytes(frame_info.width, frame_info.height, format.bpp(), "png frame") catch {
@@ -189,38 +215,25 @@ pub fn encode_png_into(
             .Ok(_) => (),
             .Err(err) => {
                 fc.png.StreamWriter.abort(move sw)
+                let mapped = png_encode_fail(path, err, pb, out_budget)
                 pb.release(ws_bytes)
-                let msg = std.text.show(err)
-                if msg.contains("memory budget") {
-                    fail .BudgetExceeded {
-                        required_bytes: pb.live() + out_budget,
-                        limit_bytes: pb.limit(),
-                        context: "png encode output",
-                    }
-                }
-                fail png_encode_err(path, msg)
+                fail mapped
             },
         }
         y += 1
     }
     let finished_writer = fc.png.StreamWriter.finish(move sw) catch {
         err => {
+            let mapped = png_encode_fail(path, err, pb, out_budget)
             pb.release(ws_bytes)
-            fail png_encode_err(path, std.text.show(err))
+            fail mapped
         },
     }
     let png_vec = fc.png.Writer.finish(move finished_writer) catch {
         err => {
+            let mapped = png_encode_fail(path, err, pb, out_budget)
             pb.release(ws_bytes)
-            let msg = std.text.show(err)
-            if msg.contains("memory budget") {
-                fail .BudgetExceeded {
-                    required_bytes: pb.live() + out_budget,
-                    limit_bytes: pb.limit(),
-                    context: "png encode output",
-                }
-            }
-            fail png_encode_err(path, msg)
+            fail mapped
         },
     }
     pb.release(ws_bytes)

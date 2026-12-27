@@ -359,7 +359,14 @@ pub fn StagingTarget.write_buffered(
             detail: "staging handle is poisoned by an earlier write error",
         }
     }
-    check_cancelled(cancel)?
+    let c_res = try { check_cancelled(cancel)? }
+    match c_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            s.poisoned = true
+            fail err
+        },
+    }
     let n = data.len()
     if n == 0 {
         return
@@ -442,7 +449,11 @@ pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fa
     let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
     match dsync {
         .Ok(_) => (),
-        .Err(err) => fail map_io_error(parent_path, err),
+        .Err(err) => fail .PublishedUnsynced {
+            path: target_path,
+            kind: err.kind,
+            detail: std.sys.IoKind.message(err.kind),
+        },
     }
 }
 

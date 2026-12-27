@@ -744,8 +744,22 @@ pub fn IconDir.read_with_limit(source: [u8], max_bytes: u64) -> IconDir fails { 
 ///
 /// All directory offsets, sizes, cumulative payload budget, and non-overlap
 /// invariants are verified before any entry payload bytes are allocated or copied.
+/// Grants derived allowance for directory record overhead so valid containers up to
+/// `MAX_RESOURCE_BYTES` (including `IconDir.write` output) continue to parse.
 pub fn IconDir.read(source: [u8]) -> IconDir fails { Error } {
-    IconDir.read_with_limit(source, MAX_RESOURCE_BYTES)?
+    let dir_header = DirHeader.parse(source)?
+    if dir_header.count == 0 {
+        return IconDir.new(dir_header.resource_type)
+    }
+    let overhead = match checked_mul_u64(dir_header.count, 64u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO directory overhead overflows"),
+    }
+    let default_limit = match checked_add_u64(MAX_RESOURCE_BYTES, overhead) {
+        .Some(v) => v,
+        .None => fail err_format("ICO directory overhead overflows"),
+    }
+    IconDir.read_with_limit(source, default_limit)?
 }
 
 /// Resource type stored in the directory header.

@@ -732,7 +732,44 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let exact_ico_pb = PeakBudget.from_limit(ico_1x1_buf.len())
         let _ = exact_ico_pb.reserve(ico_1x1_buf.len(), "ico input")?
         let ico_dec_err = try { decode_ico_into("one.ico", ico_1x1_buf.view_of(), mut tiny_png_out, mut exact_ico_pb, .None)? }
-        assert ico_dec_err is .Err(.DecodeFailed { .. }) || ico_dec_err is .Err(.BudgetExceeded { .. })
+        assert ico_dec_err is .Err(.BudgetExceeded { .. })
+
+        // Valid 65x65 high-entropy RGBA icon succeeds (verifies emitter realloc peak allowance).
+        let hi_rgba: Vec<u8> = Vec.with_capacity(65u64 * 65u64 * 4u64)
+        let lfsr_i: u32 = 0xBEEFu32
+        for _ in 0u64..(65u64 * 65u64 * 4u64) {
+            let b = ((lfsr_i >> 0) ^ (lfsr_i >> 2) ^ (lfsr_i >> 3) ^ (lfsr_i >> 5)) & 1u32
+            lfsr_i = (lfsr_i >> 1) | (b << 15)
+            hi_rgba.push((lfsr_i & 0xFFu32).to_u8())
+        }
+        let hi_ico_out = std.bytes.Bytes.new()
+        let hi_ico_pb = PeakBudget.from_limit(8 * 1024 * 1024)
+        encode_ico_into("hi65.ico", hi_rgba.view_of(), FrameMeta { width: 65u32, height: 65u32, format: .Rgba8 }, mut hi_ico_out, mut hi_ico_pb, .None)?
+        assert hi_ico_out.len() > 0
+
+        // Tagged WAV (LIST/INFO chunk) is explicitly rejected rather than silently dropping tags.
+        let tag_wav = std.bytes.Bytes.new()
+        tag_wav.push_str("RIFF")
+        tag_wav.push_u32_le(4 + 24 + 20 + 12)
+        tag_wav.push_str("WAVE")
+        tag_wav.push_str("fmt ")
+        tag_wav.push_u32_le(16)
+        tag_wav.push_u16_le(1)
+        tag_wav.push_u16_le(1)
+        tag_wav.push_u32_le(48000)
+        tag_wav.push_u32_le(48000)
+        tag_wav.push_u16_le(1)
+        tag_wav.push_u16_le(8)
+        tag_wav.push_str("LIST")
+        tag_wav.push_u32_le(12)
+        tag_wav.push_str("INFO")
+        tag_wav.push_str("INAM")
+        tag_wav.push_u32_le(0)
+        tag_wav.push_str("data")
+        tag_wav.push_u32_le(4)
+        for _ in 0u64..4 { tag_wav.push_byte(128u8) }
+        let tag_budget = test_budget(1024 * 1024, 1u32)?
+        assert (try { convert_wav_bytes(tag_wav.view_of(), .None, tag_budget, .None)? }) is .Err(.UnsupportedAudioConversion { .. })
 
         // WAV extensible speaker mask round-trips unchanged (e.g. 6-ch mask 0x60F).
         let w_hdr = std.bytes.Bytes.new()
@@ -783,18 +820,21 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         let wm_reader = fc.wav.WavReader.from_bytes(wm_out.view_of())?
         assert wm_reader.info().channel_mask == .Some(0x1u32)
 
-        // Tight PNG emitter cap accounts for repeated-doubling growth (128 -> 16384 for > 8192-byte chunk).
-        let enc_cap_t = fc.png.Encoder.new(64u32, 64u32)
+        // Tight PNG emitter cap isolates repeated-doubling growth (128 -> 8192):
+        // 32-bit xorshift 32x48 RGB (4608 B raw) compresses to ~4.6–4.7 KiB (strictly in (4096, 5000)),
+        // so `need <= 5000` holds; only `cur_cap + doubled_cap > 5000` (128 + 8192 = 8320) fails.
+        let enc_cap_t = fc.png.Encoder.new(32u32, 48u32)
         fc.png.Encoder.set_color(mut enc_cap_t, .Rgb)
         fc.png.Encoder.set_depth(mut enc_cap_t, .Eight)
         let w_cap_t = fc.png.Encoder.write_header(move enc_cap_t)?
-        fc.png.Writer.set_max_output_bytes(mut w_cap_t, 8365u64)
-        let big_idat_px: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 3u64)
-        let lfsr: u32 = 0xACE1u32
-        for _ in 0u64..(64u64 * 64u64 * 3u64) {
-            let bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1u32
-            lfsr = (lfsr >> 1) | (bit << 15)
-            big_idat_px.push((lfsr & 0xFFu32).to_u8())
+        fc.png.Writer.set_max_output_bytes(mut w_cap_t, 5000u64)
+        let big_idat_px: Vec<u8> = Vec.with_capacity(32u64 * 48u64 * 3u64)
+        let rng: u32 = 0x1234_5678u32
+        for _ in 0u64..(32u64 * 48u64 * 3u64) {
+            rng = rng ^ (rng << 13)
+            rng = rng ^ (rng >> 17)
+            rng = rng ^ (rng << 5)
+            big_idat_px.push((rng & 0xFFu32).to_u8())
         }
         let cap_err = try { fc.png.Writer.write_image_data(mut w_cap_t, big_idat_px.view_of())? }
         fc.png.Writer.abort(move w_cap_t)
@@ -802,6 +842,22 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
             .Err(.Parameter(msg)) => assert msg.contains("memory budget"),
             _ => assert false,
         }
+        // Control: same image succeeds when the cap covers the repeated-doubling peak (16384).
+        let enc_ok_t = fc.png.Encoder.new(32u32, 48u32)
+        fc.png.Encoder.set_color(mut enc_ok_t, .Rgb)
+        fc.png.Encoder.set_depth(mut enc_ok_t, .Eight)
+        let w_ok_t = fc.png.Encoder.write_header(move enc_ok_t)?
+        fc.png.Writer.set_max_output_bytes(mut w_ok_t, 16384u64)
+        let ok_w_res = try { fc.png.Writer.write_image_data(mut w_ok_t, big_idat_px.view_of())? }
+        match ok_w_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                fc.png.Writer.abort(move w_ok_t)
+                fail err
+            },
+        }
+        let ok_png = fc.png.Writer.finish(move w_ok_t)?
+        assert ok_png.len() > 4096u64 && ok_png.len() < 5000u64
 
         // Tight PeakBudget rejects before allocating large frame.
         let tiny_pb = PeakBudget.from_limit(100u64)
