@@ -252,6 +252,18 @@ impl std.Show for DecodingError {
     }
 }
 
+/// Clone a `DecodingError` when latching a permanent failure inside `Reader`.
+priv fn clone_decoding_error(err: DecodingError) -> DecodingError {
+    match err {
+        .UnexpectedEof => .UnexpectedEof,
+        .Format(reason) => .Format(reason.clone()),
+        .Parameter(reason) => .Parameter(reason.clone()),
+        .LimitsExceeded => .LimitsExceeded,
+        .CrcMismatch { chunk } => .CrcMismatch { chunk: chunk },
+        .Deflate(inner) => .Deflate(inner),
+    }
+}
+
 /// Clone an `EncodingError` when latching a root cause inside a poisoned writer.
 priv fn clone_encoding_error(err: EncodingError) -> EncodingError {
     match err {

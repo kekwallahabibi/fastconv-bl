@@ -674,3 +674,123 @@ test "actl and fctl bad crc are lenient by default and strict on request" {
     let rf_str = try { Decoder.read_info(Decoder.new_with_options(bad_fctl.view_of(), strict))? }
     assert rf_str is .Err(.CrcMismatch { .. })
 }
+
+test "orphan fdat is rejected by next_frame_info and finish" {
+    let anim = std.bytes.Bytes.with_capacity(8)
+    anim.push_u32_be(2)
+    anim.push_u32_be(0)
+    let ctrl0 = std.bytes.Bytes.with_capacity(26)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(1)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u32_be(0)
+    ctrl0.push_u16_be(1)
+    ctrl0.push_u16_be(10)
+    ctrl0.push_byte(0)
+    ctrl0.push_byte(0)
+
+    let filt: [u8; 5] = [0, 1, 2, 3, 255]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let fdat = std.bytes.Bytes.with_capacity(4 + comp.len())
+    fdat.push_u32_be(1)
+    fdat.push_bytes(comp.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let actl = test_chunk(KIND_ACTL, anim.view_of())
+    out.push_bytes(actl.view_of())
+    let fc0 = test_chunk(KIND_FCTL, ctrl0.view_of())
+    out.push_bytes(fc0.view_of())
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let orphan = test_chunk(KIND_FDAT, fdat.view_of())
+    out.push_bytes(orphan.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+
+    let r1 = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf: [u8; 4] = [0; 4]
+    let _f0 = Reader.next_frame(mut r1, mut buf)?
+    let e_info = try { Reader.next_frame_info(mut r1)? }
+    assert e_info is .Err(.Format(_))
+    let e_fin1 = try { Reader.finish(mut r1)? }
+    assert e_fin1 is .Err(.Format(_))
+
+    let r2 = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let _f0b = Reader.next_frame(mut r2, mut buf)?
+    let e_fin2 = try { Reader.finish(mut r2)? }
+    assert e_fin2 is .Err(.Format(_))
+}
+
+test "finish validates declared frame count and allows skipping valid frames" {
+    let w: u32 = 2
+    let h: u32 = 2
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_animated(mut enc, std.u32.MAX, 0)?
+    let writer = Encoder.write_header(move enc)?
+    let p1 = test_solid_rgba(w, h, 1, 2, 3, 4)
+    let p2 = test_solid_rgba(w, h, 5, 6, 7, 8)
+    let wr = try {
+        Writer.write_image_data(mut writer, p1.view_of())?
+        Writer.write_image_data(mut writer, p2.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move writer)
+            fail err
+        },
+    }
+    let valid_bytes = Writer.finish(move writer)?
+
+    // Valid animation patched to 2 frames finishes cleanly when skipping both frames or frame 2.
+    valid_bytes[41] = 0
+    valid_bytes[42] = 0
+    valid_bytes[43] = 0
+    valid_bytes[44] = 2
+    let crc2 = fc.deflate.crc32(valid_bytes.view_of()[37..49])
+    valid_bytes[49] = ((crc2 >> 24) & 0xFF).to_u8()
+    valid_bytes[50] = ((crc2 >> 16) & 0xFF).to_u8()
+    valid_bytes[51] = ((crc2 >> 8) & 0xFF).to_u8()
+    valid_bytes[52] = (crc2 & 0xFF).to_u8()
+
+    let r_skip_all = Decoder.read_info(Decoder.new(valid_bytes.view_of()))?
+    Reader.finish(mut r_skip_all)?
+
+    let r_skip_second = Decoder.read_info(Decoder.new(valid_bytes.view_of()))?
+    let buf = Vec.filled(16, 0u8)
+    let _f1 = Reader.next_frame(mut r_skip_second, mut buf.view_of_mut())?
+    Reader.finish(mut r_skip_second)?
+
+    // Patch acTL to claim 3 frames while only 2 exist: finish and post-next_frame_info finish fail.
+    let trunc_bytes = valid_bytes.clone()
+    trunc_bytes[44] = 3
+    let crc3 = fc.deflate.crc32(trunc_bytes.view_of()[37..49])
+    trunc_bytes[49] = ((crc3 >> 24) & 0xFF).to_u8()
+    trunc_bytes[50] = ((crc3 >> 16) & 0xFF).to_u8()
+    trunc_bytes[51] = ((crc3 >> 8) & 0xFF).to_u8()
+    trunc_bytes[52] = (crc3 & 0xFF).to_u8()
+
+    let r_trunc1 = Decoder.read_info(Decoder.new(trunc_bytes.view_of()))?
+    let _t1 = Reader.next_frame(mut r_trunc1, mut buf.view_of_mut())?
+    let _tc2 = Reader.next_frame_info(mut r_trunc1)?
+    let _t2 = Reader.next_frame(mut r_trunc1, mut buf.view_of_mut())?
+    let e_fin_trunc = try { Reader.finish(mut r_trunc1)? }
+    assert e_fin_trunc is .Err(.Format(_))
+
+    let r_trunc2 = Decoder.read_info(Decoder.new(trunc_bytes.view_of()))?
+    let _u1 = Reader.next_frame(mut r_trunc2, mut buf.view_of_mut())?
+    let _uc2 = Reader.next_frame_info(mut r_trunc2)?
+    let _u2 = Reader.next_frame(mut r_trunc2, mut buf.view_of_mut())?
+    let e_info_trunc = try { Reader.next_frame_info(mut r_trunc2)? }
+    assert e_info_trunc is .Err(.Format(_))
+    // Fatal truncated error stays latched on subsequent finish().
+    let e_fin_latched = try { Reader.finish(mut r_trunc2)? }
+    assert e_fin_latched is .Err(.Format(_))
+}

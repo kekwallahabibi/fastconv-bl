@@ -611,3 +611,84 @@ test "tiny adam7 subbyte and 16bit trns decode pixel exact" {
     let (dec_g16, _w16, _h16) = test_decode_first_frame(png_g16.view_of(), TRANSFORM_EXPAND)?
     assert_bytes_eq(dec_g16.view_of(), g16_want.view_of())
 }
+
+test "limits enforce combined decode footprint across raw, scratch, compressed, and metadata" {
+    // 16x16 8-bit grayscale: raw_len = 272, prev_row = 16, curr_row = 16 -> fixed = 304.
+    let w: u32 = 16
+    let h: u32 = 16
+    let pixels = Vec.filled(256, 7u8)
+    let bytes = test_encode(w, h, .Grayscale, .Eight, pixels.view_of())?
+    let buf = Vec.filled(256, 0u8)
+
+    // Exact raw_len (272) leaves no room for row scratch -> rejected before allocating.
+    let d1 = Decoder.new(bytes.view_of())
+    Decoder.set_limits(mut d1, Limits { bytes: 272 })
+    let r1 = Decoder.read_info(move d1)?
+    let res1 = try { Reader.next_frame(mut r1, mut buf.view_of_mut())? }
+    assert res1 is .Err(.LimitsExceeded)
+
+    // Exact fixed_live (304) leaves zero room for compressed staging -> rejected.
+    let d2 = Decoder.new(bytes.view_of())
+    Decoder.set_limits(mut d2, Limits { bytes: 304 })
+    let r2 = Decoder.read_info(move d2)?
+    let res2 = try { Reader.next_frame(mut r2, mut buf.view_of_mut())? }
+    assert res2 is .Err(.LimitsExceeded)
+
+    // Generous combined limit succeeds and decodes pixel-exact.
+    let d3 = Decoder.new(bytes.view_of())
+    Decoder.set_limits(mut d3, Limits { bytes: 304 + bytes.len() })
+    let r3 = Decoder.read_info(move d3)?
+    let _f3 = Reader.next_frame(mut r3, mut buf.view_of_mut())?
+    assert_bytes_eq(buf.view_of(), pixels.view_of())
+
+    // PLTE (9 bytes) + tRNS (3 bytes) individually fit in 10 bytes, combined exceed 10 bytes.
+    let pal: [u8; 9] = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let trns_p: [u8; 3] = [10, 20, 30]
+    let raw_p: [u8; 4] = [0, 0, 1, 2]
+    let pal_png = test_build_png(3, 1, 8, 3, 0, [test_chunk(KIND_PLTE, pal), test_chunk(KIND_TRNS, trns_p)], raw_p)
+    let dp = Decoder.new(pal_png.view_of())
+    Decoder.set_limits(mut dp, Limits { bytes: 10 })
+    let rp = try { Decoder.read_info(move dp)? }
+    assert rp is .Err(.LimitsExceeded)
+}
+
+test "permanent decode failure is latched while short buffer remains retryable" {
+    let filt: [u8; 4] = [0, 1, 2, 3]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let bad_idat = test_chunk(KIND_IDAT, comp.view_of())
+    let good_idat = test_chunk(KIND_IDAT, comp.view_of())
+    // Corrupt the CRC of the first IDAT while leaving a second valid IDAT behind it.
+    let blen = bad_idat.len()
+    bad_idat[blen - 1] = bad_idat[blen - 1] ^ 0xFF
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(1, 1, 8, 2, 0)
+    out.push_bytes(ihdr.view_of())
+    out.push_bytes(bad_idat.view_of())
+    out.push_bytes(good_idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf: [u8; 3] = [0; 3]
+    let e1 = try { Reader.next_frame(mut reader, mut buf)? }
+    assert e1 is .Err(.CrcMismatch { .. })
+    let e2 = try { Reader.next_frame(mut reader, mut buf)? }
+    assert e2 is .Err(.CrcMismatch { .. })
+    let e3 = try { Reader.next_frame_info(mut reader)? }
+    assert e3 is .Err(.CrcMismatch { .. })
+    let e4 = try { Reader.finish(mut reader)? }
+    assert e4 is .Err(.CrcMismatch { .. })
+
+    // Recoverable short-buffer Parameter error does not latch.
+    let good_png = test_build_png(1, 1, 8, 2, 0, [], [0u8, 10u8, 20u8, 30u8])
+    let r_ok = Decoder.read_info(Decoder.new(good_png.view_of()))?
+    let tiny: [u8; 1] = [0]
+    let short_err = try { Reader.next_frame(mut r_ok, mut tiny)? }
+    assert short_err is .Err(.Parameter(_))
+    let full: [u8; 3] = [0; 3]
+    let _fi = Reader.next_frame(mut r_ok, mut full)?
+    let want: [u8; 3] = [10, 20, 30]
+    assert_bytes_eq(full, want)
+}

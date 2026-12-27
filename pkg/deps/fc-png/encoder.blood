@@ -180,6 +180,33 @@ priv fn expected_data_len(
     }
 }
 
+/// Filter one scanline into `scratch.best_row` and return the chosen filter byte.
+priv fn select_filtered_row(
+    line: [u8],
+    bpp: u64,
+    adaptive: bool,
+    mut scratch: EncodeScratch,
+) -> u8 fails { EncodingError } {
+    if adaptive {
+        let best_filter = FILTERS[0]
+        let best_score = std.u64.MAX
+        for fi in 0u64..5 {
+            let kind = FILTERS[fi]
+            filter_row(kind, line, scratch.prev_row.view_of(), bpp, mut scratch.cand_row.view_of_mut())?
+            let score = entropy_cost_q12(scratch.cand_row.view_of(), mut scratch.hist.view_of_mut())
+            if score < best_score {
+                best_score = score
+                best_filter = kind
+                std.mem.swap(mut scratch.best_row, mut scratch.cand_row)
+            }
+        }
+        best_filter
+    } else {
+        filter_row(FILTER_UP, line, scratch.prev_row.view_of(), bpp, mut scratch.best_row.view_of_mut())?
+        FILTER_UP
+    }
+}
+
 /// Filter every scanline using reusable `EncodeScratch` and fixed-point Q12 entropy scoring.
 priv fn filter_image(
     data: [u8],
@@ -218,26 +245,9 @@ priv fn filter_image(
     for r in 0u64..h64 {
         let start = r * row
         let line = data[start..(start + row)]
-        if adaptive {
-            let best_filter = FILTERS[0]
-            let best_score = std.u64.MAX
-            for fi in 0u64..5 {
-                let kind = FILTERS[fi]
-                filter_row(kind, line, scratch.prev_row.view_of(), bpp, mut scratch.cand_row.view_of_mut())?
-                let score = entropy_cost_q12(scratch.cand_row.view_of(), mut scratch.hist.view_of_mut())
-                if score < best_score {
-                    best_score = score
-                    best_filter = kind
-                    std.mem.swap(mut scratch.best_row, mut scratch.cand_row)
-                }
-            }
-            out.push_byte(best_filter)
-            out.push_bytes(scratch.best_row.view_of())
-        } else {
-            filter_row(FILTER_UP, line, scratch.prev_row.view_of(), bpp, mut scratch.best_row.view_of_mut())?
-            out.push_byte(FILTER_UP)
-            out.push_bytes(scratch.best_row.view_of())
-        }
+        let filter_byte = select_filtered_row(line, bpp, adaptive, mut scratch)?
+        out.push_byte(filter_byte)
+        out.push_bytes(scratch.best_row.view_of())
         scratch.prev_row.copy_from_slice(0, line, 0, row)
     }
     std.bytes.Bytes.into_vec(move out)
@@ -314,6 +324,9 @@ pub fn Encoder.set_sep_def_img(mut enc: Encoder, separate: bool) -> () fails { E
 pub fn Encoder.write_header(move enc: Encoder) -> Writer fails { EncodingError } {
     if enc.width == 0 || enc.height == 0 {
         fail .Format("image dimensions must be nonzero")
+    }
+    if enc.width > MAX_CHUNK_LENGTH || enc.height > MAX_CHUNK_LENGTH {
+        fail .Format("image dimensions exceed 2^31-1")
     }
     if !valid_color_depth(enc.color, enc.depth) {
         fail .Format("invalid colour type and bit depth combination")
@@ -601,6 +614,13 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
         Writer.abort(move w)
         fail .Parameter("image data was already written")
     }
+    let row_len = match row_bytes(w.width.to_u64(), w.color.channels(), w.depth) {
+        .Some(v) => v,
+        .None => {
+            Writer.abort(move w)
+            fail .Format("image row overflows the address space")
+        },
+    }
     let exp_res = try { expected_data_len(w.width, w.height, w.color, w.depth)? }
     let expected = match exp_res {
         .Ok(v) => v,
@@ -609,10 +629,26 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
             fail err
         },
     }
+    ensure_scratch_len(mut w.scratch.prev_row, row_len, true)
+    ensure_scratch_len(mut w.scratch.cand_row, row_len, false)
+    ensure_scratch_len(mut w.scratch.best_row, row_len, false)
+    if w.scratch.hist.len() < 256 {
+        w.scratch.hist = Vec.filled(256, 0u64)
+    }
+    let level = deflate_level(w.compression)
+    let bpp = filter_bpp(w.color, w.depth)
+    let adaptive = w.compression == .Balanced || w.compression == .High
+    let step = std.num.min(std.num.max(chunk_bytes, 1), MAX_CHUNK_LENGTH.to_u64())
     StreamWriter {
         writer: w,
-        chunk_bytes: std.num.max(chunk_bytes, 1),
-        buffer: std.bytes.Bytes.new(),
+        chunk_bytes: step,
+        row_len: row_len,
+        bpp: bpp,
+        adaptive: adaptive,
+        row_buf: Vec.with_capacity(row_len),
+        compressed_tail: std.bytes.Bytes.new(),
+        zstream: fc.deflate.ZlibEncoder.new(level),
+        bytes_written: 0,
         expected: expected,
         poison: .None,
     }
@@ -702,23 +738,57 @@ pub fn Writer.abort(move w: Writer) {
     let _po = poison
 }
 
-/// Linear streaming writer accepting unfiltered rows in arbitrary splits and emitting
-/// bounded `IDAT` chunks on `finish`.
+/// Linear streaming writer accepting unfiltered rows in arbitrary splits, filtering
+/// completed rows incrementally through a bounded `fc.deflate.ZlibEncoder`, and
+/// emitting bounded `IDAT` chunks as compressed bytes become ready.
 pub linear struct StreamWriter {
     priv writer: Writer
     priv chunk_bytes: u64
-    priv buffer: std.bytes.Bytes
+    priv row_len: u64
+    priv bpp: u64
+    priv adaptive: bool
+    priv row_buf: Vec<u8>
+    priv compressed_tail: std.bytes.Bytes
+    priv zstream: fc.deflate.ZlibEncoder
+    priv bytes_written: u64
     priv expected: u64
     priv poison: Option<EncodingError>
 }
 
-/// Append unfiltered pixel bytes. Rejects overflows or writes exceeding the frame length
-/// and poisons the stream so a subsequent `finish` cannot emit a truncated image.
+priv fn stream_drain_compressed(mut sw: StreamWriter, flush_all: bool) -> () fails { EncodingError } {
+    let ready = fc.deflate.ZlibEncoder.take_bytes(mut sw.zstream)
+    if ready.len() > 0 {
+        sw.compressed_tail.push_bytes(ready.view_of())
+    }
+    let avail = sw.compressed_tail.len()
+    let emit_len = if flush_all {
+        avail
+    } else {
+        (avail / sw.chunk_bytes) * sw.chunk_bytes
+    }
+    if emit_len == 0 {
+        return
+    }
+    let tail_view = sw.compressed_tail.view_of()
+    let _n = emit_data_chunks(mut sw.writer.emitter, KIND_IDAT, .None, tail_view[0..emit_len], sw.chunk_bytes)?
+    let rem = avail - emit_len
+    if rem == 0 {
+        sw.compressed_tail.clear()
+    } else {
+        let next_tail = std.bytes.Bytes.with_capacity(rem)
+        next_tail.push_bytes(tail_view[emit_len..avail])
+        sw.compressed_tail = next_tail
+    }
+}
+
+/// Filter completed scanlines and feed them incrementally into the bounded zlib stream.
+/// Rejects overflows or writes exceeding the frame length and poisons the stream so a
+/// subsequent `finish` cannot emit a truncated image.
 pub fn StreamWriter.write(mut sw: StreamWriter, chunk: [u8]) -> u64 fails { EncodingError } {
     if sw.poison is .Some(err) {
         fail clone_encoding_error(err)
     }
-    let total = match checked_add_u64(sw.buffer.len(), chunk.len()) {
+    let total = match checked_add_u64(sw.bytes_written, chunk.len()) {
         .Some(v) => v,
         .None => {
             let err = EncodingError.Parameter("PNG stream length overflow")
@@ -731,52 +801,94 @@ pub fn StreamWriter.write(mut sw: StreamWriter, chunk: [u8]) -> u64 fails { Enco
         sw.poison = .Some(clone_encoding_error(err))
         fail err
     }
-    if chunk.len() > 0 {
-        sw.buffer.push_bytes(chunk)
+    let pos: u64 = 0
+    let clen = chunk.len()
+    while (pos < clen) {
+        let space = sw.row_len - sw.row_buf.len()
+        let take = std.num.min(space, clen - pos)
+        let prev_len = sw.row_buf.len()
+        sw.row_buf.resize_u8(prev_len + take, 0u8)
+        sw.row_buf.copy_from_slice(prev_len, chunk, pos, take)
+        pos += take
+        if sw.row_buf.len() == sw.row_len {
+            let line = sw.row_buf.view_of()
+            let filter_res = try {
+                select_filtered_row(line, sw.bpp, sw.adaptive, mut sw.writer.scratch)?
+            }
+            let filter_byte = match filter_res {
+                .Ok(b) => b,
+                .Err(err) => {
+                    sw.poison = .Some(clone_encoding_error(err))
+                    fail err
+                },
+            }
+            let ftag: [u8; 1] = [filter_byte]
+            fc.deflate.ZlibEncoder.push(mut sw.zstream, ftag)
+            fc.deflate.ZlibEncoder.push(mut sw.zstream, sw.writer.scratch.best_row.view_of())
+            sw.writer.scratch.prev_row.copy_from_slice(0, line, 0, sw.row_len)
+            sw.row_buf.clear()
+            let drain_res = try { stream_drain_compressed(mut sw, false)? }
+            match drain_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    sw.poison = .Some(clone_encoding_error(err))
+                    fail err
+                },
+            }
+        }
     }
-    chunk.len()
+    sw.bytes_written = total
+    clen
 }
 
-/// Append all bytes in `data` into the streaming frame buffer.
+/// Append all bytes in `data` into the streaming frame encoder.
 pub fn StreamWriter.write_all(mut sw: StreamWriter, data: [u8]) -> () fails { EncodingError } {
     let _written = StreamWriter.write(mut sw, data)?
 }
 
-/// Filter and compress buffered rows, emit bounded `IDAT` chunks, and return the `Writer`
+/// Finalize the bounded zlib stream, emit remaining `IDAT` chunks, and return the `Writer`
 /// ready for `Writer.finish`.
 pub fn StreamWriter.finish(move sw: StreamWriter) -> Writer fails { EncodingError } {
-    let StreamWriter { writer, chunk_bytes, buffer, expected, poison } = sw
+    let StreamWriter {
+        writer,
+        chunk_bytes,
+        row_len,
+        bpp,
+        adaptive,
+        row_buf,
+        compressed_tail,
+        zstream,
+        bytes_written,
+        expected,
+        poison,
+    } = sw
+    let _rl = row_len
+    let _bp = bpp
+    let _ad = adaptive
+    let _rb = row_buf
     if poison is .Some(err) {
+        let _z = zstream
+        let _ct = compressed_tail
         Writer.abort(move writer)
         fail err
     }
-    if buffer.len() != expected {
-        let got = buffer.len()
+    if bytes_written != expected {
+        let _z = zstream
+        let _ct = compressed_tail
         Writer.abort(move writer)
-        fail .Parameter("expected ${expected} bytes of image data, got ${got}")
+        fail .Parameter("expected ${expected} bytes of image data, got ${bytes_written}")
+    }
+    let ready = fc.deflate.ZlibEncoder.take_bytes(mut zstream)
+    if ready.len() > 0 {
+        compressed_tail.push_bytes(ready.view_of())
+    }
+    let tail_bytes = fc.deflate.ZlibEncoder.finish(move zstream)
+    if tail_bytes.len() > 0 {
+        compressed_tail.push_bytes(tail_bytes.view_of())
     }
     let w = writer
-    let filt_res = try {
-        filter_image(
-            buffer.view_of(),
-            w.width,
-            w.height,
-            w.color,
-            w.depth,
-            w.compression,
-            mut w.scratch,
-        )?
-    }
-    let filtered = match filt_res {
-        .Ok(v) => v,
-        .Err(err) => {
-            Writer.abort(move w)
-            fail err
-        },
-    }
-    let compressed = fc.deflate.zlib_compress(filtered.view_of(), deflate_level(w.compression))
     let emit_res = try {
-        let _n = emit_data_chunks(mut w.emitter, KIND_IDAT, .None, compressed.view_of(), chunk_bytes)?
+        let _n = emit_data_chunks(mut w.emitter, KIND_IDAT, .None, compressed_tail.view_of(), chunk_bytes)?
     }
     match emit_res {
         .Ok(_) => (),
@@ -791,9 +903,27 @@ pub fn StreamWriter.finish(move sw: StreamWriter) -> Writer fails { EncodingErro
 
 /// Explicitly discard a `StreamWriter` and its inner `Writer` without emitting `IEND`.
 pub fn StreamWriter.abort(move sw: StreamWriter) {
-    let StreamWriter { writer, chunk_bytes, buffer, expected, poison } = sw
+    let StreamWriter {
+        writer,
+        chunk_bytes,
+        row_len,
+        bpp,
+        adaptive,
+        row_buf,
+        compressed_tail,
+        zstream,
+        bytes_written,
+        expected,
+        poison,
+    } = sw
     let _cb = chunk_bytes
-    let _buf = buffer
+    let _rl = row_len
+    let _bp = bpp
+    let _ad = adaptive
+    let _rb = row_buf
+    let _ct = compressed_tail
+    let _z = zstream
+    let _bw = bytes_written
     let _exp = expected
     let _p = poison
     Writer.abort(move writer)

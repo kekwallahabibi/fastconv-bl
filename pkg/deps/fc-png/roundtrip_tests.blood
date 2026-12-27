@@ -213,3 +213,58 @@ test "writer status helpers and stream writer write_all work cleanly" {
     assert dw == 2 && dh == 2
     assert_bytes_eq(decoded.view_of(), px.view_of())
 }
+
+test "encoder rejects dimensions above 2^31 - 1" {
+    let enc_w = Encoder.new(0x8000_0000u32, 1)
+    let rw = try { Encoder.write_header(move enc_w)? }
+    match rw {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+
+    let enc_h = Encoder.new(1, 0x8000_0000u32)
+    let rh = try { Encoder.write_header(move enc_h)? }
+    match rh {
+        .Ok(w_ok) => {
+            Writer.abort(move w_ok)
+            assert false
+        },
+        .Err(err) => assert err is .Format(_),
+    }
+}
+
+test "stream writer roundtrips multi-block image incrementally" {
+    let w: u32 = 256
+    let h: u32 = 256
+    let len = w.to_u64() * h.to_u64() * 4
+    let pixels = test_noise(len, 42)
+    let enc = Encoder.new(w, h)
+    Encoder.set_color(mut enc, .Rgba)
+    Encoder.set_depth(mut enc, .Eight)
+    Encoder.set_compression(mut enc, .Balanced)
+    let writer = Encoder.write_header(move enc)?
+    let sw = Writer.stream_writer_with_size(move writer, 4096)?
+    let pview = pixels.view_of()
+    let row_bytes = w.to_u64() * 4
+    let wr = try {
+        for y in 0u64..h.to_u64() {
+            let start = y * row_bytes
+            let _n = StreamWriter.write(mut sw, pview[start..(start + row_bytes)])?
+        }
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            StreamWriter.abort(move sw)
+            fail err
+        },
+    }
+    let w2 = StreamWriter.finish(move sw)?
+    let bytes = Writer.finish(move w2)?
+    let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert dw == w && dh == h
+    assert_bytes_eq(decoded.view_of(), pview)
+}
