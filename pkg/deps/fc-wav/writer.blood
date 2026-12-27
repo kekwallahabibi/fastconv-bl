@@ -401,10 +401,14 @@ pub fn WavWriter.take_i16_writer(mut w: WavWriter, sample_count_hint: u32) -> I1
     let wanted = clamp_i16_buffer_bytes(sample_count_hint)
     let buf = std.mem.take(mut w.i16_scratch)
     buf.clear()
-    if buf.cap() < wanted {
-        buf.reserve(wanted - buf.len())
+    let sized = if buf.cap() < wanted {
+        // Allocate exact `wanted` instead of `buf.reserve(...)`, whose `next_grow_cap`
+        // doubles `cur` and can overshoot `MAX_I16_BUFFER` (e.g. 1.5 MiB -> 3 MiB).
+        std.bytes.Bytes.with_capacity(wanted)
+    } else {
+        buf
     }
-    I16Writer { bytes: buf }
+    I16Writer { bytes: sized }
 }
 
 /// Return the current allocated byte capacity of the scratch buffer.

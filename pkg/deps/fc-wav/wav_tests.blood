@@ -483,15 +483,17 @@ test "rf64 roundtrip exact ds64 offsets and table overrides" {
     assert_i32_eq(r_ov.read_all_i32()?, want_ov)
 
     // RF64 with unknown 0xFFFFFFFF chunk missing from ds64 table fails.
-    let bad_ov = std.bytes.Bytes.with_capacity(100)
+    // Total: 12 + (8 + 28) ds64 + (8 + 2) JUNK = 58 -> riff_size = 50.
+    let bad_ov = std.bytes.Bytes.with_capacity(58)
     bad_ov.push_str("RF64")
     bad_ov.push_u32_le(0xFFFF_FFFF)
     bad_ov.push_str("WAVE")
-    push_chunk(mut bad_ov, "ds64", make_ds64(82, 2, 1, 0))
+    push_chunk(mut bad_ov, "ds64", make_ds64(50, 2, 1, 0))
     bad_ov.push_str("JUNK")
     bad_ov.push_u32_le(0xFFFF_FFFF)
     bad_ov.push_bytes([1, 2])
-    assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move bad_ov))? } is .Err(.InvalidChunk(_))
+    let bad_ov_res = try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move bad_ov))? }
+    assert bad_ov_res is .Err(.InvalidChunk("RF64 chunk size sentinel missing from ds64 table"))
 
     // RF64 missing ds64 (non-ds64 first chunk).
     let no_ds = std.bytes.Bytes.new()
@@ -512,12 +514,13 @@ test "rf64 roundtrip exact ds64 offsets and table overrides" {
     assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move trunc_ds))? } is .Err(.InvalidChunk(_))
 
     // RF64 ds64 table_length overflow / exceeding ds64 size.
+    // Total: 12 + (8 + 28) ds64 = 48 -> riff_size = 40.
     let ov_ds = std.bytes.Bytes.new()
     ov_ds.push_str("RF64")
     ov_ds.push_u32_le(0xFFFF_FFFF)
     ov_ds.push_str("WAVE")
-    push_chunk(mut ov_ds, "ds64", make_ds64(50, 0, 0, std.u32.MAX))
-    assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move ov_ds))? } is .Err(.InvalidChunk(_))
+    push_chunk(mut ov_ds, "ds64", make_ds64(40, 0, 0, std.u32.MAX))
+    assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move ov_ds))? } is .Err(.InvalidChunk("ds64 table exceeds ds64 chunk size"))
 
     // RF64 ds64 table_length exceeding MAX_DS64_ENTRIES cap (even when chunk bytes fit).
     let cap_entries: u64 = MAX_DS64_ENTRIES + 1
@@ -533,16 +536,17 @@ test "rf64 roundtrip exact ds64 offsets and table overrides" {
     assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move cap_rf))? } is .Err(.BufferLimitExceeded)
 
     // RF64 oversized data_size past stream length.
+    // Total: 12 + (8 + 28) ds64 + (8 + 16) fmt + (8 + 2) data = 82 -> riff_size = 74.
     let big_data = std.bytes.Bytes.new()
     big_data.push_str("RF64")
     big_data.push_u32_le(0xFFFF_FFFF)
     big_data.push_str("WAVE")
-    push_chunk(mut big_data, "ds64", make_ds64(70, 9999, 100, 0))
+    push_chunk(mut big_data, "ds64", make_ds64(74, 9999, 100, 0))
     push_chunk(mut big_data, "fmt ", fmt_pcm(1, 8_000, 16))
     big_data.push_str("data")
     big_data.push_u32_le(0xFFFF_FFFF)
     big_data.push_bytes([1, 0])
-    assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move big_data))? } is .Err(.InvalidChunk(_))
+    assert try { WavReader.from_bytes(std.bytes.Bytes.into_vec(move big_data))? } is .Err(.InvalidChunk("chunk extends past the end of the stream"))
 
     // RF64 bad header size field (must be 0xFFFFFFFF).
     let bad_sz = std.bytes.Bytes.new()
@@ -795,6 +799,14 @@ test "i16 writer recycled buffer growth and clamp" {
     let iw3 = w.take_i16_writer(grow_hint)
     assert iw3.capacity() >= grow_hint.to_u64() * 2
     iw3.cancel(mut w)
+
+    // 1.5 MiB -> 2 MiB growth must not double past MAX_I16_BUFFER (3 MiB overshoot).
+    let iw_15 = w.take_i16_writer(786_432)
+    assert iw_15.capacity() <= MAX_I16_BUFFER
+    iw_15.cancel(mut w)
+    let iw_20 = w.take_i16_writer(1_048_576)
+    assert iw_20.capacity() == MAX_I16_BUFFER
+    iw_20.cancel(mut w)
 
     // Huge hint stays strictly clamped to MAX_I16_BUFFER.
     let iw_max = w.take_i16_writer(std.u32.MAX)
