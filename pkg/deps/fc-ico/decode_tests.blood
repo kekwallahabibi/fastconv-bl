@@ -1,0 +1,424 @@
+namespace fc.ico
+
+// Hand-built BMP DIB (1/4/8/16/24/32 bpp) and PNG-in-ICO payload decoding tests.
+
+test "decodes 1bpp with palette and mask" {
+    let palette: [[u8; 4]; 2] = [[0, 0, 255, 255], [0, 255, 0, 255]]
+    let xor_rows: [Vec<u8>; 2] = [test_pack_1bpp([0, 0, 1]), test_pack_1bpp([1, 0, 1])]
+    let mask_rows: [Vec<u8>; 2] = [
+        test_pack_mask([false, true, false]),
+        test_pack_mask([false, false, false]),
+    ]
+    let payload = test_dib(3u32, 2u32, 1u16, 0u32, palette, xor_rows, mask_rows)
+    let image = test_decode_entry(3u8, 2u8, payload.view_of())?
+    assert image.width() == 3 && image.height() == 2
+    let expected = test_flatten_rgba([
+        [0, 255, 0, 255],
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [255, 0, 0, 255],
+        [255, 0, 0, 0],
+        [0, 255, 0, 255],
+    ])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 4bpp with palette and mask" {
+    let palette: Vec<[u8; 4]> = Vec.with_capacity(16u64)
+    for i in 0u8..16 {
+        let b = std.u8.wrapping_mul(i, 16u8)
+        let g = std.u8.wrapping_mul(i, 8u8)
+        let r = 255u8 - b
+        palette.push([b, g, r, 255u8])
+    }
+    let xor_rows: [Vec<u8>; 2] = [test_pack_4bpp([15, 2, 9]), test_pack_4bpp([3, 7, 0])]
+    let mask_rows: [Vec<u8>; 2] = [
+        test_pack_mask([false, false, true]),
+        test_pack_mask([false, false, false]),
+    ]
+    let payload = test_dib(3u32, 2u32, 4u16, 16u32, palette.view_of(), xor_rows, mask_rows)
+    let image = test_decode_entry(3u8, 2u8, payload.view_of())?
+    let expected = test_flatten_rgba([
+        test_opaque_from_bgra(palette[3]),
+        test_opaque_from_bgra(palette[7]),
+        test_opaque_from_bgra(palette[0]),
+        test_opaque_from_bgra(palette[15]),
+        test_opaque_from_bgra(palette[2]),
+        test_masked_from_bgra(palette[9]),
+    ])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 8bpp with palette and mask" {
+    let palette: [[u8; 4]; 4] = [
+        [10, 20, 30, 255],
+        [40, 50, 60, 255],
+        [70, 80, 90, 255],
+        [100, 110, 120, 255],
+    ]
+    let xor_rows: [Vec<u8>; 2] = [test_pack_8bpp([1, 1, 0]), test_pack_8bpp([2, 0, 3])]
+    let mask_rows: [Vec<u8>; 2] = [
+        test_pack_mask([true, false, false]),
+        test_pack_mask([false, false, false]),
+    ]
+    let payload = test_dib(3u32, 2u32, 8u16, 4u32, palette, xor_rows, mask_rows)
+    let image = test_decode_entry(3u8, 2u8, payload.view_of())?
+    let expected = test_flatten_rgba([
+        test_opaque_from_bgra(palette[2]),
+        test_opaque_from_bgra(palette[0]),
+        test_opaque_from_bgra(palette[3]),
+        test_masked_from_bgra(palette[1]),
+        test_opaque_from_bgra(palette[1]),
+        test_opaque_from_bgra(palette[0]),
+    ])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 16bpp 555 with mask" {
+    // X1R5G5B5 little-endian: pure red then pure green, verifying 5->8 bit replication.
+    let row0: Vec<u8> = Vec.with_capacity(4u64)
+    row0.push_byte(0x00u8)
+    row0.push_byte(0x7Cu8)
+    row0.push_byte(0xE0u8)
+    row0.push_byte(0x03u8)
+    let xor_rows: [Vec<u8>; 1] = [row0]
+    let mask_rows: [Vec<u8>; 1] = [test_pack_mask([false, true])]
+    let payload = test_dib(2u32, 1u32, 16u16, 0u32, [], xor_rows, mask_rows)
+    let image = test_decode_entry(2u8, 1u8, payload.view_of())?
+    let expected = test_flatten_rgba([[255, 0, 0, 255], [0, 255, 0, 0]])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 24bpp with mask" {
+    let xor_rows: [Vec<u8>; 2] = [
+        test_pack_bgr24([[4, 8, 12], [5, 10, 15], [6, 12, 18]]),
+        test_pack_bgr24([[1, 2, 3], [2, 4, 6], [3, 6, 9]]),
+    ]
+    let mask_rows: [Vec<u8>; 2] = [
+        test_pack_mask([false, true, false]),
+        test_pack_mask([false, false, false]),
+    ]
+    let payload = test_dib(3u32, 2u32, 24u16, 0u32, [], xor_rows, mask_rows)
+    let image = test_decode_entry(3u8, 2u8, payload.view_of())?
+    let expected = test_flatten_rgba([
+        [1, 2, 3, 255],
+        [2, 4, 6, 255],
+        [3, 6, 9, 255],
+        [4, 8, 12, 255],
+        [5, 10, 15, 0],
+        [6, 12, 18, 255],
+    ])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 32bpp using alpha over mask" {
+    let xor_rows: [Vec<u8>; 2] = [
+        test_pack_bgra32([[10, 11, 12, 0], [13, 14, 15, 200], [16, 17, 18, 255]]),
+        test_pack_bgra32([[1, 2, 3, 255], [4, 5, 6, 128], [7, 8, 9, 0]]),
+    ]
+    let mask_rows: [Vec<u8>; 2] = [
+        test_pack_mask([false, false, false]),
+        test_pack_mask([false, true, false]),
+    ]
+    let payload = test_dib(3u32, 2u32, 32u16, 0u32, [], xor_rows, mask_rows)
+    let image = test_decode_entry(3u8, 2u8, payload.view_of())?
+    let expected = test_flatten_rgba([
+        [1, 2, 3, 255],
+        [4, 5, 6, 128],
+        [7, 8, 9, 0],
+        [10, 11, 12, 0],
+        [13, 14, 15, 200],
+        [16, 17, 18, 255],
+    ])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 32bpp zero alpha falls back to mask" {
+    let xor_rows: [Vec<u8>; 1] = [test_pack_bgra32([[10, 11, 12, 0], [13, 14, 15, 0]])]
+    let mask_rows: [Vec<u8>; 1] = [test_pack_mask([false, true])]
+    let payload = test_dib(2u32, 1u32, 32u16, 0u32, [], xor_rows, mask_rows)
+    let image = test_decode_entry(2u8, 1u8, payload.view_of())?
+    let expected = test_flatten_rgba([[10, 11, 12, 255], [13, 14, 15, 0]])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 32bpp doubled height without mask bytes" {
+    let header = test_dib_header(1, 2, 32u16, 0u32)
+    let out = std.bytes.Bytes.from_vec(move header)
+    let row = test_pack_bgra32([[1, 2, 3, 200]])
+    out.push_bytes(row.view_of())
+    let payload = std.bytes.Bytes.into_vec(move out)
+    test_validate_entry(1u8, 1u8, payload.view_of())?
+    let image = test_decode_entry(1u8, 1u8, payload.view_of())?
+    let expected = test_flatten_rgba([[1, 2, 3, 200]])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes 32bpp without mask using alpha bytes" {
+    let xor_rows: [Vec<u8>; 1] = [test_pack_bgra32([[1, 2, 3, 7], [4, 5, 6, 0]])]
+    let payload = test_dib(2u32, 1u32, 32u16, 0u32, [], xor_rows, [])
+    let image = test_decode_entry(2u8, 1u8, payload.view_of())?
+    let expected = test_flatten_rgba([[1, 2, 3, 7], [4, 5, 6, 0]])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "clamps palette to bit depth" {
+    let palette: Vec<[u8; 4]> = Vec.with_capacity(256u64)
+    for i in 0u32..256 {
+        let v = i.to_u8()
+        palette.push([v, v, v, 255u8])
+    }
+    let xor_rows: [Vec<u8>; 1] = [test_pack_8bpp([7])]
+    let mask_rows: [Vec<u8>; 1] = [test_pack_mask([false])]
+    let payload = test_dib(1u32, 1u32, 8u16, 300u32, palette.view_of(), xor_rows, mask_rows)
+    let image = test_decode_entry(1u8, 1u8, payload.view_of())?
+    let expected = test_flatten_rgba([[7, 7, 7, 255]])
+    test_assert_bytes_eq(image.rgba_data(), expected.view_of())
+}
+
+test "decodes odd-width 1bpp stride boundary across 31 32 33 pixels" {
+    let palette: [[u8; 4]; 2] = [[0, 0, 200, 255], [0, 220, 0, 255]]
+    let widths: [u32; 3] = [31u32, 32u32, 33u32]
+    for wi in 0u64..widths.len() {
+        let w = widths[wi]
+        let indices: Vec<u8> = Vec.with_capacity(w.to_u64())
+        let mask: Vec<bool> = Vec.with_capacity(w.to_u64())
+        let expected_out = std.bytes.Bytes.with_capacity(w.to_u64() * 4u64)
+        for x in 0u32..w {
+            let idx = (x % 2u32).to_u8()
+            let trans = (x % 5u32) == 0u32
+            indices.push(idx)
+            mask.push(trans)
+            let p = palette[idx.to_u64()]
+            expected_out.push_byte(p[2])
+            expected_out.push_byte(p[1])
+            expected_out.push_byte(p[0])
+            expected_out.push_byte(if trans { 0u8 } else { 255u8 })
+        }
+        let xor_rows: [Vec<u8>; 1] = [test_pack_1bpp(indices.view_of())]
+        let mask_rows: [Vec<u8>; 1] = [test_pack_mask(mask.view_of())]
+        let payload = test_dib(w, 1u32, 1u16, 2u32, palette, xor_rows, mask_rows)
+        let layout = parse_dib_layout(payload.view_of(), w, 1u32)?
+        let expected_stride: u64 = if w <= 32 { 4u64 } else { 8u64 }
+        assert layout.xor_stride == expected_stride
+        assert layout.mask_stride == expected_stride
+        test_validate_entry(w.to_u8(), 1u8, payload.view_of())?
+        let image = test_decode_entry(w.to_u8(), 1u8, payload.view_of())?
+        test_assert_bytes_eq(image.rgba_data(), expected_out.view_of())
+    }
+}
+
+test "decodes png payloads for all 8bit color types" {
+    let gray = test_png_bytes_8(2u32, 2u32, .Grayscale, [10, 20, 30, 40])?
+    let gray_img = test_decode_entry(2u8, 2u8, gray.view_of())?
+    test_validate_entry(2u8, 2u8, gray.view_of())?
+    assert gray_img.width() == 2 && gray_img.height() == 2
+    test_assert_bytes_eq(
+        gray_img.rgba_data(),
+        test_flatten_rgba([
+            [10, 10, 10, 255],
+            [20, 20, 20, 255],
+            [30, 30, 30, 255],
+            [40, 40, 40, 255],
+        ]).view_of(),
+    )
+
+    let ga = test_png_bytes_8(2u32, 2u32, .GrayscaleAlpha, [10, 1, 20, 2, 30, 3, 40, 4])?
+    let ga_img = test_decode_entry(2u8, 2u8, ga.view_of())?
+    test_validate_entry(2u8, 2u8, ga.view_of())?
+    test_assert_bytes_eq(
+        ga_img.rgba_data(),
+        test_flatten_rgba([
+            [10, 10, 10, 1],
+            [20, 20, 20, 2],
+            [30, 30, 30, 3],
+            [40, 40, 40, 4],
+        ]).view_of(),
+    )
+
+    let rgb = test_png_bytes_8(2u32, 2u32, .Rgb, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?
+    let rgb_img = test_decode_entry(2u8, 2u8, rgb.view_of())?
+    test_validate_entry(2u8, 2u8, rgb.view_of())?
+    test_assert_bytes_eq(
+        rgb_img.rgba_data(),
+        test_flatten_rgba([
+            [1, 2, 3, 255],
+            [4, 5, 6, 255],
+            [7, 8, 9, 255],
+            [10, 11, 12, 255],
+        ]).view_of(),
+    )
+
+    let rgba = test_png_bytes_8(
+        2u32,
+        2u32,
+        .Rgba,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    )?
+    let rgba_img = test_decode_entry(2u8, 2u8, rgba.view_of())?
+    test_validate_entry(2u8, 2u8, rgba.view_of())?
+    test_assert_bytes_eq(
+        rgba_img.rgba_data(),
+        test_flatten_rgba([
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [9, 10, 11, 12],
+            [13, 14, 15, 16],
+        ]).view_of(),
+    )
+}
+
+test "decodes 16bit and sub-byte grayscale png normalized to 8bit rgba" {
+    let gray16 = test_png_bytes(1u32, 2u32, .Grayscale, .Sixteen, [0x12, 0xFF, 0xAB, 0x00])?
+    let img16 = test_decode_entry(1u8, 2u8, gray16.view_of())?
+    test_assert_bytes_eq(
+        img16.rgba_data(),
+        test_flatten_rgba([[0x12, 0x12, 0x12, 255], [0xAB, 0xAB, 0xAB, 255]]).view_of(),
+    )
+
+    let rgb16 = test_png_bytes(
+        1u32,
+        1u32,
+        .Rgb,
+        .Sixteen,
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+    )?
+    let rgb16_img = test_decode_entry(1u8, 1u8, rgb16.view_of())?
+    test_assert_bytes_eq(rgb16_img.rgba_data(), test_flatten_rgba([[0x11, 0x33, 0x55, 255]]).view_of())
+
+    // 1-bit grayscale: MSB first [1, 0, 1, 0] -> [255, 0, 255, 0] when expanded to 8-bit.
+    let gray1 = test_png_bytes(4u32, 1u32, .Grayscale, .One, [0xA0])?
+    let gray1_img = test_decode_entry(4u8, 1u8, gray1.view_of())?
+    test_assert_bytes_eq(
+        gray1_img.rgba_data(),
+        test_flatten_rgba([
+            [255, 255, 255, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [0, 0, 0, 255],
+        ]).view_of(),
+    )
+}
+
+test "decodes 16bit png payload stripped to 8bit" {
+    let pixels: [u8; 8] = [0xABu8, 0x11u8, 0xCDu8, 0x22u8, 0xEFu8, 0x33u8, 0x40u8, 0x44u8]
+    let rgba16 = test_png_bytes(1u32, 1u32, .Rgba, .Sixteen, pixels)?
+    let img = test_decode_entry(1u8, 1u8, rgba16.view_of())?
+    test_assert_bytes_eq(img.rgba_data(), test_flatten_rgba([[0xABu8, 0xCDu8, 0xEFu8, 0x40u8]]).view_of())
+}
+
+test "rejects apng payload in both validate and decode" {
+    let enc = fc.png.Encoder.new(2u32, 2u32)
+    fc.png.Encoder.set_color(mut enc, .Rgba)
+    fc.png.Encoder.set_depth(mut enc, .Eight)
+    fc.png.Encoder.set_animated(mut enc, 2u32, 0u32)?
+    let w = fc.png.Encoder.write_header(move enc)?
+    let frame: Vec<u8> = Vec.filled(16u64, 0u8)
+    let wr = try {
+        fc.png.Writer.write_image_data(mut w, frame.view_of())?
+        fc.png.Writer.write_image_data(mut w, frame.view_of())?
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            fc.png.Writer.abort(move w)
+            fail err
+        },
+    }
+    let apng = fc.png.Writer.finish(move w)?
+    let container = test_single_entry_container(2u8, 2u8, 1u16, 32u16, apng.view_of())
+    let entry = test_first_entry(container.view_of())?
+    assert entry.is_png()
+    let v_res = try { entry.validate()? }
+    assert v_res.is_err()
+    let d_res = try { entry.decode()? }
+    assert d_res.is_err()
+}
+
+test "validate matches decode admission" {
+    let bad_hdr = test_dib_header(2, 2, 24u16, 0u32)
+    let bad_buf = std.bytes.Bytes.from_vec(move bad_hdr)
+    let pad: Vec<u8> = Vec.filled(8u64, 0u8)
+    bad_buf.push_bytes(pad.view_of())
+    let bad_payload = std.bytes.Bytes.into_vec(move bad_buf)
+    let bad_entry = test_first_entry(test_single_entry_container(2u8, 1u8, 1u16, 32u16, bad_payload.view_of()).view_of())?
+    let bad_v = try { bad_entry.validate()? }
+    let bad_d = try { bad_entry.decode()? }
+    assert bad_v.is_err() && bad_d.is_err()
+
+    let good_payload = test_dib(
+        1u32,
+        1u32,
+        32u16,
+        0u32,
+        [],
+        [test_pack_bgra32([[1, 2, 3, 4]])],
+        [test_pack_mask([false])],
+    )
+    let good_entry = test_first_entry(test_single_entry_container(1u8, 1u8, 1u16, 32u16, good_payload.view_of()).view_of())?
+    good_entry.validate()?
+    let _img = good_entry.decode()?
+}
+
+test "entry accessors report stored fields" {
+    let payload = test_dib(
+        2u32,
+        1u32,
+        32u16,
+        0u32,
+        [],
+        [test_pack_bgra32([[1, 2, 3, 4], [5, 6, 7, 8]])],
+        [],
+    )
+    let entry = test_first_entry(test_single_entry_container(0u8, 0u8, 1u16, 32u16, payload.view_of()).view_of())?
+    assert entry.width() == 256
+    assert entry.height() == 256
+    assert entry.color_count() == 0
+    assert entry.reserved() == 0
+    assert entry.planes_or_hotspot_x() == 1
+    assert entry.bits_per_pixel() == 32
+    assert !entry.is_png()
+    assert entry.data().len() == 48
+}
+
+test "dib layout accepts valid out-of-order non-overlapping directory entries" {
+    let p1 = test_dib(1u32, 1u32, 32u16, 0u32, [], [test_pack_bgra32([[10, 20, 30, 255]])], [])
+    let p2 = test_dib(1u32, 1u32, 32u16, 0u32, [], [test_pack_bgra32([[40, 50, 60, 255]])], [])
+    let header_len: u32 = 6 + 2 * 16
+    let payload = std.bytes.Bytes.with_capacity(p1.len() + p2.len())
+    payload.push_bytes(p2.view_of())
+    payload.push_bytes(p1.view_of())
+    let specs: [TestDirEntrySpec; 2] = [
+        TestDirEntrySpec {
+            width: 1u8,
+            height: 1u8,
+            word1: 1u16,
+            word2: 32u16,
+            size: p1.len().to_u32(),
+            offset: header_len + p2.len().to_u32(),
+        },
+        TestDirEntrySpec {
+            width: 1u8,
+            height: 1u8,
+            word1: 1u16,
+            word2: 32u16,
+            size: p2.len().to_u32(),
+            offset: header_len,
+        },
+    ]
+    let container = test_multi_entry_container(specs, payload.view_of())
+    let dir = IconDir.read(container.view_of())?
+    assert dir.entries().len() == 2
+    let .Some(e0) = dir.entries.get_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(e1) = dir.entries.get_view(1u64) else {
+        assert false
+        return
+    }
+    let i0 = e0.decode()?
+    let i1 = e1.decode()?
+    test_assert_bytes_eq(i0.rgba_data(), test_flatten_rgba([[10, 20, 30, 255]]).view_of())
+    test_assert_bytes_eq(i1.rgba_data(), test_flatten_rgba([[40, 50, 60, 255]]).view_of())
+}

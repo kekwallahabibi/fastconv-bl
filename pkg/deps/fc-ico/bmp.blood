@@ -1,0 +1,442 @@
+namespace fc.ico
+
+// BMP DIB entry codec: 1/4/8/16/24/32 bpp decoding and 32 bpp encoding.
+//
+// Only uncompressed bottom-up `BITMAPINFOHEADER` (40-byte) DIBs are accepted.
+// `BI_BITFIELDS` / RLE and top-down (negative height) DIBs are rejected with
+// typed `Error.Format` diagnostics. A 32-bpp entry may omit the AND mask bytes
+// (legacy icons): its alpha channel is authoritative, and the mask is only a
+// fallback when every pixel's alpha byte is zero.
+
+/// Fixed byte length of `BITMAPINFOHEADER`.
+priv const DIB_HEADER_BYTES: u64 = 40
+
+/// Sub-byte palette index packing modes for indexed DIBs.
+@derive(Copy, Eq)
+priv enum IndexedBits {
+    One,
+    Four,
+    Eight,
+}
+
+/// Supported pixel encodings in an ICO BMP DIB entry.
+@derive(Copy, Eq)
+priv enum SampleKind {
+    Bgra32,
+    Bgr24,
+    Bgr555,
+    Indexed(IndexedBits),
+}
+
+priv fn SampleKind.from_bpp(bpp: u16) -> SampleKind fails { Error } {
+    match bpp {
+        1 => .Indexed(.One),
+        4 => .Indexed(.Four),
+        8 => .Indexed(.Eight),
+        16 => .Bgr555,
+        24 => .Bgr24,
+        32 => .Bgra32,
+        other => fail err_format("unsupported ICO BMP bit depth ${other}"),
+    }
+}
+
+priv fn SampleKind.is_indexed(kind: SampleKind) -> bool {
+    match kind {
+        .Indexed(_) => true,
+        _ => false,
+    }
+}
+
+priv fn SampleKind.is_bgra32(kind: SampleKind) -> bool {
+    kind == .Bgra32
+}
+
+/// Pure validated layout of a 40-byte uncompressed bottom-up BMP DIB payload.
+///
+/// Computed identically by `dib_validate` and `dib_decode` so admission and
+/// pixel decoding cannot diverge. Kept compact (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq)
+priv struct DibLayout {
+    priv width: u32
+    priv height: u32
+    priv palette_entries: u16
+    priv kind: SampleKind
+    priv has_mask: bool
+    priv xor_offset: u64
+    priv xor_stride: u64
+    priv mask_offset: u64
+    priv mask_stride: u64
+    priv rgba_len: u64
+}
+
+/// Validate the DIB header and compute every offset, stride, and output byte count.
+priv fn parse_dib_layout(data: [u8], entry_width: u32, entry_height: u32) -> DibLayout fails { Error } {
+    if data.len() < DIB_HEADER_BYTES {
+        fail err_format("truncated ICO BMP DIB header")
+    }
+    let dib_size = match read_u32_le(data, 0u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    if dib_size != 40 {
+        fail err_format("unsupported ICO BMP DIB header size ${dib_size} (expected 40)")
+    }
+    let raw_width = match read_i32_le(data, 4u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    let raw_height = match read_i32_le(data, 8u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    let planes = match read_u16_le(data, 12u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    let bpp = match read_u16_le(data, 14u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    let compression = match read_u32_le(data, 16u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+    let clr_used = match read_u32_le(data, 32u64) {
+        .Some(v) => v,
+        .None => fail err_format("truncated ICO BMP DIB header"),
+    }
+
+    if raw_width < 0 {
+        fail err_format("ICO BMP has a negative width")
+    }
+    let stored_width = raw_width.to_u32()
+    if stored_width != entry_width {
+        fail err_format("ICO BMP width ${stored_width} does not match the directory entry width ${entry_width}")
+    }
+    if raw_height < 0 {
+        fail err_format("ICO BMP has a negative height")
+    }
+    let stored_height = raw_height.to_u32()
+    let doubled_height = std.u32.checked_mul(entry_height, 2u32) catch {
+        std.Overflow => fail err_format("ICO BMP height overflows"),
+    }
+    let has_mask_declared = if stored_height == entry_height {
+        false
+    } else if stored_height == doubled_height {
+        true
+    } else {
+        fail err_format("ICO BMP height ${stored_height} is neither ${entry_height} nor ${doubled_height}")
+    }
+    if planes != 1 {
+        fail err_format("unsupported ICO BMP plane count ${planes} (expected 1)")
+    }
+    if compression != 0 {
+        fail err_format("unsupported ICO BMP compression ${compression} (expected uncompressed)")
+    }
+    let kind = SampleKind.from_bpp(bpp)?
+
+    // `biClrUsed` is advisory: indices address at most `2^bpp` entries, so a
+    // larger declared count is clamped (Windows behavior) instead of shifting
+    // the XOR bitmap offset past the actual data.
+    let palette_entries: u64 = if kind.is_indexed() {
+        let max_entries = 1u64 << bpp.to_u64()
+        if clr_used == 0 {
+            max_entries
+        } else {
+            std.num.min(clr_used.to_u64(), max_entries)
+        }
+    } else {
+        0u64
+    }
+    let palette_len = match checked_mul_u64(palette_entries, 4u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP palette size overflows"),
+    }
+    let xor_offset = match checked_add_u64(DIB_HEADER_BYTES, palette_len) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP palette size overflows"),
+    }
+    let row_bits = match checked_mul_u64(bpp.to_u64(), entry_width.to_u64()) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP row size overflows"),
+    }
+    let xor_words = match checked_div_ceil_u64(row_bits, 32u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP row size overflows"),
+    }
+    let xor_stride = match checked_mul_u64(xor_words, 4u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP row size overflows"),
+    }
+    let xor_len = match checked_mul_u64(xor_stride, entry_height.to_u64()) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP bitmap size overflows"),
+    }
+    let xor_end = match checked_add_u64(xor_offset, xor_len) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP bitmap size overflows"),
+    }
+    if xor_end > data.len() {
+        if xor_offset > data.len() {
+            fail err_format("truncated ICO BMP palette")
+        }
+        fail err_format("truncated ICO BMP XOR bitmap")
+    }
+
+    let (has_mask, mask_offset, mask_stride) = if has_mask_declared {
+        let mask_words = match checked_div_ceil_u64(entry_width.to_u64(), 32u64) {
+            .Some(v) => v,
+            .None => fail err_format("ICO BMP mask row size overflows"),
+        }
+        let m_stride = match checked_mul_u64(mask_words, 4u64) {
+            .Some(v) => v,
+            .None => fail err_format("ICO BMP mask row size overflows"),
+        }
+        let mask_len = match checked_mul_u64(m_stride, entry_height.to_u64()) {
+            .Some(v) => v,
+            .None => fail err_format("ICO BMP mask size overflows"),
+        }
+        let mask_end = match checked_add_u64(xor_end, mask_len) {
+            .Some(v) => v,
+            .None => fail err_format("ICO BMP mask size overflows"),
+        }
+        if mask_end > data.len() {
+            // Legacy 32-bpp icons often double `biHeight` without writing AND
+            // mask bytes; accept only when the buffer ends exactly at `xor_end`.
+            if kind.is_bgra32() && data.len() == xor_end {
+                (false, xor_end, 0u64)
+            } else {
+                fail err_format("truncated ICO BMP AND mask")
+            }
+        } else {
+            (true, xor_end, m_stride)
+        }
+    } else {
+        (false, xor_end, 0u64)
+    }
+
+    let rgba_len = match checked_rgba_len(entry_width, entry_height) {
+        .Some(v) => v,
+        .None => fail err_format("ICO canvas size overflow"),
+    }
+
+    DibLayout {
+        width: entry_width,
+        height: entry_height,
+        palette_entries: palette_entries.to_u16(),
+        kind: kind,
+        has_mask: has_mask,
+        xor_offset: xor_offset,
+        xor_stride: xor_stride,
+        mask_offset: mask_offset,
+        mask_stride: mask_stride,
+        rgba_len: rgba_len,
+    }
+}
+
+/// Byte offset of bottom-up XOR row corresponding to top-down output row `dest_y`.
+priv fn DibLayout.xor_row_start(layout: DibLayout, dest_y: u64) -> u64 {
+    let source_y = layout.height.to_u64() - 1 - dest_y
+    layout.xor_offset + source_y * layout.xor_stride
+}
+
+/// Byte offset of bottom-up AND-mask row corresponding to top-down output row `dest_y`.
+priv fn DibLayout.mask_row_start(layout: DibLayout, dest_y: u64) -> u64 {
+    let source_y = layout.height.to_u64() - 1 - dest_y
+    layout.mask_offset + source_y * layout.mask_stride
+}
+
+/// Expand a 5-bit channel value to 8-bit full range using bit replication.
+priv fn expand_five_bits(value: u16) -> u8 {
+    let masked = (value & 0x1F).to_u8()
+    (masked << 3) | (masked >> 2)
+}
+
+/// Read whether pixel `x`'s MSB-first bit is set in an AND-mask row slice.
+priv fn mask_bit_is_set(data: [u8], mask_row_start: u64, x: u64) -> bool {
+    let byte = data[mask_row_start + (x / 8)]
+    let shift = (7 - (x % 8)).to_u8()
+    ((byte >> shift) & 1u8) == 1u8
+}
+
+/// Extract a palette index from an indexed XOR row slice.
+priv fn sample_palette_index(data: [u8], xor_row_start: u64, bits: IndexedBits, x: u64) -> u64 {
+    match bits {
+        .One => {
+            let byte = data[xor_row_start + (x / 8)]
+            let shift = (7 - (x % 8)).to_u8()
+            ((byte >> shift) & 1u8).to_u64()
+        },
+        .Four => {
+            let byte = data[xor_row_start + (x / 2)]
+            if (x % 2) == 0 {
+                (byte >> 4).to_u64()
+            } else {
+                (byte & 0x0F).to_u64()
+            }
+        },
+        .Eight => data[xor_row_start + x].to_u64(),
+    }
+}
+
+/// Validate a BMP DIB entry payload without decoding pixels.
+priv fn dib_validate(data: [u8], entry_width: u32, entry_height: u32) -> () fails { Error } {
+    let _layout = parse_dib_layout(data, entry_width, entry_height)?
+}
+
+/// Decode a validated BMP DIB entry payload (no `BITMAPFILEHEADER`) into RGBA pixels.
+priv fn dib_decode(data: [u8], entry_width: u32, entry_height: u32) -> Vec<u8> fails { Error } {
+    let layout = parse_dib_layout(data, entry_width, entry_height)?
+    let width = layout.width.to_u64()
+    let height = layout.height.to_u64()
+    let palette_count = layout.palette_entries.to_u64()
+    let out = std.bytes.Bytes.with_capacity(layout.rgba_len)
+    let any_nonzero_alpha = false
+    for y in 0u64..height {
+        let xor_row = layout.xor_row_start(y)
+        let mask_row = if layout.has_mask { layout.mask_row_start(y) } else { 0u64 }
+        for x in 0u64..width {
+            let (r, g, b, a): (u8, u8, u8, u8) = match layout.kind {
+                .Bgra32 => {
+                    let px = xor_row + x * 4
+                    let alpha = data[px + 3]
+                    if alpha != 0 {
+                        any_nonzero_alpha = true
+                    }
+                    (data[px + 2], data[px + 1], data[px], alpha)
+                },
+                .Bgr24 => {
+                    let px = xor_row + x * 3
+                    let alpha: u8 = if layout.has_mask && mask_bit_is_set(data, mask_row, x) {
+                        0u8
+                    } else {
+                        255u8
+                    }
+                    (data[px + 2], data[px + 1], data[px], alpha)
+                },
+                .Bgr555 => {
+                    let px = xor_row + x * 2
+                    let word = std.bytes.load_u16_le(data, px)
+                    let red = expand_five_bits((word >> 10) & 0x1F)
+                    let green = expand_five_bits((word >> 5) & 0x1F)
+                    let blue = expand_five_bits(word & 0x1F)
+                    let alpha: u8 = if layout.has_mask && mask_bit_is_set(data, mask_row, x) {
+                        0u8
+                    } else {
+                        255u8
+                    }
+                    (red, green, blue, alpha)
+                },
+                .Indexed(bits) => {
+                    let idx = sample_palette_index(data, xor_row, bits, x)
+                    if idx >= palette_count {
+                        fail err_format("ICO BMP palette index ${idx} is out of range (${palette_count} entries)")
+                    }
+                    let pal = DIB_HEADER_BYTES + idx * 4
+                    let alpha: u8 = if layout.has_mask && mask_bit_is_set(data, mask_row, x) {
+                        0u8
+                    } else {
+                        255u8
+                    }
+                    (data[pal + 2], data[pal + 1], data[pal], alpha)
+                },
+            }
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+            out.push_byte(a)
+        }
+    }
+    // Legacy 32-bpp icons often leave every alpha byte at zero and encode
+    // transparency solely in the AND mask; apply the mask only in that case.
+    if layout.kind.is_bgra32() && layout.has_mask && !any_nonzero_alpha {
+        for y in 0u64..height {
+            let mask_row = layout.mask_row_start(y)
+            let row_base = y * width * 4
+            for x in 0u64..width {
+                let alpha: u8 = if mask_bit_is_set(data, mask_row, x) { 0u8 } else { 255u8 }
+                out.set(row_base + x * 4 + 3, alpha)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode RGBA pixels as a 32-bpp bottom-up BMP DIB with a 1-bpp AND mask
+/// marking fully transparent (`alpha == 0`) pixels MSB-first.
+priv fn dib_encode(width: u64, height: u64, rgba: [u8]) -> Vec<u8> fails { Error } {
+    let xor_stride = match checked_mul_u64(width, 4u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP row size overflows"),
+    }
+    let mask_words = match checked_div_ceil_u64(width, 32u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP mask row size overflows"),
+    }
+    let mask_stride = match checked_mul_u64(mask_words, 4u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP mask row size overflows"),
+    }
+    let xor_len = match checked_mul_u64(xor_stride, height) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP bitmap size overflows"),
+    }
+    let mask_len = match checked_mul_u64(mask_stride, height) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP mask size overflows"),
+    }
+    let size_image = match checked_add_u64(xor_len, mask_len) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP image size overflows"),
+    }
+    let total = match checked_add_u64(DIB_HEADER_BYTES, size_image) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP image size overflows"),
+    }
+    let doubled_height = match checked_mul_u64(height, 2u64) {
+        .Some(v) => v,
+        .None => fail err_format("ICO BMP height overflows"),
+    }
+    if size_image > MAX_U32_U64 || width > 2147483647u64 || doubled_height > 2147483647u64 {
+        fail err_format("ICO BMP dimensions exceed BITMAPINFOHEADER limits")
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(40u32)
+    out.push_u32_le(width.to_u32())
+    out.push_u32_le(doubled_height.to_u32())
+    out.push_u16_le(1u16)
+    out.push_u16_le(32u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(size_image.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    for y in 0u64..height {
+        let source_y = height - 1 - y
+        let row_base = source_y * xor_stride
+        for x in 0u64..width {
+            let px = row_base + x * 4
+            out.push_byte(rgba[px + 2])
+            out.push_byte(rgba[px + 1])
+            out.push_byte(rgba[px])
+            out.push_byte(rgba[px + 3])
+        }
+    }
+    for y in 0u64..height {
+        let source_y = height - 1 - y
+        let row_base = source_y * xor_stride
+        for byte_index in 0u64..mask_stride {
+            let mask_byte: u8 = 0
+            let x_base = byte_index * 8
+            for bit in 0u64..8 {
+                let x = x_base + bit
+                if x < width && rgba[row_base + x * 4 + 3] == 0 {
+                    mask_byte = mask_byte | (1u8 << (7 - bit).to_u8())
+                }
+            }
+            out.push_byte(mask_byte)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

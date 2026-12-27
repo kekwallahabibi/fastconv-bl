@@ -8,6 +8,7 @@ Workspace {
         "pkg/deps/fc-yuv",
         "pkg/deps/fc-jpeg-dec",
         "pkg/deps/fc-jpeg-enc",
+        "pkg/deps/fc-ico",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

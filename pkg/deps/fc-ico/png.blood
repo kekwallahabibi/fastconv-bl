@@ -1,0 +1,190 @@
+namespace fc.ico
+
+// PNG-in-ICO validation, decoding, and encoding built on `fc.png`.
+//
+// `png_validate` and `png_decode` share `png_open_and_check` so APNG rejection,
+// limits enforcement, and IHDR dimension matching cannot diverge.
+
+/// Precomputed post-transform 8-bit PNG frame layout validated against entry dimensions.
+@derive(Copy, Eq)
+priv struct PngLayout {
+    priv width: u64
+    priv height: u64
+    priv channels: u64
+    priv buffer_size: u64
+    priv rgba_len: u64
+}
+
+/// Build and validate the expected 8-bit normalized output buffer layout for `reader`.
+priv fn PngLayout.from_reader(reader: fc.png.Reader, width: u32, height: u32) -> PngLayout fails { Error } {
+    let (color_type, bit_depth) = fc.png.Reader.output_color_type(reader)
+    let channels: u64 = match (color_type, bit_depth) {
+        (.Grayscale, .Eight) => 1u64,
+        (.GrayscaleAlpha, .Eight) => 2u64,
+        (.Rgb, .Eight) => 3u64,
+        (.Rgba, .Eight) => 4u64,
+        _ => fail err_format("unsupported embedded PNG color type or bit depth after transformations"),
+    }
+    let buffer_size = match fc.png.Reader.output_buffer_size(reader) {
+        .Some(v) => v,
+        .None => fail err_format("embedded PNG output size exceeds addressable memory"),
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = match checked_mul_u64(w, channels) {
+        .Some(v) => v,
+        .None => fail err_format("embedded PNG output size overflow"),
+    }
+    let expected_len = match checked_mul_u64(row_bytes, h) {
+        .Some(v) => v,
+        .None => fail err_format("embedded PNG output size overflow"),
+    }
+    if buffer_size != expected_len {
+        fail err_format("embedded PNG output size does not match its dimensions")
+    }
+    let rgba_len = match checked_rgba_len(width, height) {
+        .Some(v) => v,
+        .None => fail err_format("ICO canvas size overflow"),
+    }
+    PngLayout {
+        width: w,
+        height: h,
+        channels: channels,
+        buffer_size: buffer_size,
+        rgba_len: rgba_len,
+    }
+}
+
+/// Open an embedded PNG reader with normalized 8-bit output, capped memory, APNG
+/// rejection, and strict IHDR dimension matching against the directory entry.
+priv fn png_open_and_check(data: [u8], width: u32, height: u32) -> fc.png.Reader fails { Error } {
+    let decoder = fc.png.Decoder.new(data)
+    fc.png.Decoder.set_transformations(mut decoder, fc.png.Transformations.normalize_to_color8())
+    fc.png.Decoder.set_limits(mut decoder, fc.png.Limits { bytes: MAX_RESOURCE_BYTES })
+    let reader = fc.png.Decoder.read_info(move decoder) catch {
+        err => fail err_format("invalid embedded PNG: ${std.text.show(err)}"),
+    }
+    let info = fc.png.Reader.info(reader)
+    if fc.png.Info.animation_control(info).is_some() {
+        fail err_format("animated PNG (APNG) is not supported inside ICO entries")
+    }
+    if info.width != width || info.height != height {
+        fail err_format("embedded PNG is ${info.width}x${info.height} but the ICO entry declares ${width}x${height}")
+    }
+    reader
+}
+
+/// Validate an embedded PNG header, chunk stream, CRCs, and `IEND` trailer without
+/// inflating pixel data.
+priv fn png_validate(data: [u8], width: u32, height: u32) -> () fails { Error } {
+    let reader = png_open_and_check(data, width, height)?
+    fc.png.Reader.finish(mut reader) catch {
+        err => fail err_format("invalid embedded PNG trailer: ${std.text.show(err)}"),
+    }
+}
+
+/// Decode an embedded PNG payload whose `IHDR` dimensions match the directory entry.
+priv fn png_decode(data: [u8], width: u32, height: u32) -> IconImage fails { Error } {
+    let reader = png_open_and_check(data, width, height)?
+    let layout = PngLayout.from_reader(reader, width, height)?
+    let buffer: Vec<u8> = Vec.filled(layout.buffer_size, 0u8)
+    let frame = fc.png.Reader.next_frame(mut reader, mut buffer.view_of_mut()) catch {
+        err => fail err_format("failed to decode embedded PNG: ${std.text.show(err)}"),
+    }
+    fc.png.Reader.finish(mut reader) catch {
+        err => fail err_format("invalid embedded PNG trailer: ${std.text.show(err)}"),
+    }
+    let rgba = expand_png_to_rgba(move buffer, frame, layout, width, height)?
+    IconImage.from_rgba_data(width, height, rgba)
+}
+
+/// Expand validated 8-bit post-transform PNG samples into tightly packed RGBA.
+priv fn expand_png_to_rgba(
+    move buffer: Vec<u8>,
+    frame: fc.png.FrameInfo,
+    layout: PngLayout,
+    width: u32,
+    height: u32,
+) -> Vec<u8> fails { Error } {
+    if frame.width != width || frame.height != height {
+        fail err_format("embedded PNG frame dimensions do not match the ICO entry")
+    }
+    if frame.bit_depth != .Eight {
+        fail err_format("unsupported embedded PNG bit depth ${std.text.show(frame.bit_depth)}")
+    }
+    let expected_line_size = layout.width * layout.channels
+    if frame.line_size != expected_line_size {
+        fail err_format("embedded PNG frame line size ${frame.line_size} does not match expected ${expected_line_size}")
+    }
+    if buffer.len() != layout.buffer_size {
+        fail err_format("embedded PNG frame buffer length does not match layout")
+    }
+    if frame.color_type == .Rgba {
+        return buffer
+    }
+    let src = buffer.view_of()
+    let out = std.bytes.Bytes.with_capacity(layout.rgba_len)
+    for y in 0u64..layout.height {
+        let row_start = y * frame.line_size
+        match frame.color_type {
+            .Grayscale => {
+                for x in 0u64..layout.width {
+                    let v = src[row_start + x]
+                    out.push_byte(v)
+                    out.push_byte(v)
+                    out.push_byte(v)
+                    out.push_byte(255u8)
+                }
+            },
+            .GrayscaleAlpha => {
+                for x in 0u64..layout.width {
+                    let px = row_start + x * 2
+                    let v = src[px]
+                    out.push_byte(v)
+                    out.push_byte(v)
+                    out.push_byte(v)
+                    out.push_byte(src[px + 1])
+                }
+            },
+            .Rgb => {
+                for x in 0u64..layout.width {
+                    let px = row_start + x * 3
+                    out.push_byte(src[px])
+                    out.push_byte(src[px + 1])
+                    out.push_byte(src[px + 2])
+                    out.push_byte(255u8)
+                }
+            },
+            .Rgba => {
+                out.push_bytes(src[row_start..(row_start + frame.line_size)])
+            },
+            .Indexed => fail err_format("embedded PNG palette was not expanded to RGB"),
+        }
+    }
+    if out.len() != layout.rgba_len {
+        fail err_format("embedded PNG frame has an unexpected pixel layout")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode RGBA pixels into an 8-bit RGBA PNG payload, consuming `fc.png.Writer`
+/// linearly on every error path via `Writer.abort`.
+priv fn png_encode(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { Error } {
+    let encoder = fc.png.Encoder.new(width, height)
+    fc.png.Encoder.set_color(mut encoder, .Rgba)
+    fc.png.Encoder.set_depth(mut encoder, .Eight)
+    let writer = fc.png.Encoder.write_header(move encoder) catch {
+        err => fail err_format("failed to encode ICO PNG entry: ${std.text.show(err)}"),
+    }
+    let write_res = try { fc.png.Writer.write_image_data(mut writer, rgba)? }
+    match write_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            fc.png.Writer.abort(move writer)
+            fail err_format("failed to encode ICO PNG entry: ${std.text.show(err)}")
+        },
+    }
+    fc.png.Writer.finish(move writer) catch {
+        err => fail err_format("failed to encode ICO PNG entry: ${std.text.show(err)}"),
+    }
+}
