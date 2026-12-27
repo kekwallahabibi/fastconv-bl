@@ -132,6 +132,12 @@ pub fn HeaderParser.info(p: HeaderParser) -> Option<StreamInfo> {
     p.info
 }
 
+/// Return the resolved byte size of the most recently parsed chunk header
+/// (with RF64 `0xFFFFFFFF` sentinels resolved via `ds64`).
+pub fn HeaderParser.chunk_size(p: HeaderParser) -> u64 {
+    p.chunk_size
+}
+
 /// Latch failure state so subsequent calls never resume from invalid state.
 priv fn latch_parser_error(mut p: HeaderParser, move err: Error) -> HeaderFeed fails { Error } {
     p.state = .Failed

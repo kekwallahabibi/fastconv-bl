@@ -1,0 +1,2289 @@
+namespace fastconv.probe
+
+// Magic-byte sniffing and bounded header probing for all Phase 1 formats
+// (PNG/APNG, JPEG, BMP, QOI, PNM/PAM, ICO/CUR, and WAV RIFF/RF64).
+//
+// Leaf-reuse design: reuses `fc.png`, `fc.jpeg_dec`, `fc.ico`, and `fc.wav`
+// constants, validators, and streaming `HeaderParser` wherever bounded and
+// free of full-frame decode allocations, behind one `ReadNonBlockNoFollow`
+// descriptor read via bounded `std.sys.Fs.read_at`.
+
+/// High-level media category detected from container magic bytes.
+@derive(Copy, Eq)
+pub enum MediaKind {
+    Image(fastconv.domain.ImageFormat),
+    Audio(fastconv.domain.AudioFormat),
+}
+
+/// Whether an icon container header designates an icon (`ICO`, type 1) or cursor (`CUR`, type 2).
+@derive(Copy, Eq)
+pub enum IconResourceKind {
+    Icon,
+    Cursor,
+}
+
+/// WAV framing container reported by `fc.wav.HeaderParser`.
+@derive(Copy, Eq)
+pub enum WavContainer {
+    Riff,
+    Rf64,
+}
+
+/// WAV sample encoding reported by `fc.wav.HeaderParser`.
+@derive(Copy, Eq)
+pub enum WavSampleFormat {
+    Int,
+    Float,
+}
+
+/// Validated metadata extracted from an image header without decoding pixels.
+@derive(Copy, Eq)
+pub struct ProbedImage {
+    pub format: fastconv.domain.ImageFormat
+    pub dimensions: fastconv.domain.Dimensions
+    pub has_alpha: bool
+    pub is_animated: bool
+}
+
+/// Check that a decoded frame of `img` at `bytes_per_pixel` fits inside `budget`.
+pub fn ProbedImage.admit(
+    img: ProbedImage,
+    budget: fastconv.domain.ResourceBudget,
+    bytes_per_pixel: u8,
+) -> u64 fails { Error } {
+    fastconv.domain.ResourceBudget.admit_image(budget, img.dimensions, bytes_per_pixel) catch {
+        err => fail .InvalidDomain { err: err },
+    }
+}
+
+/// Validated metadata for an ICO or CUR resource container.
+@derive(Copy, Eq)
+pub struct ProbedIcon {
+    pub kind: IconResourceKind
+    pub entry_count: u16
+    pub best_dimensions: fastconv.domain.Dimensions
+    pub best_bpp: u32
+    pub best_is_png: bool
+}
+
+/// Validated metadata extracted from a WAV (RIFF or RF64) header without reading samples.
+@derive(Copy, Eq)
+pub struct ProbedAudio {
+    pub format: fastconv.domain.AudioFormat
+    pub container: WavContainer
+    pub sample_format: WavSampleFormat
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub block_align: u16
+    pub data_offset: u64
+    pub data_len: u64
+    pub sample_count: u64
+    pub duration_ms: u64
+}
+
+/// Unified probed result across supported Phase 1 image and audio containers.
+@derive(Copy, Eq)
+pub enum ProbedMedia {
+    Image(ProbedImage),
+    Audio(ProbedAudio),
+}
+
+priv const MAGIC_READ_BYTES: u64 = 64
+priv const QOI_MAX_RUN: u64 = 62
+priv const ICO_HEADER_BYTES: u64 = 6
+priv const ICO_ENTRY_BYTES: u64 = 16
+priv const BMP_FILE_HEADER_BYTES: u64 = 14
+priv const BITMAPCOREHEADER_BYTES: u64 = 12
+priv const BITMAPINFOHEADER_BYTES: u64 = 40
+priv const MAX_U32_U64: u64 = 4294967295
+priv const QOI_END_MARKER: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+
+/// Return true if `src[at..]` starts with the 8-byte PNG signature (`fc.png.SIGNATURE`).
+priv fn starts_with_png_sig(src: [u8], at: u64) -> bool {
+    if at > src.len() || src.len() - at < 8 {
+        return false
+    }
+    for i in 0u64..8 {
+        if src[at + i] != fc.png.SIGNATURE[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Return true if `header` has the 8-byte QOI end marker at `at`.
+priv fn matches_qoi_end_marker(src: [u8], at: u64) -> bool {
+    if at > src.len() || src.len() - at < 8 {
+        return false
+    }
+    for i in 0u64..8 {
+        if src[at + i] != QOI_END_MARKER[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_known_bmp_dib_size(size: u32) -> bool {
+    size == 12 || size == 40 || size == 52 || size == 56 || size == 108 || size == 124
+}
+
+priv fn is_pnm_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0B || b == 0x0C
+}
+
+priv fn is_pnm_header_magic(header: [u8]) -> bool {
+    if header.len() < 3 || header[0] != 'P' {
+        return false
+    }
+    let variant = header[1]
+    if variant == '7' {
+        if header[2] == '\n' {
+            return true
+        }
+        return header.len() >= 4 && header[2] == '\r' && header[3] == '\n'
+    }
+    if variant >= '1' && variant <= '6' {
+        return is_pnm_ws(header[2]) || header[2] == '#'
+    }
+    false
+}
+
+/// Sniff ICO vs CUR from the leading 6-byte `ICONDIR` header (optionally requiring
+/// the first directory entry to look structurally valid in `strict` mode).
+pub fn sniff_icon_magic(header: [u8], strict: bool) -> Option<IconResourceKind> {
+    if header.len() < 6 {
+        return .None
+    }
+    let reserved = read_u16_le(header, 0)
+    if reserved != 0 {
+        return .None
+    }
+    let kind: IconResourceKind = match read_u16_le(header, 2) {
+        1 => .Icon,
+        2 => .Cursor,
+        _ => return .None,
+    }
+    if !strict {
+        return .Some(kind)
+    }
+    if header.len() < 22 {
+        return .None
+    }
+    let count = read_u16_le(header, 4).to_u64()
+    if count < 1 || count > MAX_ICO_ENTRIES {
+        return .None
+    }
+    if kind == .Icon && header[9] != 0 {
+        return .None
+    }
+    let data_size = read_u32_le(header, 14)
+    if data_size == 0 {
+        return .None
+    }
+    let data_offset = read_u32_le(header, 18).to_u64()
+    let dir_end = ICO_HEADER_BYTES + ICO_ENTRY_BYTES * count
+    if data_offset < dir_end {
+        return .None
+    }
+    .Some(kind)
+}
+
+/// Detect a Phase 1 image format solely from magic bytes (never from filename extensions).
+/// Recognizes both ICO and CUR as `ImageFormat.Ico`; callers distinguish them via
+/// `sniff_icon_magic` or `probe_icon_metadata`.
+pub fn sniff_image_magic(header: [u8], strict: bool) -> Option<fastconv.domain.ImageFormat> {
+    if starts_with_png_sig(header, 0) {
+        return .Some(.Png)
+    }
+    if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
+        return .Some(.Jpeg)
+    }
+    if eq4(header, 0, 'q', 'o', 'i', 'f') {
+        return .Some(.Qoi)
+    }
+    if header.len() >= 2 && header[0] == 'B' && header[1] == 'M' {
+        if !strict {
+            return .Some(.Bmp)
+        }
+        if header.len() < 18 {
+            return .None
+        }
+        let dib_size = read_u32_le(header, 14)
+        return if is_known_bmp_dib_size(dib_size) { .Some(.Bmp) } else { .None }
+    }
+    if sniff_icon_magic(header, strict).is_some() {
+        return .Some(.Ico)
+    }
+    if is_pnm_header_magic(header) {
+        return .Some(.Pnm)
+    }
+    .None
+}
+
+/// Detect a Phase 1 audio format (WAV RIFF or RF64) solely from magic bytes.
+pub fn sniff_audio_magic(header: [u8]) -> Option<fastconv.domain.AudioFormat> {
+    if header.len() < 12 {
+        return .None
+    }
+    let is_riff = eq4(header, 0, 'R', 'I', 'F', 'F')
+    let is_rf64 = eq4(header, 0, 'R', 'F', '6', '4')
+    if (is_riff || is_rf64) && eq4(header, 8, 'W', 'A', 'V', 'E') {
+        return .Some(.Wav)
+    }
+    .None
+}
+
+/// Detect any supported Phase 1 image or audio container from leading magic bytes.
+pub fn sniff_media_magic(header: [u8]) -> Option<MediaKind> {
+    if sniff_audio_magic(header) is .Some(audio_fmt) {
+        return .Some(.Audio(audio_fmt))
+    }
+    if sniff_image_magic(header, true) is .Some(img_fmt) {
+        return .Some(.Image(img_fmt))
+    }
+    .None
+}
+
+/// Construct validated image dimensions bounded by both `fastconv.domain.Dimensions`
+/// and `MAX_STILL_IMAGE_PIXELS` (`fc.jpeg_dec.MAX_PIXELS`).
+priv fn make_image_dims(
+    path: str,
+    width: u32,
+    height: u32,
+    pixel_cap: u64,
+) -> fastconv.domain.Dimensions fails { Error } {
+    let dims = fastconv.domain.Dimensions.from_wh(width, height) catch {
+        err => fail .InvalidDomain { err: err },
+    }
+    let pixels = dims.pixel_count()
+    if pixels > pixel_cap {
+        fail .InvalidImage {
+            path: path.clone(),
+            reason: "image pixel count $pixels exceeds limit $pixel_cap",
+        }
+    }
+    dims
+}
+
+// ---------------------------------------------------------------------------
+// PNG / APNG header validation (reuses fc.png signature, limits, IHDR checks)
+// ---------------------------------------------------------------------------
+
+/// Validate a 13-byte PNG `IHDR` payload using `fc.png` color/bit-depth validators.
+priv fn validate_png_ihdr(
+    path: str,
+    ihdr: [u8],
+) -> (fastconv.domain.Dimensions, fc.png.ColorType) fails { Error } {
+    if ihdr.len() != 13 {
+        fail .InvalidImage { path: path.clone(), reason: "IHDR chunk must be 13 bytes" }
+    }
+    let width = read_u32_be(ihdr, 0)
+    let height = read_u32_be(ihdr, 4)
+    let dims = make_image_dims(path, width, height, MAX_STILL_IMAGE_PIXELS)?
+    let .Some(bit_depth) = fc.png.BitDepth.from_code(ihdr[8]) else {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PNG bit depth ${ihdr[8]}" }
+    }
+    let .Some(color_type) = fc.png.ColorType.from_code(ihdr[9]) else {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PNG colour type ${ihdr[9]}" }
+    }
+    if !fc.png.valid_color_depth(color_type, bit_depth) {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PNG colour type and bit depth combination" }
+    }
+    if ihdr[10] != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported PNG compression method ${ihdr[10]}" }
+    }
+    if ihdr[11] != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported PNG filter method ${ihdr[11]}" }
+    }
+    if ihdr[12] != 0 && ihdr[12] != 1 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported PNG interlace method ${ihdr[12]}" }
+    }
+    (dims, color_type)
+}
+
+/// Validate an 8-byte APNG `acTL` payload against `fc.png.MAX_APNG_COUNT`.
+priv fn is_valid_actl(actl: [u8]) -> bool {
+    if actl.len() != 8 {
+        return false
+    }
+    let num_frames = read_u32_be(actl, 0)
+    let num_plays = read_u32_be(actl, 4)
+    num_frames > 0 && num_frames <= fc.png.MAX_APNG_COUNT && num_plays <= fc.png.MAX_APNG_COUNT
+}
+
+/// Validate a PNG/APNG header and pre-IDAT chunk stream from a borrowed byte slice.
+/// Zero-allocating; never decodes pixels or checks full `IDAT` payloads.
+pub fn probe_png_bytes(bytes: [u8], path: str) -> ProbedImage fails { Error } {
+    if !starts_with_png_sig(bytes, 0) {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PNG signature" }
+    }
+    let total_len = bytes.len()
+    if total_len < 33 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated PNG IHDR chunk" }
+    }
+    let ihdr_len = read_u32_be(bytes, 8)
+    if ihdr_len != 13 || !eq4(bytes, 12, 'I', 'H', 'D', 'R') {
+        fail .InvalidImage { path: path.clone(), reason: "first PNG chunk must be a 13-byte IHDR" }
+    }
+    let (dims, color_type) = validate_png_ihdr(path, bytes[16..29])?
+    let has_alpha = color_type == .Rgba || color_type == .GrayscaleAlpha
+    let is_animated = false
+    let pos: u64 = 33
+    let scanned: u64 = 33
+    let chunks: u64 = 0
+    loop {
+        if pos >= total_len || total_len - pos < 12 {
+            fail .InvalidImage { path: path.clone(), reason: "truncated PNG chunk header before IDAT" }
+        }
+        chunks += 1
+        if chunks > MAX_PNG_HEADER_CHUNKS {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "too many PNG chunks before IDAT" }
+        }
+        let chunk_len = read_u32_be(bytes, pos)
+        if chunk_len > fc.png.MAX_CHUNK_LENGTH {
+            fail .InvalidImage { path: path.clone(), reason: "PNG chunk length exceeds 2^31-1" }
+        }
+        let len64 = chunk_len.to_u64()
+        let next_pos = match checked_add_u64(pos + 12, len64) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "PNG chunk offset overflows" },
+        }
+        if next_pos > total_len {
+            fail .InvalidImage { path: path.clone(), reason: "truncated PNG chunk payload" }
+        }
+        let next_scanned = match checked_add_u64(scanned, 12) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG metadata scan overflow" },
+        }
+        scanned = next_scanned
+        if scanned > MAX_PNG_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG pre-IDAT metadata budget exceeded" }
+        }
+        if eq4(bytes, pos + 4, 'I', 'D', 'A', 'T') {
+            return ProbedImage {
+                format: .Png,
+                dimensions: dims,
+                has_alpha: has_alpha,
+                is_animated: is_animated,
+            }
+        }
+        if eq4(bytes, pos + 4, 'I', 'E', 'N', 'D') {
+            fail .InvalidImage { path: path.clone(), reason: "PNG is missing IDAT chunk" }
+        }
+        if eq4(bytes, pos + 4, 'I', 'H', 'D', 'R') {
+            fail .InvalidImage { path: path.clone(), reason: "duplicate PNG IHDR chunk" }
+        }
+        if eq4(bytes, pos + 4, 't', 'R', 'N', 'S') {
+            has_alpha = true
+        } else if eq4(bytes, pos + 4, 'a', 'c', 'T', 'L') {
+            if len64 != 8 {
+                fail .InvalidImage { path: path.clone(), reason: "APNG acTL chunk must be 8 bytes" }
+            }
+            if is_animated {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate APNG acTL chunk" }
+            }
+            let actl_scanned = match checked_add_u64(scanned, 8) {
+                .Some(v) => v,
+                .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG metadata scan overflow" },
+            }
+            scanned = actl_scanned
+            if scanned > MAX_PNG_SCAN_BYTES {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG pre-IDAT metadata budget exceeded" }
+            }
+            if is_valid_actl(bytes[(pos + 8)..(pos + 16)]) {
+                is_animated = true
+            }
+        }
+        pos = next_pos
+    }
+}
+
+/// Probe a PNG/APNG inside `[base_offset, base_offset + scope_len)` on an open descriptor.
+priv fn probe_png_fd_range(
+    fd: std.os.Fd,
+    path: str,
+    base_offset: u64,
+    scope_len: u64,
+) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    if scope_len < 33 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated PNG header" }
+    }
+    let prefix = fd_read_range(fd, path, base_offset, 33)?
+    if prefix.len() < 33 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated PNG header" }
+    }
+    let pv = prefix.view_of()
+    if !starts_with_png_sig(pv, 0) {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PNG signature" }
+    }
+    let ihdr_len = read_u32_be(pv, 8)
+    if ihdr_len != 13 || !eq4(pv, 12, 'I', 'H', 'D', 'R') {
+        fail .InvalidImage { path: path.clone(), reason: "first PNG chunk must be a 13-byte IHDR" }
+    }
+    let (dims, color_type) = validate_png_ihdr(path, pv[16..29])?
+    let has_alpha = color_type == .Rgba || color_type == .GrayscaleAlpha
+    let is_animated = false
+    let rel_pos: u64 = 33
+    let scanned: u64 = 33
+    let chunks: u64 = 0
+    loop {
+        if rel_pos >= scope_len || scope_len - rel_pos < 12 {
+            fail .InvalidImage { path: path.clone(), reason: "truncated PNG chunk header before IDAT" }
+        }
+        chunks += 1
+        if chunks > MAX_PNG_HEADER_CHUNKS {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "too many PNG chunks before IDAT" }
+        }
+        let abs_pos = match checked_add_u64(base_offset, rel_pos) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "PNG offset overflows" },
+        }
+        let ch = fd_read_range(fd, path, abs_pos, 8)?
+        if ch.len() < 8 {
+            fail .InvalidImage { path: path.clone(), reason: "truncated PNG chunk header" }
+        }
+        let cv = ch.view_of()
+        let chunk_len = read_u32_be(cv, 0)
+        if chunk_len > fc.png.MAX_CHUNK_LENGTH {
+            fail .InvalidImage { path: path.clone(), reason: "PNG chunk length exceeds 2^31-1" }
+        }
+        let len64 = chunk_len.to_u64()
+        let next_rel = match checked_add_u64(rel_pos + 12, len64) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "PNG chunk offset overflows" },
+        }
+        if next_rel > scope_len {
+            fail .InvalidImage { path: path.clone(), reason: "truncated PNG chunk payload" }
+        }
+        scanned = match checked_add_u64(scanned, 12) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG metadata scan overflow" },
+        }
+        if scanned > MAX_PNG_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG pre-IDAT metadata budget exceeded" }
+        }
+        if eq4(cv, 4, 'I', 'D', 'A', 'T') {
+            return ProbedImage {
+                format: .Png,
+                dimensions: dims,
+                has_alpha: has_alpha,
+                is_animated: is_animated,
+            }
+        }
+        if eq4(cv, 4, 'I', 'E', 'N', 'D') {
+            fail .InvalidImage { path: path.clone(), reason: "PNG is missing IDAT chunk" }
+        }
+        if eq4(cv, 4, 'I', 'H', 'D', 'R') {
+            fail .InvalidImage { path: path.clone(), reason: "duplicate PNG IHDR chunk" }
+        }
+        if eq4(cv, 4, 't', 'R', 'N', 'S') {
+            has_alpha = true
+        } else if eq4(cv, 4, 'a', 'c', 'T', 'L') {
+            if len64 != 8 {
+                fail .InvalidImage { path: path.clone(), reason: "APNG acTL chunk must be 8 bytes" }
+            }
+            if is_animated {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate APNG acTL chunk" }
+            }
+            scanned = match checked_add_u64(scanned, 8) {
+                .Some(v) => v,
+                .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG metadata scan overflow" },
+            }
+            if scanned > MAX_PNG_SCAN_BYTES {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "PNG pre-IDAT metadata budget exceeded" }
+            }
+            let actl = fd_read_range(fd, path, abs_pos + 8, 8)?
+            if actl.len() < 8 {
+                fail .InvalidImage { path: path.clone(), reason: "truncated APNG acTL chunk" }
+            }
+            if is_valid_actl(actl.view_of()) {
+                is_animated = true
+            }
+        }
+        rel_pos = next_rel
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JPEG header validation (reuses fc.jpeg_dec.MAX_PIXELS; zero full-file copy)
+// ---------------------------------------------------------------------------
+
+priv fn is_jpeg_sof_marker(marker: u8) -> bool {
+    (marker >= 0xC0 && marker <= 0xC3) ||
+    (marker >= 0xC5 && marker <= 0xC7) ||
+    (marker >= 0xC9 && marker <= 0xCB) ||
+    (marker >= 0xCD && marker <= 0xCF)
+}
+
+priv fn is_jpeg_lossless_sof(marker: u8) -> bool {
+    marker == 0xC3 || marker == 0xC7 || marker == 0xCB || marker == 0xCF
+}
+
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9)
+}
+
+/// Validate a JPEG Start-Of-Frame payload (`precision`, `height`, `width`, `components`).
+priv fn validate_jpeg_sof(
+    path: str,
+    marker: u8,
+    payload: [u8],
+) -> ProbedImage fails { Error } {
+    if payload.len() < 6 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated JPEG SOF segment" }
+    }
+    let precision = payload[0]
+    let valid_precision = if is_jpeg_lossless_sof(marker) {
+        precision >= 2 && precision <= 16
+    } else {
+        precision == 8 || precision == 12
+    }
+    if !valid_precision {
+        fail .InvalidImage { path: path.clone(), reason: "invalid JPEG sample precision $precision" }
+    }
+    let height = read_u16_be(payload, 1).to_u32()
+    let width = read_u16_be(payload, 3).to_u32()
+    let components = payload[5].to_u64()
+    if components == 0 || components > 4 {
+        fail .InvalidImage { path: path.clone(), reason: "invalid JPEG component count $components" }
+    }
+    if payload.len() != 6 + components * 3 {
+        fail .InvalidImage { path: path.clone(), reason: "JPEG SOF length does not match component count" }
+    }
+    let dims = make_image_dims(path, width, height, MAX_STILL_IMAGE_PIXELS)?
+    ProbedImage {
+        format: .Jpeg,
+        dimensions: dims,
+        has_alpha: false,
+        is_animated: false,
+    }
+}
+
+/// Validate a JPEG header by scanning markers up to SOF from a borrowed byte slice.
+pub fn probe_jpeg_bytes(bytes: [u8], path: str) -> ProbedImage fails { Error } {
+    let total = bytes.len()
+    if total < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        fail .InvalidImage { path: path.clone(), reason: "JPEG stream does not start with SOI" }
+    }
+    let pos: u64 = 2
+    let scanned: u64 = 2
+    let markers: u64 = 0
+    loop {
+        if pos >= total {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG before SOF marker" }
+        }
+        if markers >= MAX_JPEG_MARKERS || scanned >= MAX_JPEG_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG metadata scan budget exceeded" }
+        }
+        if bytes[pos] != 0xFF {
+            fail .InvalidImage { path: path.clone(), reason: "expected JPEG marker prefix 0xFF" }
+        }
+        pos += 1
+        scanned += 1
+        while (pos < total && bytes[pos] == 0xFF) {
+            if scanned >= MAX_JPEG_SCAN_BYTES {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG marker scan budget exceeded" }
+            }
+            pos += 1
+            scanned += 1
+        }
+        if pos >= total {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG marker byte" }
+        }
+        let marker = bytes[pos]
+        pos += 1
+        scanned += 1
+        markers += 1
+        if markers > MAX_JPEG_MARKERS || scanned > MAX_JPEG_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG metadata scan budget exceeded" }
+        }
+        if marker == 0x00 {
+            fail .InvalidImage { path: path.clone(), reason: "unexpected stuffed byte outside entropy data" }
+        }
+        if marker == 0xD9 {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG ended with EOI before SOF" }
+        }
+        if marker == 0xD8 {
+            fail .InvalidImage { path: path.clone(), reason: "duplicate JPEG SOI marker" }
+        }
+        if marker == 0xDA {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG SOS encountered before SOF" }
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        if total - pos < 2 {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment length" }
+        }
+        let seg_len = read_u16_be(bytes, pos).to_u64()
+        scanned += 2
+        if seg_len < 2 {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG segment length smaller than 2" }
+        }
+        let payload_len = seg_len - 2
+        let payload_start = pos + 2
+        if payload_len > total - payload_start {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment payload" }
+        }
+        if is_jpeg_sof_marker(marker) {
+            return validate_jpeg_sof(path, marker, bytes[payload_start..(payload_start + payload_len)])?
+        }
+        pos = payload_start + payload_len
+    }
+}
+
+/// Buffered single-handle JPEG marker reader skipping non-SOF payloads without reading them.
+priv struct JpegFdCursor {
+    priv buf: std.bytes.Bytes
+    priv buf_start: u64
+    priv buf_pos: u64
+    priv file_len: u64
+}
+
+/// Read one byte from `cur`, refilling at most `READ_STEP_BYTES` per `read_at` call.
+priv fn jpeg_cursor_next_byte(
+    mut cur: JpegFdCursor,
+    fd: std.os.Fd,
+    path: str,
+) -> Option<u8> needs { std.sys.Fs } fails { Error } {
+    let available = cur.buf.len()
+    if cur.buf_pos >= available {
+        let next_off = match checked_add_u64(cur.buf_start, available) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "JPEG offset overflow" },
+        }
+        if next_off >= cur.file_len {
+            return .None
+        }
+        let rem = cur.file_len - next_off
+        let want = if rem < READ_STEP_BYTES { rem } else { READ_STEP_BYTES }
+        cur.buf_start = next_off
+        cur.buf_pos = 0
+        let got = fd_read_into_at(fd, path, next_off, want, mut cur.buf)?
+        if got == 0 {
+            return .None
+        }
+    }
+    let b = cur.buf.byte(cur.buf_pos)
+    cur.buf_pos += 1
+    .Some(b)
+}
+
+/// Current absolute file offset of `cur`.
+priv fn jpeg_cursor_offset(cur: JpegFdCursor) -> u64 {
+    cur.buf_start + cur.buf_pos
+}
+
+/// Seek `cur` forward to `target` without reading skipped segment bytes.
+priv fn jpeg_cursor_skip_to(mut cur: JpegFdCursor, target: u64) {
+    let buf_end = cur.buf_start + cur.buf.len()
+    if target >= cur.buf_start && target <= buf_end {
+        cur.buf_pos = target - cur.buf_start
+    } else {
+        cur.buf.clear()
+        cur.buf_start = target
+        cur.buf_pos = 0
+    }
+}
+
+/// Probe a JPEG header on an open descriptor using bounded buffered marker scanning.
+priv fn probe_jpeg_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    if file_len < 4 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated JPEG header" }
+    }
+    let cur = JpegFdCursor {
+        buf: std.bytes.Bytes.with_capacity(READ_STEP_BYTES),
+        buf_start: 0,
+        buf_pos: 0,
+        file_len: file_len,
+    }
+    let b0 = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "JPEG stream does not start with SOI" },
+    }
+    let b1 = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "JPEG stream does not start with SOI" },
+    }
+    if b0 != 0xFF || b1 != 0xD8 {
+        fail .InvalidImage { path: path.clone(), reason: "JPEG stream does not start with SOI" }
+    }
+    let markers: u64 = 0
+    let scanned: u64 = 2
+    while (jpeg_cursor_offset(cur) < file_len) {
+        if markers >= MAX_JPEG_MARKERS || scanned >= MAX_JPEG_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG metadata scan budget exceeded" }
+        }
+        let prefix = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "truncated JPEG before SOF marker" },
+        }
+        scanned += 1
+        if prefix != 0xFF {
+            fail .InvalidImage { path: path.clone(), reason: "expected JPEG marker prefix 0xFF" }
+        }
+        let marker: u8 = 0xFF
+        while (marker == 0xFF) {
+            if scanned >= MAX_JPEG_SCAN_BYTES {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG metadata scan budget exceeded" }
+            }
+            marker = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+                .Some(v) => v,
+                .None => fail .InvalidImage { path: path.clone(), reason: "truncated JPEG marker byte" },
+            }
+            scanned += 1
+        }
+        markers += 1
+        if marker == 0x00 {
+            fail .InvalidImage { path: path.clone(), reason: "unexpected stuffed byte outside entropy data" }
+        }
+        if marker == 0xD9 {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG ended with EOI before SOF" }
+        }
+        if marker == 0xD8 {
+            fail .InvalidImage { path: path.clone(), reason: "duplicate JPEG SOI marker" }
+        }
+        if marker == 0xDA {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG SOS encountered before SOF" }
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        let len_pos = jpeg_cursor_offset(cur)
+        if file_len - len_pos < 2 {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment length" }
+        }
+        let l0 = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment length" },
+        }
+        let l1 = match jpeg_cursor_next_byte(mut cur, fd, path)? {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment length" },
+        }
+        scanned += 2
+        let seg_len = ((l0.to_u32() << 8) | l1.to_u32()).to_u64()
+        if seg_len < 2 {
+            fail .InvalidImage { path: path.clone(), reason: "JPEG segment length smaller than 2" }
+        }
+        let payload_len = seg_len - 2
+        let payload_start = len_pos + 2
+        if payload_len > file_len - payload_start {
+            fail .InvalidImage { path: path.clone(), reason: "truncated JPEG segment payload" }
+        }
+        if is_jpeg_sof_marker(marker) {
+            if payload_len > MAX_JPEG_SCAN_BYTES {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "JPEG SOF segment exceeds scan budget" }
+            }
+            let sof = fd_read_range(fd, path, payload_start, payload_len)?
+            if sof.len() < payload_len {
+                fail .InvalidImage { path: path.clone(), reason: "truncated JPEG SOF segment" }
+            }
+            return validate_jpeg_sof(path, marker, sof.view_of())?
+        }
+        let next_off = match checked_add_u64(payload_start, payload_len) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "JPEG segment offset overflow" },
+        }
+        jpeg_cursor_skip_to(mut cur, next_off)
+    }
+    fail .InvalidImage { path: path.clone(), reason: "truncated JPEG before SOF marker" }
+}
+
+// ---------------------------------------------------------------------------
+// BMP header validation
+// ---------------------------------------------------------------------------
+
+priv fn is_contiguous_mask(mask: u32) -> bool {
+    if mask == 0 {
+        return true
+    }
+    let shifted = mask >> std.u32.trailing_zeros(mask)
+    if shifted == std.u32.MAX {
+        return true
+    }
+    (shifted & (shifted + 1)) == 0
+}
+
+priv fn validate_bmp_palette_bounds(
+    path: str,
+    dib_size: u32,
+    header_end: u64,
+    pixel_offset: u64,
+    bpp: u16,
+    colors_used: u32,
+) -> () fails { Error } {
+    let avail = if pixel_offset >= header_end { pixel_offset - header_end } else { 0 }
+    if dib_size == BITMAPCOREHEADER_BYTES.to_u32() {
+        let min_bytes: u64 = if bpp == 1 { 6 } else { 3 }
+        if avail < min_bytes {
+            fail .InvalidImage { path: path.clone(), reason: "indexed BMP is missing color palette entries" }
+        }
+        return
+    }
+    let max_colors: u64 = 1u64 << bpp.to_u64()
+    let declared: u64 = if colors_used == 0 { max_colors } else { colors_used.to_u64() }
+    if declared > max_colors {
+        fail .InvalidImage { path: path.clone(), reason: "BMP biClrUsed ($declared) exceeds max palette size ($max_colors)" }
+    }
+    let needed = declared * 4
+    if avail < needed {
+        fail .InvalidImage { path: path.clone(), reason: "indexed BMP palette is truncated" }
+    }
+}
+
+priv fn validate_bmp_masks(
+    path: str,
+    bpp: u16,
+    need_alpha_mask: bool,
+    raw_masks: [u8],
+) -> u32 fails { Error } {
+    let needed: u64 = if need_alpha_mask { 16 } else { 12 }
+    if raw_masks.len() < needed {
+        fail .InvalidImage { path: path.clone(), reason: "truncated BMP BI_BITFIELDS channel masks" }
+    }
+    let r = read_u32_le(raw_masks, 0)
+    let g = read_u32_le(raw_masks, 4)
+    let b = read_u32_le(raw_masks, 8)
+    let a = if need_alpha_mask { read_u32_le(raw_masks, 12) } else { 0 }
+    if r == 0 || g == 0 || b == 0 {
+        fail .InvalidImage { path: path.clone(), reason: "BMP BI_BITFIELDS has a zero RGB channel mask" }
+    }
+    if !is_contiguous_mask(r) || !is_contiguous_mask(g) || !is_contiguous_mask(b) || !is_contiguous_mask(a) {
+        fail .InvalidImage { path: path.clone(), reason: "BMP BI_BITFIELDS has a non-contiguous channel mask" }
+    }
+    if (r & g) != 0 || (r & b) != 0 || (g & b) != 0 || ((r | g | b) & a) != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "BMP BI_BITFIELDS has overlapping channel masks" }
+    }
+    if bpp == 16 && ((r | g | b | a) >> 16) != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "16-bit BMP BI_BITFIELDS mask exceeds 16 bits" }
+    }
+    a
+}
+
+priv fn validate_bmp_common(
+    path: str,
+    file_len: u64,
+    pixel_offset: u64,
+    dib_size: u32,
+    width: u32,
+    height: u32,
+    planes: u16,
+    bpp: u16,
+    compression: u32,
+    colors_used: u32,
+    masks: [u8],
+) -> ProbedImage fails { Error } {
+    if planes != 1 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported BMP plane count $planes" }
+    }
+    let header_end = BMP_FILE_HEADER_BYTES + dib_size.to_u64()
+    if pixel_offset < header_end || pixel_offset > file_len {
+        fail .InvalidImage { path: path.clone(), reason: "BMP pixel offset out of bounds" }
+    }
+    let alpha_mask: u32 = 0
+    let check_uncompressed_payload = true
+    match compression {
+        0 => {
+            if bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 {
+                fail .InvalidImage { path: path.clone(), reason: "unsupported uncompressed BMP bit depth $bpp" }
+            }
+            if dib_size == 12 && bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 {
+                fail .InvalidImage { path: path.clone(), reason: "unsupported BITMAPCOREHEADER bit depth $bpp" }
+            }
+            if bpp == 1 || bpp == 4 || bpp == 8 {
+                validate_bmp_palette_bounds(path, dib_size, header_end, pixel_offset, bpp, colors_used)?
+            }
+        },
+        1 => {
+            if dib_size == 12 || bpp != 8 {
+                fail .InvalidImage { path: path.clone(), reason: "BMP BI_RLE8 requires 8-bit BITMAPINFOHEADER" }
+            }
+            validate_bmp_palette_bounds(path, dib_size, header_end, pixel_offset, bpp, colors_used)?
+            check_uncompressed_payload = false
+        },
+        2 => {
+            if dib_size == 12 || bpp != 4 {
+                fail .InvalidImage { path: path.clone(), reason: "BMP BI_RLE4 requires 4-bit BITMAPINFOHEADER" }
+            }
+            validate_bmp_palette_bounds(path, dib_size, header_end, pixel_offset, bpp, colors_used)?
+            check_uncompressed_payload = false
+        },
+        3 | 6 => {
+            if dib_size == 12 || (bpp != 16 && bpp != 32) {
+                fail .InvalidImage { path: path.clone(), reason: "BMP BI_BITFIELDS requires 16-bit or 32-bit pixels" }
+            }
+            let need_alpha = compression == 6 || dib_size >= 56
+            let mask_bytes: u64 = if need_alpha { 16 } else { 12 }
+            if 54 + mask_bytes > pixel_offset {
+                fail .InvalidImage { path: path.clone(), reason: "truncated BMP BI_BITFIELDS channel masks" }
+            }
+            alpha_mask = validate_bmp_masks(path, bpp, need_alpha, masks)?
+        },
+        other => fail .InvalidImage { path: path.clone(), reason: "unsupported BMP compression mode $other" },
+    }
+    let dims = make_image_dims(path, width, height, MAX_STILL_IMAGE_PIXELS)?
+    if check_uncompressed_payload {
+        let row_bits = match checked_mul_u64(width.to_u64(), bpp.to_u64()) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "BMP row bit count overflows" },
+        }
+        let row_words = match checked_div_ceil_u64(row_bits, 32) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "BMP row stride overflows" },
+        }
+        let row_stride = match checked_mul_u64(row_words, 4) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "BMP row stride overflows" },
+        }
+        let pixel_bytes = match checked_mul_u64(row_stride, height.to_u64()) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "BMP pixel data size overflows" },
+        }
+        let required = match checked_add_u64(pixel_offset, pixel_bytes) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "BMP total size overflows" },
+        }
+        if required > file_len {
+            fail .InvalidImage { path: path.clone(), reason: "truncated BMP pixel payload" }
+        }
+    } else if file_len - pixel_offset < 2 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated RLE BMP payload" }
+    }
+    let has_alpha = if compression == 3 || compression == 6 {
+        alpha_mask != 0
+    } else {
+        bpp == 32
+    }
+    ProbedImage {
+        format: .Bmp,
+        dimensions: dims,
+        has_alpha: has_alpha,
+        is_animated: false,
+    }
+}
+
+/// Safely decode signed BMP `biWidth`/`biHeight` without `i32.MIN` negation traps.
+priv fn parse_bmp_signed_dims(path: str, raw_w_bits: u32, raw_h_bits: u32) -> (u32, u32) fails { Error } {
+    if raw_w_bits == 0 || (raw_w_bits & 0x8000_0000) != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "BMP width must be positive and fit in i32" }
+    }
+    if raw_h_bits == 0 || raw_h_bits == 0x8000_0000 {
+        fail .InvalidImage { path: path.clone(), reason: "BMP height is zero or i32.MIN" }
+    }
+    let height: u32 = if (raw_h_bits & 0x8000_0000) != 0 {
+        (0x1_0000_0000u64 - raw_h_bits.to_u64()).to_u32()
+    } else {
+        raw_h_bits
+    }
+    (raw_w_bits, height)
+}
+
+/// Validate a BMP header from a borrowed byte slice (no full pixel decode).
+pub fn probe_bmp_bytes(bytes: [u8], path: str) -> ProbedImage fails { Error } {
+    let file_len = bytes.len()
+    if file_len < 26 || bytes[0] != 'B' || bytes[1] != 'M' {
+        fail .InvalidImage { path: path.clone(), reason: "truncated or invalid BMP header" }
+    }
+    let pixel_offset = read_u32_le(bytes, 10).to_u64()
+    let dib_size = read_u32_le(bytes, 14)
+    if !is_known_bmp_dib_size(dib_size) {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported BMP DIB header size $dib_size" }
+    }
+    if dib_size == 12 {
+        let w = read_u16_le(bytes, 18).to_u32()
+        let h = read_u16_le(bytes, 20).to_u32()
+        let planes = read_u16_le(bytes, 22)
+        let bpp = read_u16_le(bytes, 24)
+        return validate_bmp_common(path, file_len, pixel_offset, dib_size, w, h, planes, bpp, 0, 0, bytes[0..0])?
+    }
+    if file_len < 54 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated BMP BITMAPINFOHEADER" }
+    }
+    let (w, h) = parse_bmp_signed_dims(path, read_u32_le(bytes, 18), read_u32_le(bytes, 22))?
+    let planes = read_u16_le(bytes, 26)
+    let bpp = read_u16_le(bytes, 28)
+    let comp = read_u32_le(bytes, 30)
+    let colors_used = read_u32_le(bytes, 46)
+    let mask_end = if file_len < 70 { file_len } else { 70 }
+    let masks = if mask_end > 54 { bytes[54..mask_end] } else { bytes[0..0] }
+    validate_bmp_common(path, file_len, pixel_offset, dib_size, w, h, planes, bpp, comp, colors_used, masks)?
+}
+
+/// Probe a BMP header on an open descriptor reading at most 70 header bytes.
+priv fn probe_bmp_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    if file_len < 26 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated BMP header" }
+    }
+    let want = if file_len < 70 { file_len } else { 70 }
+    let hdr = fd_read_range(fd, path, 0, want)?
+    if hdr.len() < 26 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated BMP header" }
+    }
+    let hv = hdr.view_of()
+    if hv[0] != 'B' || hv[1] != 'M' {
+        fail .InvalidImage { path: path.clone(), reason: "invalid BMP signature" }
+    }
+    let pixel_offset = read_u32_le(hv, 10).to_u64()
+    let dib_size = read_u32_le(hv, 14)
+    if !is_known_bmp_dib_size(dib_size) {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported BMP DIB header size $dib_size" }
+    }
+    if dib_size == 12 {
+        let w = read_u16_le(hv, 18).to_u32()
+        let h = read_u16_le(hv, 20).to_u32()
+        let planes = read_u16_le(hv, 22)
+        let bpp = read_u16_le(hv, 24)
+        return validate_bmp_common(path, file_len, pixel_offset, dib_size, w, h, planes, bpp, 0, 0, hv[0..0])?
+    }
+    if hv.len() < 54 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated BMP BITMAPINFOHEADER" }
+    }
+    let (w, h) = parse_bmp_signed_dims(path, read_u32_le(hv, 18), read_u32_le(hv, 22))?
+    let planes = read_u16_le(hv, 26)
+    let bpp = read_u16_le(hv, 28)
+    let comp = read_u32_le(hv, 30)
+    let colors_used = read_u32_le(hv, 46)
+    let masks = if hv.len() > 54 { hv[54..hv.len()] } else { hv[0..0] }
+    validate_bmp_common(path, file_len, pixel_offset, dib_size, w, h, planes, bpp, comp, colors_used, masks)?
+}
+
+// ---------------------------------------------------------------------------
+// QOI header validation (bounded 14-byte head + 8-byte tail read_at)
+// ---------------------------------------------------------------------------
+
+priv fn validate_qoi_header_and_tail(
+    path: str,
+    hdr: [u8],
+    tail: [u8],
+    file_len: u64,
+) -> ProbedImage fails { Error } {
+    if file_len < 22 || hdr.len() < 14 || tail.len() < 8 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated QOI image" }
+    }
+    if !eq4(hdr, 0, 'q', 'o', 'i', 'f') {
+        fail .InvalidImage { path: path.clone(), reason: "invalid QOI magic bytes" }
+    }
+    let width = read_u32_be(hdr, 4)
+    let height = read_u32_be(hdr, 8)
+    let channels = hdr[12]
+    let colorspace = hdr[13]
+    if channels != 3 && channels != 4 {
+        fail .InvalidImage { path: path.clone(), reason: "invalid QOI channel count $channels" }
+    }
+    if colorspace != 0 && colorspace != 1 {
+        fail .InvalidImage { path: path.clone(), reason: "invalid QOI colorspace $colorspace" }
+    }
+    let dims = make_image_dims(path, width, height, MAX_QOI_PIXELS)?
+    let pixels = dims.pixel_count()
+    if checked_mul_u64(pixels, 4).is_none() {
+        fail .InvalidImage { path: path.clone(), reason: "QOI RGBA buffer size overflows" }
+    }
+    let stream_len = file_len - 22
+    let min_stream_bytes = match checked_div_ceil_u64(pixels, QOI_MAX_RUN) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "QOI minimum stream check overflows" },
+    }
+    if stream_len < min_stream_bytes {
+        fail .InvalidImage {
+            path: path.clone(),
+            reason: "QOI bitstream ($stream_len bytes) is too short for $pixels pixels",
+        }
+    }
+    if !matches_qoi_end_marker(tail, 0) {
+        fail .InvalidImage { path: path.clone(), reason: "invalid or missing QOI end marker" }
+    }
+    ProbedImage {
+        format: .Qoi,
+        dimensions: dims,
+        has_alpha: channels == 4,
+        is_animated: false,
+    }
+}
+
+/// Validate a QOI image header and 8-byte end marker from a borrowed byte slice.
+pub fn probe_qoi_bytes(bytes: [u8], path: str) -> ProbedImage fails { Error } {
+    let file_len = bytes.len()
+    if file_len < 22 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated QOI image" }
+    }
+    validate_qoi_header_and_tail(path, bytes[0..14], bytes[(file_len - 8)..file_len], file_len)?
+}
+
+/// Probe a QOI image on an open descriptor with two tiny `read_at` calls (head + tail).
+priv fn probe_qoi_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    if file_len < 22 {
+        fail .InvalidImage { path: path.clone(), reason: "truncated QOI image" }
+    }
+    let hdr = fd_read_range(fd, path, 0, 14)?
+    let tail = fd_read_range(fd, path, file_len - 8, 8)?
+    validate_qoi_header_and_tail(path, hdr.view_of(), tail.view_of(), file_len)?
+}
+
+// ---------------------------------------------------------------------------
+// PNM (P1..P6) and PAM (P7) bounded header validation
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_pnm_ws_comments(buf: [u8], mut pos: u64) {
+    let n = buf.len()
+    while (pos < n) {
+        let b = buf[pos]
+        if is_pnm_ws(b) {
+            pos += 1
+            continue
+        }
+        if b == '#' {
+            while (pos < n) {
+                let cb = buf[pos]
+                pos += 1
+                if cb == '\n' {
+                    break
+                }
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_pnm_number(buf: [u8], mut pos: u64) -> Option<u64> {
+    let n = buf.len()
+    let start = pos
+    let value: u64 = 0
+    while (pos < n && is_ascii_digit(buf[pos])) {
+        let digit = (buf[pos] - '0').to_u64()
+        let mul10 = match checked_mul_u64(value, 10) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        value = match checked_add_u64(mul10, digit) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos += 1
+    }
+    if pos > start { .Some(value) } else { .None }
+}
+
+priv fn parse_exact_pnm_number(slice: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = slice.len()
+    while (lo < hi && (slice[lo] == ' ' || slice[lo] == '\t' || slice[lo] == 0x0B || slice[lo] == 0x0C || slice[lo] == '\r')) {
+        lo += 1
+    }
+    while (hi > lo && (slice[hi - 1] == ' ' || slice[hi - 1] == '\t' || slice[hi - 1] == 0x0B || slice[hi - 1] == 0x0C || slice[hi - 1] == '\r')) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return .None
+    }
+    let pos: u64 = 0
+    let trimmed = slice[lo..hi]
+    let val = parse_pnm_number(trimmed, mut pos)?
+    if pos == trimmed.len() { .Some(val) } else { .None }
+}
+
+priv fn slice_eq_ascii(slice: [u8], text: str) -> bool {
+    if slice.len() != text.len() {
+        return false
+    }
+    for i in 0u64..slice.len() {
+        if slice[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_pam_blank(slice: [u8]) -> bool {
+    for b in slice {
+        if b != ' ' && b != '\t' && b != 0x0B && b != 0x0C && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn consume_pnm_terminator(buf: [u8], mut pos: u64) -> bool {
+    if pos >= buf.len() {
+        return false
+    }
+    let b = buf[pos]
+    if b == '#' {
+        while (pos < buf.len()) {
+            let cb = buf[pos]
+            pos += 1
+            if cb == '\n' {
+                return true
+            }
+        }
+        return false
+    }
+    if is_pnm_ws(b) {
+        pos += 1
+        return true
+    }
+    false
+}
+
+priv fn pnm_checked_dims(path: str, w64: u64, h64: u64) -> fastconv.domain.Dimensions fails { Error } {
+    if w64 > MAX_U32_U64 || h64 > MAX_U32_U64 {
+        fail .InvalidImage { path: path.clone(), reason: "PNM dimensions exceed u32" }
+    }
+    make_image_dims(path, w64.to_u32(), h64.to_u32(), MAX_STILL_IMAGE_PIXELS)?
+}
+
+priv fn validate_pnm_raster_len(
+    path: str,
+    header_len: u64,
+    raster_bytes: u64,
+    file_len: u64,
+) -> () fails { Error } {
+    let needed = match checked_add_u64(header_len, raster_bytes) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "PNM total size overflows" },
+    }
+    if needed > file_len {
+        fail .InvalidImage { path: path.clone(), reason: "truncated PNM raster payload" }
+    }
+}
+
+priv fn is_pam_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0x0B || b == 0x0C || b == '\r'
+}
+
+priv fn trim_pam_ws(slice: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = slice.len()
+    while (lo < hi && is_pam_ws(slice[lo])) {
+        lo += 1
+    }
+    while (hi > lo && is_pam_ws(slice[hi - 1])) {
+        hi -= 1
+    }
+    slice[lo..hi]
+}
+
+priv fn parse_pam_tupltype(path: str, raw: [u8]) -> (u64, bool) fails { Error } {
+    let t = trim_pam_ws(raw)
+    if slice_eq_ascii(t, "BLACKANDWHITE") || slice_eq_ascii(t, "GRAYSCALE") {
+        (1u64, false)
+    } else if slice_eq_ascii(t, "BLACKANDWHITE_ALPHA") || slice_eq_ascii(t, "GRAYSCALE_ALPHA") {
+        (2u64, true)
+    } else if slice_eq_ascii(t, "RGB") {
+        (3u64, false)
+    } else if slice_eq_ascii(t, "RGB_ALPHA") {
+        (4u64, true)
+    } else {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported PAM TUPLTYPE" }
+    }
+}
+
+priv fn probe_pam_header(
+    buf: [u8],
+    file_len: u64,
+    path: str,
+    truncated_by_cap: bool,
+) -> ProbedImage fails { Error } {
+    let pos: u64 = if buf.len() >= 4 && buf[0] == 'P' && buf[1] == '7' && buf[2] == '\r' && buf[3] == '\n' {
+        4
+    } else if buf.len() >= 3 && buf[0] == 'P' && buf[1] == '7' && buf[2] == '\n' {
+        3
+    } else {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PAM header signature" }
+    }
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    let depth: Option<u64> = .None
+    let maxval: Option<u64> = .None
+    let tuple_info: Option<(u64, bool)> = .None
+    let endhdr = false
+    let n = buf.len()
+    while (pos < n) {
+        let eol = pos
+        let found_nl = false
+        while (eol < n) {
+            if buf[eol] == '\n' {
+                found_nl = true
+                break
+            }
+            eol += 1
+        }
+        if !found_nl {
+            break
+        }
+        let line_end = if eol > pos && buf[eol - 1] == '\r' { eol - 1 } else { eol }
+        let line = trim_pam_ws(buf[pos..line_end])
+        pos = eol + 1
+        if line.len() == 0 || line[0] == '#' {
+            continue
+        }
+        let split: u64 = 0
+        while (split < line.len() && !is_pam_ws(line[split])) {
+            split += 1
+        }
+        let key = line[0..split]
+        let rest = line[split..line.len()]
+        if slice_eq_ascii(key, "WIDTH") {
+            if width.is_some() {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate PAM WIDTH key" }
+            }
+            let .Some(v) = parse_exact_pnm_number(rest) else {
+                fail .InvalidImage { path: path.clone(), reason: "invalid PAM WIDTH value" }
+            }
+            width = .Some(v)
+        } else if slice_eq_ascii(key, "HEIGHT") {
+            if height.is_some() {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate PAM HEIGHT key" }
+            }
+            let .Some(v) = parse_exact_pnm_number(rest) else {
+                fail .InvalidImage { path: path.clone(), reason: "invalid PAM HEIGHT value" }
+            }
+            height = .Some(v)
+        } else if slice_eq_ascii(key, "DEPTH") {
+            if depth.is_some() {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate PAM DEPTH key" }
+            }
+            let .Some(v) = parse_exact_pnm_number(rest) else {
+                fail .InvalidImage { path: path.clone(), reason: "invalid PAM DEPTH value" }
+            }
+            depth = .Some(v)
+        } else if slice_eq_ascii(key, "MAXVAL") {
+            if maxval.is_some() {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate PAM MAXVAL key" }
+            }
+            let .Some(v) = parse_exact_pnm_number(rest) else {
+                fail .InvalidImage { path: path.clone(), reason: "invalid PAM MAXVAL value" }
+            }
+            maxval = .Some(v)
+        } else if slice_eq_ascii(key, "TUPLTYPE") {
+            if tuple_info.is_some() {
+                fail .InvalidImage { path: path.clone(), reason: "duplicate PAM TUPLTYPE key" }
+            }
+            tuple_info = .Some(parse_pam_tupltype(path, rest)?)
+        } else if slice_eq_ascii(key, "ENDHDR") {
+            if !is_pam_blank(rest) {
+                fail .InvalidImage { path: path.clone(), reason: "unexpected trailing tokens on PAM ENDHDR line" }
+            }
+            endhdr = true
+            break
+        } else {
+            fail .InvalidImage { path: path.clone(), reason: "unknown PAM header key" }
+        }
+    }
+    if !endhdr {
+        if truncated_by_cap {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "PAM header exceeds 64 KiB cap" }
+        }
+        fail .InvalidImage { path: path.clone(), reason: "PAM header is missing ENDHDR" }
+    }
+    let .Some(w) = width else {
+        fail .InvalidImage { path: path.clone(), reason: "PAM header is missing WIDTH" }
+    }
+    let .Some(h) = height else {
+        fail .InvalidImage { path: path.clone(), reason: "PAM header is missing HEIGHT" }
+    }
+    let .Some(d) = depth else {
+        fail .InvalidImage { path: path.clone(), reason: "PAM header is missing DEPTH" }
+    }
+    let .Some(mv) = maxval else {
+        fail .InvalidImage { path: path.clone(), reason: "PAM header is missing MAXVAL" }
+    }
+    if d < 1 || d > 4 {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PAM DEPTH $d (expected 1..=4)" }
+    }
+    if mv < 1 || mv > 65535 {
+        fail .InvalidImage { path: path.clone(), reason: "invalid PAM MAXVAL $mv (expected 1..=65535)" }
+    }
+    let .Some((expected_depth, has_alpha)) = tuple_info else {
+        fail .InvalidImage {
+            path: path.clone(),
+            reason: "PAM header requires TUPLTYPE to determine tuple semantics and alpha",
+        }
+    }
+    if d != expected_depth {
+        fail .InvalidImage { path: path.clone(), reason: "PAM TUPLTYPE does not match DEPTH $d" }
+    }
+    let dims = pnm_checked_dims(path, w, h)?
+    let sample_bytes: u64 = if mv > 255 { 2 } else { 1 }
+    let depth_bytes = match checked_mul_u64(dims.pixel_count(), d) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "PAM raster size overflows" },
+    }
+    let raster_bytes = match checked_mul_u64(depth_bytes, sample_bytes) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "PAM raster size overflows" },
+    }
+    validate_pnm_raster_len(path, pos, raster_bytes, file_len)?
+    ProbedImage {
+        format: .Pnm,
+        dimensions: dims,
+        has_alpha: has_alpha,
+        is_animated: false,
+    }
+}
+
+priv fn probe_pnm_with_len(
+    buf: [u8],
+    file_len: u64,
+    path: str,
+    truncated_by_cap: bool,
+) -> ProbedImage fails { Error } {
+    if buf.len() < 3 || buf[0] != 'P' {
+        fail .InvalidImage { path: path.clone(), reason: "invalid or truncated PNM magic" }
+    }
+    let variant = buf[1]
+    if variant == '7' {
+        return probe_pam_header(buf, file_len, path, truncated_by_cap)?
+    }
+    if variant < '1' || variant > '6' {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported PNM variant" }
+    }
+    if !is_pnm_ws(buf[2]) && buf[2] != '#' {
+        fail .InvalidImage { path: path.clone(), reason: "missing whitespace after PNM magic" }
+    }
+    let pos: u64 = 2
+    skip_pnm_ws_comments(buf, mut pos)
+    let .Some(w) = parse_pnm_number(buf, mut pos) else {
+        if truncated_by_cap && pos >= buf.len() {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "PNM header exceeds 64 KiB cap" }
+        }
+        fail .InvalidImage { path: path.clone(), reason: "missing or invalid PNM width" }
+    }
+    skip_pnm_ws_comments(buf, mut pos)
+    let .Some(h) = parse_pnm_number(buf, mut pos) else {
+        if truncated_by_cap && pos >= buf.len() {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "PNM header exceeds 64 KiB cap" }
+        }
+        fail .InvalidImage { path: path.clone(), reason: "missing or invalid PNM height" }
+    }
+    let dims = pnm_checked_dims(path, w, h)?
+    let pixels = dims.pixel_count()
+    if variant == '2' || variant == '3' || variant == '5' || variant == '6' {
+        skip_pnm_ws_comments(buf, mut pos)
+        let .Some(maxval) = parse_pnm_number(buf, mut pos) else {
+            if truncated_by_cap && pos >= buf.len() {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "PNM header exceeds 64 KiB cap" }
+            }
+            fail .InvalidImage { path: path.clone(), reason: "missing or invalid PNM maxval" }
+        }
+        if maxval < 1 || maxval > 65535 {
+            fail .InvalidImage { path: path.clone(), reason: "invalid PNM maxval $maxval (expected 1..=65535)" }
+        }
+        if variant == '5' || variant == '6' {
+            if !consume_pnm_terminator(buf, mut pos) {
+                if truncated_by_cap && pos >= buf.len() {
+                    fail .ScanBudgetExceeded { path: path.clone(), reason: "PNM header exceeds 64 KiB cap" }
+                }
+                fail .InvalidImage { path: path.clone(), reason: "binary PNM header missing whitespace terminator" }
+            }
+            let sample_bytes: u64 = if maxval > 255 { 2 } else { 1 }
+            let channels: u64 = if variant == '6' { 3 } else { 1 }
+            let total_samples = match checked_mul_u64(pixels, channels) {
+                .Some(v) => v,
+                .None => fail .InvalidImage { path: path.clone(), reason: "PNM raster size overflows" },
+            }
+            let raster_bytes = match checked_mul_u64(total_samples, sample_bytes) {
+                .Some(v) => v,
+                .None => fail .InvalidImage { path: path.clone(), reason: "PNM raster size overflows" },
+            }
+            validate_pnm_raster_len(path, pos, raster_bytes, file_len)?
+        }
+    } else if variant == '4' {
+        if !consume_pnm_terminator(buf, mut pos) {
+            if truncated_by_cap && pos >= buf.len() {
+                fail .ScanBudgetExceeded { path: path.clone(), reason: "PNM header exceeds 64 KiB cap" }
+            }
+            fail .InvalidImage { path: path.clone(), reason: "PBM P4 header missing whitespace terminator" }
+        }
+        let row_bytes = match checked_div_ceil_u64(dims.width().to_u64(), 8) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "PBM row size overflows" },
+        }
+        let raster_bytes = match checked_mul_u64(row_bytes, dims.height().to_u64()) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "PBM raster size overflows" },
+        }
+        validate_pnm_raster_len(path, pos, raster_bytes, file_len)?
+    }
+    if pos >= file_len {
+        fail .InvalidImage { path: path.clone(), reason: "PNM header has no raster data" }
+    }
+    ProbedImage {
+        format: .Pnm,
+        dimensions: dims,
+        has_alpha: false,
+        is_animated: false,
+    }
+}
+
+/// Validate a PNM (P1..P6) or PAM (P7) header from a borrowed byte slice (bounded to 64 KiB).
+pub fn probe_pnm_bytes(bytes: [u8], path: str) -> ProbedImage fails { Error } {
+    let over = bytes.len() > MAX_PNM_HEADER_BYTES
+    let cap = if over { MAX_PNM_HEADER_BYTES } else { bytes.len() }
+    probe_pnm_with_len(bytes[0..cap], bytes.len(), path, over)?
+}
+
+/// Probe a PNM/PAM header on an open descriptor reading at most `MAX_PNM_HEADER_BYTES`.
+priv fn probe_pnm_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    let want = if file_len > MAX_PNM_HEADER_BYTES { MAX_PNM_HEADER_BYTES } else { file_len }
+    let buf = fd_read_range(fd, path, 0, want)?
+    let over = file_len > MAX_PNM_HEADER_BYTES
+    probe_pnm_with_len(buf.view_of(), file_len, path, over)?
+}
+
+// ---------------------------------------------------------------------------
+// ICO / CUR validation (reuses fc.ico limits & PNG_SIGNATURE; overlap check)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct IcoSpan {
+    priv start: u64
+    priv end: u64
+    priv index: u64
+}
+
+priv fn compare_ico_spans(a: IcoSpan, b: IcoSpan) -> std.Ordering {
+    if a.start < b.start {
+        .Less
+    } else if a.start > b.start {
+        .Greater
+    } else if a.end < b.end {
+        .Less
+    } else if a.end > b.end {
+        .Greater
+    } else if a.index < b.index {
+        .Less
+    } else if a.index > b.index {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn ico_dim(raw: u8) -> u32 {
+    if raw == 0 { 256u32 } else { raw.to_u32() }
+}
+
+/// Validate a 40-byte uncompressed bottom-up BMP DIB payload inside an ICO/CUR entry
+/// (matching `fc.ico/bmp.blood`, including legacy 32-bpp icons omitting the AND mask).
+priv fn validate_ico_dib_header(
+    path: str,
+    dib: [u8],
+    entry_w: u32,
+    entry_h: u32,
+    entry_size: u64,
+) -> () fails { Error } {
+    if dib.len() < BITMAPINFOHEADER_BYTES {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO BMP DIB header" }
+    }
+    let dib_size = read_u32_le(dib, 0)
+    if dib_size != 40 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported ICO BMP DIB header size $dib_size" }
+    }
+    let raw_w = read_u32_le(dib, 4)
+    let raw_h = read_u32_le(dib, 8)
+    let planes = read_u16_le(dib, 12)
+    let bpp = read_u16_le(dib, 14)
+    let comp = read_u32_le(dib, 16)
+    let clr_used = read_u32_le(dib, 32)
+    if (raw_w & 0x8000_0000) != 0 || raw_w != entry_w {
+        fail .InvalidImage { path: path.clone(), reason: "ICO BMP width does not match directory entry" }
+    }
+    if (raw_h & 0x8000_0000) != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "ICO BMP height must not be negative" }
+    }
+    let doubled_h = match checked_mul_u64(entry_h.to_u64(), 2) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP height overflows" },
+    }
+    let has_mask_declared = if raw_h.to_u64() == entry_h.to_u64() {
+        false
+    } else if raw_h.to_u64() == doubled_h {
+        true
+    } else {
+        fail .InvalidImage { path: path.clone(), reason: "ICO BMP height must equal entry height or 2x entry height" }
+    }
+    if planes != 1 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported ICO BMP plane count $planes" }
+    }
+    if comp != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported ICO BMP compression $comp" }
+    }
+    if bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 {
+        fail .InvalidImage { path: path.clone(), reason: "unsupported ICO BMP bit depth $bpp" }
+    }
+    let is_indexed = bpp == 1 || bpp == 4 || bpp == 8
+    let palette_entries: u64 = if is_indexed {
+        let max_entries = 1u64 << bpp.to_u64()
+        if clr_used == 0 {
+            max_entries
+        } else if clr_used.to_u64() < max_entries {
+            clr_used.to_u64()
+        } else {
+            max_entries
+        }
+    } else {
+        0u64
+    }
+    let xor_offset = BITMAPINFOHEADER_BYTES + palette_entries * 4
+    let row_bits = match checked_mul_u64(bpp.to_u64(), entry_w.to_u64()) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP row size overflows" },
+    }
+    let xor_words = match checked_div_ceil_u64(row_bits, 32) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP row size overflows" },
+    }
+    let xor_stride = xor_words * 4
+    let xor_len = match checked_mul_u64(xor_stride, entry_h.to_u64()) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP bitmap size overflows" },
+    }
+    let xor_end = match checked_add_u64(xor_offset, xor_len) {
+        .Some(v) => v,
+        .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP bitmap size overflows" },
+    }
+    if xor_end > entry_size {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO BMP XOR bitmap or palette" }
+    }
+    if has_mask_declared {
+        let mask_words = match checked_div_ceil_u64(entry_w.to_u64(), 32) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP mask stride overflows" },
+        }
+        let mask_len = match checked_mul_u64(mask_words * 4, entry_h.to_u64()) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP mask size overflows" },
+        }
+        let mask_end = match checked_add_u64(xor_end, mask_len) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "ICO BMP mask size overflows" },
+        }
+        if mask_end > entry_size && !(bpp == 32 && entry_size == xor_end) {
+            fail .InvalidImage { path: path.clone(), reason: "truncated ICO BMP AND mask" }
+        }
+    }
+}
+
+priv fn check_ico_png_match(path: str, probed: ProbedImage, entry_w: u32, entry_h: u32) -> () fails { Error } {
+    if probed.is_animated {
+        fail .InvalidImage { path: path.clone(), reason: "animated PNG (APNG) is not supported inside ICO entries" }
+    }
+    if probed.dimensions.width() != entry_w || probed.dimensions.height() != entry_h {
+        fail .InvalidImage { path: path.clone(), reason: "embedded PNG dimensions do not match ICO entry" }
+    }
+}
+
+/// Validate the 6-byte `ICONDIR` header and directory span table (bounds, cumulative budget,
+/// and non-overlap per `R-MEM-04`) before inspecting entry payloads.
+priv fn validate_ico_table(
+    path: str,
+    header6: [u8],
+    table: [u8],
+    file_len: u64,
+) -> (IconResourceKind, u16, u64, u32, u32, u32, u64, u64) fails { Error } {
+    if file_len > MAX_ICO_BYTES {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "ICO container exceeds 32 MiB limit" }
+    }
+    if header6.len() < ICO_HEADER_BYTES {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory header" }
+    }
+    let reserved = read_u16_le(header6, 0)
+    if reserved != 0 {
+        fail .InvalidImage { path: path.clone(), reason: "ICO reserved field must be 0" }
+    }
+    let kind: IconResourceKind = match read_u16_le(header6, 2) {
+        1 => .Icon,
+        2 => .Cursor,
+        other => fail .InvalidImage { path: path.clone(), reason: "unsupported ICO resource type $other" },
+    }
+    let count = read_u16_le(header6, 4)
+    if count == 0 {
+        fail .InvalidImage { path: path.clone(), reason: "ICO container contains no entries" }
+    }
+    if count.to_u64() > MAX_ICO_ENTRIES {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "ICO entry count exceeds limit $MAX_ICO_ENTRIES" }
+    }
+    let table_bytes = count.to_u64() * ICO_ENTRY_BYTES
+    let dir_end = ICO_HEADER_BYTES + table_bytes
+    if dir_end > file_len || table.len() < table_bytes {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory entry table" }
+    }
+    let remaining_budget = file_len - dir_end
+    let spans: Vec<IcoSpan> = Vec.with_capacity(count.to_u64())
+    let best_idx: u64 = 0
+    let best_area: u64 = 0
+    let best_bpp: u32 = 0
+    let best_w: u32 = 0
+    let best_h: u32 = 0
+    let best_offset: u64 = 0
+    let best_size: u64 = 0
+    for idx in 0u64..count.to_u64() {
+        let base = idx * ICO_ENTRY_BYTES
+        let ew = ico_dim(table[base])
+        let eh = ico_dim(table[base + 1])
+        let ebpp = read_u16_le(table, base + 6).to_u32()
+        let esize = read_u32_le(table, base + 8).to_u64()
+        let eoff = read_u32_le(table, base + 12).to_u64()
+        if esize == 0 {
+            fail .InvalidImage { path: path.clone(), reason: "ICO entry $idx has empty payload" }
+        }
+        if eoff < dir_end {
+            fail .InvalidImage { path: path.clone(), reason: "ICO entry $idx offset points inside directory header" }
+        }
+        let eend = match checked_add_u64(eoff, esize) {
+            .Some(v) => v,
+            .None => fail .InvalidImage { path: path.clone(), reason: "ICO entry $idx offset + size overflows" },
+        }
+        if eend > file_len {
+            fail .InvalidImage { path: path.clone(), reason: "ICO entry $idx extends past end of file" }
+        }
+        if esize > remaining_budget {
+            fail .InvalidImage { path: path.clone(), reason: "ICO entry payloads exceed container budget" }
+        }
+        remaining_budget -= esize
+        // Aligned with fc.ico: per-entry reserved byte (base+3) is preserved, not rejected.
+        spans.push(IcoSpan { start: eoff, end: eend, index: idx })
+        let area = ew.to_u64() * eh.to_u64()
+        let take_best = idx == 0 || area > best_area || (kind == .Icon && area == best_area && ebpp > best_bpp)
+        if take_best {
+            best_idx = idx
+            best_area = area
+            best_bpp = ebpp
+            best_w = ew
+            best_h = eh
+            best_offset = eoff
+            best_size = esize
+        }
+    }
+    let _ = best_idx
+    if spans.len() >= 2 {
+        spans.sort_unstable_by { a, b => compare_ico_spans(a, b) }
+        let prev = spans[0]
+        for i in 1u64..spans.len() {
+            let cur = spans[i]
+            if cur.start < prev.end {
+                fail .InvalidImage {
+                    path: path.clone(),
+                    reason: "ICO entries ${prev.index} and ${cur.index} overlap or alias",
+                }
+            }
+            if cur.end > prev.end {
+                prev = cur
+            }
+        }
+    }
+    (kind, count, best_area, best_w, best_h, best_bpp, best_offset, best_size)
+}
+
+/// Inspect an ICO or CUR container header and entry payloads from a borrowed byte slice
+/// (zero-allocating directory overlap/alias check + best-entry PNG/DIB header validation).
+pub fn probe_icon_bytes(bytes: [u8], path: str) -> ProbedIcon fails { Error } {
+    let file_len = bytes.len()
+    if file_len < ICO_HEADER_BYTES {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory header" }
+    }
+    let count_peek = read_u16_le(bytes, 4).to_u64()
+    if count_peek > MAX_ICO_ENTRIES {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "ICO entry count exceeds limit $MAX_ICO_ENTRIES" }
+    }
+    let table_end = ICO_HEADER_BYTES + count_peek * ICO_ENTRY_BYTES
+    if table_end > file_len {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory entry table" }
+    }
+    let (kind, count, _area, bw, bh, bbpp, boff, bsize) =
+        validate_ico_table(path, bytes[0..ICO_HEADER_BYTES], bytes[ICO_HEADER_BYTES..table_end], file_len)?
+    let entry_slice = bytes[boff..(boff + bsize)]
+    let is_png = starts_with_png_sig(entry_slice, 0)
+    if is_png {
+        let probed = probe_png_bytes(entry_slice, path)?
+        check_ico_png_match(path, probed, bw, bh)?
+    } else {
+        validate_ico_dib_header(path, entry_slice, bw, bh, bsize)?
+    }
+    let dims = make_image_dims(path, bw, bh, MAX_STILL_IMAGE_PIXELS)?
+    ProbedIcon {
+        kind: kind,
+        entry_count: count,
+        best_dimensions: dims,
+        best_bpp: bbpp,
+        best_is_png: is_png,
+    }
+}
+
+/// Probe an ICO/CUR container on an open descriptor without copying full entry payloads.
+priv fn probe_icon_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedIcon needs { std.sys.Fs } fails { Error } {
+    if file_len > MAX_ICO_BYTES {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "ICO container exceeds 32 MiB limit" }
+    }
+    if file_len < ICO_HEADER_BYTES {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory header" }
+    }
+    let hdr = fd_read_range(fd, path, 0, ICO_HEADER_BYTES)?
+    if hdr.len() < ICO_HEADER_BYTES {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory header" }
+    }
+    let count_peek = read_u16_le(hdr.view_of(), 4).to_u64()
+    if count_peek > MAX_ICO_ENTRIES {
+        fail .ScanBudgetExceeded { path: path.clone(), reason: "ICO entry count exceeds limit $MAX_ICO_ENTRIES" }
+    }
+    let table_bytes = count_peek * ICO_ENTRY_BYTES
+    if ICO_HEADER_BYTES + table_bytes > file_len {
+        fail .InvalidImage { path: path.clone(), reason: "truncated ICO directory entry table" }
+    }
+    let table = fd_read_range(fd, path, ICO_HEADER_BYTES, table_bytes)?
+    let (kind, count, _area, bw, bh, bbpp, boff, bsize) =
+        validate_ico_table(path, hdr.view_of(), table.view_of(), file_len)?
+    let sig_len = if bsize < 8 { bsize } else { 8 }
+    let entry_sig = fd_read_range(fd, path, boff, sig_len)?
+    let is_png = starts_with_png_sig(entry_sig.view_of(), 0)
+    if is_png {
+        let probed = probe_png_fd_range(fd, path, boff, bsize)?
+        check_ico_png_match(path, probed, bw, bh)?
+    } else {
+        let want_dib = if bsize < BITMAPINFOHEADER_BYTES { bsize } else { BITMAPINFOHEADER_BYTES }
+        let dib = fd_read_range(fd, path, boff, want_dib)?
+        validate_ico_dib_header(path, dib.view_of(), bw, bh, bsize)?
+    }
+    let dims = make_image_dims(path, bw, bh, MAX_STILL_IMAGE_PIXELS)?
+    ProbedIcon {
+        kind: kind,
+        entry_count: count,
+        best_dimensions: dims,
+        best_bpp: bbpp,
+        best_is_png: is_png,
+    }
+}
+
+/// Validate an ICO container using `fc.ico.IconDir.read` + `IconDirEntry.validate`
+/// directly on a bounded byte slice (guarantees full codec parity including PNG CRCs
+/// and indexed DIB palette index bounds).
+pub fn probe_icon_strict_bytes(bytes: [u8], path: str) -> ProbedIcon fails { Error } {
+    let preflight = probe_icon_bytes(bytes, path)?
+    let dir = fc.ico.IconDir.read(bytes) catch {
+        err => fail .InvalidImage { path: path.clone(), reason: std.text.show(err) },
+    }
+    let entries = dir.entries()
+    let best_idx: u64 = 0
+    let best_area: u64 = 0
+    let best_bpp: u32 = 0
+    for i in 0u64..entries.len() {
+        let area = entries[i].width().to_u64() * entries[i].height().to_u64()
+        let bpp = entries[i].bits_per_pixel()
+        if i == 0 || area > best_area || (preflight.kind == .Icon && area == best_area && bpp > best_bpp) {
+            best_idx = i
+            best_area = area
+            best_bpp = bpp
+        }
+    }
+    entries[best_idx].validate() catch {
+        err => fail .InvalidImage { path: path.clone(), reason: std.text.show(err) },
+    }
+    preflight
+}
+
+/// Convert a `ProbedIcon` to `ProbedImage`, explicitly rejecting CUR cursor resources.
+priv fn icon_to_image(path: str, icon: ProbedIcon) -> ProbedImage fails { Error } {
+    if icon.kind == .Cursor {
+        fail .UnsupportedCursor { path: path.clone() }
+    }
+    ProbedImage {
+        format: .Ico,
+        dimensions: icon.best_dimensions,
+        has_alpha: true,
+        is_animated: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WAV (RIFF / RF64) header validation — directly reuses fc.wav.HeaderParser
+// ---------------------------------------------------------------------------
+
+/// Compute millisecond duration with exact wide integer arithmetic (no float NaN/trap).
+priv fn compute_duration_ms(sample_count: u64, sample_rate: u32) -> u64 {
+    let sr = sample_rate.to_u64()
+    if sr == 0 {
+        return 0
+    }
+    let wide = std.u64.mul_wide(sample_count, 1000u64)
+    let q_hi = wide.hi / sr
+    let r_hi = wide.hi % sr
+    if q_hi > 0 {
+        return std.u64.MAX
+    }
+    let (q, _rem) = std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: wide.lo }, sr) catch {
+        std.DivByZero { .. } => return std.u64.MAX,
+        std.Overflow { .. } => return std.u64.MAX,
+    }
+    q
+}
+
+priv fn stream_info_to_probed_audio(info: fc.wav.StreamInfo) -> ProbedAudio {
+    let container: WavContainer = match info.container {
+        .Riff => .Riff,
+        .Rf64 => .Rf64,
+    }
+    let sample_format: WavSampleFormat = match info.spec.sample_format {
+        .Int => .Int,
+        .Float => .Float,
+    }
+    let duration_ms = compute_duration_ms(info.sample_count, info.spec.sample_rate)
+    ProbedAudio {
+        format: .Wav,
+        container: container,
+        sample_format: sample_format,
+        sample_rate: info.spec.sample_rate,
+        channels: info.spec.channels,
+        bits_per_sample: info.spec.bits_per_sample,
+        block_align: info.block_align,
+        data_offset: info.data_offset,
+        data_len: info.data_len,
+        sample_count: info.sample_count,
+        duration_ms: duration_ms,
+    }
+}
+
+/// Validate a WAV (RIFF or RF64) header from a borrowed byte slice via `fc.wav.HeaderParser`,
+/// enforcing bounded chunk count (`MAX_WAV_CHUNKS`) and metadata bytes (`MAX_WAV_SCAN_BYTES`).
+pub fn probe_wav_bytes(bytes: [u8], path: str) -> ProbedAudio fails { Error } {
+    let total = bytes.len()
+    if total < fc.wav.RIFF_HEADER_BYTES {
+        fail .InvalidAudio { path: path.clone(), reason: "truncated RIFF/RF64 WAVE header" }
+    }
+    let parser = fc.wav.HeaderParser.with_stream_len(total)
+    let feed_hdr = fc.wav.HeaderParser.feed(mut parser, bytes[0..fc.wav.RIFF_HEADER_BYTES]) catch {
+        err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+    }
+    match feed_hdr {
+        .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+        .NeedMore => (),
+    }
+    let pos: u64 = fc.wav.RIFF_HEADER_BYTES
+    let scanned: u64 = fc.wav.RIFF_HEADER_BYTES
+    let chunks: u64 = 0
+    loop {
+        if pos >= total || total - pos < fc.wav.CHUNK_HEADER_BYTES {
+            let info = fc.wav.HeaderParser.finish(mut parser) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            return stream_info_to_probed_audio(info)
+        }
+        chunks += 1
+        if chunks > MAX_WAV_CHUNKS {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "too many WAV chunks before data" }
+        }
+        scanned = match checked_add_u64(scanned, fc.wav.CHUNK_HEADER_BYTES) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV scan budget overflow" },
+        }
+        if scanned > MAX_WAV_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV metadata scan budget exceeded" }
+        }
+        let ch_hdr = bytes[pos..(pos + fc.wav.CHUNK_HEADER_BYTES)]
+        let raw_size = read_u32_le(ch_hdr, 4)
+        let is_data = eq4(ch_hdr, 0, 'd', 'a', 't', 'a')
+        let res = fc.wav.HeaderParser.feed(mut parser, ch_hdr) catch {
+            err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+        }
+        pos += fc.wav.CHUNK_HEADER_BYTES
+        match res {
+            .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+            .NeedMore => (),
+        }
+        if is_data {
+            fail .InvalidAudio { path: path.clone(), reason: "WAV parser did not finish at data chunk" }
+        }
+        let avail = total - pos
+        let sz64 = if raw_size == fc.wav.RF64_SIZE_SENTINEL {
+            fc.wav.HeaderParser.chunk_size(parser)
+        } else {
+            raw_size.to_u64()
+        }
+        if sz64 > avail {
+            let info = fc.wav.HeaderParser.finish(mut parser) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            return stream_info_to_probed_audio(info)
+        }
+        let body_and_pad = if (sz64 & 1) == 1 && sz64 < avail { sz64 + 1 } else { sz64 }
+        let next_scanned = match checked_add_u64(scanned, body_and_pad) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV scan budget overflow" },
+        }
+        if next_scanned > MAX_WAV_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV metadata scan budget exceeded" }
+        }
+        scanned = next_scanned
+        if body_and_pad > 0 {
+            let body_res = fc.wav.HeaderParser.feed(mut parser, bytes[pos..(pos + body_and_pad)]) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            pos += body_and_pad
+            match body_res {
+                .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+                .NeedMore => (),
+            }
+        }
+    }
+}
+
+/// Probe a WAV (RIFF or RF64) header on an open descriptor via `fc.wav.HeaderParser`
+/// without reading audio sample payloads.
+priv fn probe_wav_fd(
+    fd: std.os.Fd,
+    path: str,
+    file_len: u64,
+) -> ProbedAudio needs { std.sys.Fs } fails { Error } {
+    if file_len < fc.wav.RIFF_HEADER_BYTES {
+        fail .InvalidAudio { path: path.clone(), reason: "truncated RIFF/RF64 WAVE header" }
+    }
+    let riff = fd_read_range(fd, path, 0, fc.wav.RIFF_HEADER_BYTES)?
+    if riff.len() < fc.wav.RIFF_HEADER_BYTES {
+        fail .InvalidAudio { path: path.clone(), reason: "truncated RIFF/RF64 WAVE header" }
+    }
+    let parser = fc.wav.HeaderParser.with_stream_len(file_len)
+    let feed_hdr = fc.wav.HeaderParser.feed(mut parser, riff.view_of()) catch {
+        err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+    }
+    match feed_hdr {
+        .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+        .NeedMore => (),
+    }
+    let pos: u64 = fc.wav.RIFF_HEADER_BYTES
+    let scanned: u64 = fc.wav.RIFF_HEADER_BYTES
+    let chunks: u64 = 0
+    loop {
+        if pos >= file_len || file_len - pos < fc.wav.CHUNK_HEADER_BYTES {
+            let info = fc.wav.HeaderParser.finish(mut parser) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            return stream_info_to_probed_audio(info)
+        }
+        chunks += 1
+        if chunks > MAX_WAV_CHUNKS {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "too many WAV chunks before data" }
+        }
+        scanned = match checked_add_u64(scanned, fc.wav.CHUNK_HEADER_BYTES) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV scan budget overflow" },
+        }
+        if scanned > MAX_WAV_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV metadata scan budget exceeded" }
+        }
+        let ch_buf = fd_read_range(fd, path, pos, fc.wav.CHUNK_HEADER_BYTES)?
+        if ch_buf.len() < fc.wav.CHUNK_HEADER_BYTES {
+            fail .InvalidAudio { path: path.clone(), reason: "truncated WAV chunk header" }
+        }
+        let ch = ch_buf.view_of()
+        let raw_size = read_u32_le(ch, 4)
+        let is_data = eq4(ch, 0, 'd', 'a', 't', 'a')
+        let res = fc.wav.HeaderParser.feed(mut parser, ch) catch {
+            err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+        }
+        pos += fc.wav.CHUNK_HEADER_BYTES
+        match res {
+            .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+            .NeedMore => (),
+        }
+        if is_data {
+            fail .InvalidAudio { path: path.clone(), reason: "WAV parser did not finish at data chunk" }
+        }
+        let avail = file_len - pos
+        let sz64 = if raw_size == fc.wav.RF64_SIZE_SENTINEL {
+            fc.wav.HeaderParser.chunk_size(parser)
+        } else {
+            raw_size.to_u64()
+        }
+        if sz64 > avail {
+            let info = fc.wav.HeaderParser.finish(mut parser) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            return stream_info_to_probed_audio(info)
+        }
+        let body_and_pad = if (sz64 & 1) == 1 && sz64 < avail { sz64 + 1 } else { sz64 }
+        let next_scanned = match checked_add_u64(scanned, body_and_pad) {
+            .Some(v) => v,
+            .None => fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV scan budget overflow" },
+        }
+        if next_scanned > MAX_WAV_SCAN_BYTES {
+            fail .ScanBudgetExceeded { path: path.clone(), reason: "WAV metadata scan budget exceeded" }
+        }
+        scanned = next_scanned
+        let rem = body_and_pad
+        while (rem > 0) {
+            let step = if rem < READ_STEP_BYTES { rem } else { READ_STEP_BYTES }
+            let part = fd_read_range(fd, path, pos, step)?
+            if part.len() == 0 {
+                let info = fc.wav.HeaderParser.finish(mut parser) catch {
+                    err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+                }
+                return stream_info_to_probed_audio(info)
+            }
+            let part_res = fc.wav.HeaderParser.feed(mut parser, part.view_of()) catch {
+                err => fail .InvalidAudio { path: path.clone(), reason: fc.wav.error_message(err) },
+            }
+            pos += part.len()
+            rem -= part.len()
+            match part_res {
+                .Ready { info, consumed: _ } => return stream_info_to_probed_audio(info),
+                .NeedMore => (),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level fd & path entrypoints (single descriptor, zero reopening)
+// ---------------------------------------------------------------------------
+
+/// Probe an image header from an already-validated open descriptor (borrows `input`).
+pub fn probe_image_fd(input: ValidatedInput) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    let path = input.raw_path
+    let file_len = input.stat.len
+    let magic = fd_read_range(input.fd, path, 0, MAGIC_READ_BYTES)?
+    let mv = magic.view_of()
+    // Route any ICONDIR magic (type 1/2) directly into probe_icon_fd so malformed
+    // entry counts/offsets/sizes surface InvalidImage/ScanBudgetExceeded instead of
+    // UnsupportedFormat, matching probe_icon_metadata.
+    if sniff_icon_magic(mv, false).is_some() {
+        let icon = probe_icon_fd(input.fd, path, file_len)?
+        return icon_to_image(path, icon)?
+    }
+    let .Some(fmt) = sniff_image_magic(mv, true) else {
+        fail .UnsupportedFormat { path: path.clone(), reason: "unrecognized image magic bytes" }
+    }
+    match fmt {
+        .Png => probe_png_fd_range(input.fd, path, 0, file_len)?,
+        .Jpeg => probe_jpeg_fd(input.fd, path, file_len)?,
+        .Bmp => probe_bmp_fd(input.fd, path, file_len)?,
+        .Qoi => probe_qoi_fd(input.fd, path, file_len)?,
+        .Pnm => probe_pnm_fd(input.fd, path, file_len)?,
+        .Ico => {
+            let icon = probe_icon_fd(input.fd, path, file_len)?
+            icon_to_image(path, icon)?
+        },
+        _ => fail .UnsupportedFormat { path: path.clone(), reason: "image format is not implemented in Phase 1 probe" },
+    }
+}
+
+/// Probe ICO or CUR container metadata from an already-validated open descriptor.
+pub fn probe_icon_fd_input(input: ValidatedInput) -> ProbedIcon needs { std.sys.Fs } fails { Error } {
+    probe_icon_fd(input.fd, input.raw_path, input.stat.len)?
+}
+
+/// Probe a WAV audio header from an already-validated open descriptor.
+pub fn probe_audio_fd(input: ValidatedInput) -> ProbedAudio needs { std.sys.Fs } fails { Error } {
+    let path = input.raw_path
+    let magic = fd_read_range(input.fd, path, 0, MAGIC_READ_BYTES)?
+    let .Some(fmt) = sniff_audio_magic(magic.view_of()) else {
+        fail .UnsupportedFormat { path: path.clone(), reason: "unrecognized audio magic bytes" }
+    }
+    match fmt {
+        .Wav => probe_wav_fd(input.fd, path, input.stat.len)?,
+        _ => fail .UnsupportedFormat { path: path.clone(), reason: "audio format is not implemented in Phase 1 probe" },
+    }
+}
+
+/// Probe any supported image or audio header from an already-validated open descriptor.
+pub fn probe_media_fd(input: ValidatedInput) -> ProbedMedia needs { std.sys.Fs } fails { Error } {
+    let path = input.raw_path
+    let magic = fd_read_range(input.fd, path, 0, MAGIC_READ_BYTES)?
+    let mv = magic.view_of()
+    if sniff_audio_magic(mv) is .Some(audio_fmt) {
+        let audio = match audio_fmt {
+            .Wav => probe_wav_fd(input.fd, path, input.stat.len)?,
+            _ => fail .UnsupportedFormat { path: path.clone(), reason: "audio format is not implemented in Phase 1 probe" },
+        }
+        return .Audio(audio)
+    }
+    if sniff_icon_magic(mv, false).is_some() {
+        let icon = probe_icon_fd(input.fd, path, input.stat.len)?
+        return .Image(icon_to_image(path, icon)?)
+    }
+    let .Some(kind) = sniff_media_magic(mv) else {
+        fail .UnsupportedFormat { path: path.clone(), reason: "unrecognized media magic bytes" }
+    }
+    match kind {
+        .Image(fmt) => {
+            let img = match fmt {
+                .Png => probe_png_fd_range(input.fd, path, 0, input.stat.len)?,
+                .Jpeg => probe_jpeg_fd(input.fd, path, input.stat.len)?,
+                .Bmp => probe_bmp_fd(input.fd, path, input.stat.len)?,
+                .Qoi => probe_qoi_fd(input.fd, path, input.stat.len)?,
+                .Pnm => probe_pnm_fd(input.fd, path, input.stat.len)?,
+                .Ico => {
+                    let icon = probe_icon_fd(input.fd, path, input.stat.len)?
+                    icon_to_image(path, icon)?
+                },
+                _ => fail .UnsupportedFormat { path: path.clone(), reason: "image format is not implemented in Phase 1 probe" },
+            }
+            .Image(img)
+        },
+        .Audio(fmt) => {
+            let audio = match fmt {
+                .Wav => probe_wav_fd(input.fd, path, input.stat.len)?,
+                _ => fail .UnsupportedFormat { path: path.clone(), reason: "audio format is not implemented in Phase 1 probe" },
+            }
+            .Audio(audio)
+        },
+    }
+}
+
+/// Open, validate, and probe an image file via a single `ReadNonBlockNoFollow` descriptor.
+pub fn probe_image(path: str) -> ProbedImage needs { std.sys.Fs } fails { Error } {
+    let input = open_source(path)?
+    let res = try { probe_image_fd(input)? }
+    input.close()
+    res?
+}
+
+/// Open, validate, and probe ICO/CUR container metadata via a single descriptor.
+pub fn probe_icon_metadata(path: str) -> ProbedIcon needs { std.sys.Fs } fails { Error } {
+    let input = open_source(path)?
+    let res = try { probe_icon_fd_input(input)? }
+    input.close()
+    res?
+}
+
+/// Open, validate, and probe a WAV audio file via a single `ReadNonBlockNoFollow` descriptor.
+pub fn probe_audio(path: str) -> ProbedAudio needs { std.sys.Fs } fails { Error } {
+    let input = open_source(path)?
+    let res = try { probe_audio_fd(input)? }
+    input.close()
+    res?
+}
+
+/// Open, validate, and probe any Phase 1 image or audio file via a single descriptor.
+pub fn probe_media(path: str) -> ProbedMedia needs { std.sys.Fs } fails { Error } {
+    let input = open_source(path)?
+    let res = try { probe_media_fd(input)? }
+    input.close()
+    res?
+}

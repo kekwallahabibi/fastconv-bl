@@ -132,3 +132,56 @@ test "verify_repo catches bypasses, char-literal quote, dep routing, allow_ffi w
         assert has_spdx_missing
     }
 }
+
+test "verify_repo extract_dep_names skips braces and fake name fields inside string and char literals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/domain")?
+        std.sys.Fs.make_dir_all("/repo/pkg/probe")?
+        std.sys.write_text("/repo/workspace.blood", "Workspace { members: [\"pkg/domain\", \"pkg/probe\"] }\n")?
+        // Escaped quote/backslash and '}' inside a string literal must NOT close Dep { ... } early.
+        std.sys.write_text(
+            "/repo/pkg/domain/package.blood",
+            "Package {\n  name: \"fastconv.domain\"\n  caps: []\n  deps: [\n    Dep {\n      note: \"escaped \\\" and \\\\ } {\"\n      name: \"fastconv.verify\"\n      caps: []\n    },\n  ]\n}\n",
+        )?
+        // Char literals '}' and '\'' followed by '}' must NOT close Dep { ... } early;
+        // and literal `name: "fastconv.verify"` inside a string value must NOT false-positive.
+        std.sys.write_text(
+            "/repo/pkg/probe/package.blood",
+            "Package {\n  name: \"fastconv.probe\"\n  caps: [.Fs, .Env]\n  deps: [\n    Dep {\n      ch: '}'\n      esc: '\\''\n      fake: \"name: \\\"fastconv.verify\\\"\"\n      name: \"fastconv.domain\"\n      caps: []\n    },\n  ]\n}\n",
+        )?
+
+        let report = verify_repo("/repo")?
+        let domain_dep_hits: u64 = 0
+        let probe_dep_hits: u64 = 0
+        for f in report.findings {
+            if f.rule == "dep-routing" && f.path == "pkg/domain/package.blood" {
+                domain_dep_hits += 1
+            }
+            if f.rule == "dep-routing" && f.path == "pkg/probe/package.blood" {
+                probe_dep_hits += 1
+            }
+        }
+        assert domain_dep_hits == 1
+        assert probe_dep_hits == 0
+    }
+}
+
+test "verify_repo extract_dep_names catches disallowed dep after char-literal closing brace" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/probe")?
+        std.sys.write_text("/repo/workspace.blood", "Workspace { members: [\"pkg/probe\"] }\n")?
+        std.sys.write_text(
+            "/repo/pkg/probe/package.blood",
+            "Package {\n  name: \"fastconv.probe\"\n  caps: [.Fs, .Env]\n  deps: [\n    Dep {\n      c1: '}'\n      c2: '\\''\n      ch3: '}'\n      c3: '{'\n      name: \"fastconv.verify\"\n      caps: []\n    },\n  ]\n}\n",
+        )?
+
+        let report = verify_repo("/repo")?
+        let dep_hits: u64 = 0
+        for f in report.findings {
+            if f.rule == "dep-routing" && f.path == "pkg/probe/package.blood" {
+                dep_hits += 1
+            }
+        }
+        assert dep_hits == 1
+    }
+}

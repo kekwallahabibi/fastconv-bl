@@ -1,0 +1,776 @@
+namespace fastconv.probe
+
+// System-boundary error types, shared probe limits, path normalization/safety
+// checks, and single-handle bounded positional file reading (`ReadNonBlockNoFollow`
+// + `std.sys.Fs.read_at`).
+
+/// Maximum width or height accepted by `fastconv.domain.Dimensions.from_wh`.
+pub const MAX_DIMENSION: u32 = 65535
+
+/// Shared still-image pixel ceiling matching `fc.jpeg_dec.MAX_PIXELS` (128 Mi pixels).
+pub const MAX_STILL_IMAGE_PIXELS: u64 = fc.jpeg_dec.MAX_PIXELS
+
+/// Maximum pixel count admitted for QOI images (aligned with `MAX_STILL_IMAGE_PIXELS`).
+pub const MAX_QOI_PIXELS: u64 = MAX_STILL_IMAGE_PIXELS
+
+/// Maximum byte length inspected while scanning ASCII PNM/PAM headers.
+pub const MAX_PNM_HEADER_BYTES: u64 = 64 * 1024
+
+/// Maximum ICO/CUR container size (reused from `fc.ico.MAX_RESOURCE_BYTES`, 32 MiB).
+pub const MAX_ICO_BYTES: u64 = fc.ico.MAX_RESOURCE_BYTES
+
+/// Maximum directory entries accepted in a single ICO/CUR resource.
+pub const MAX_ICO_ENTRIES: u64 = 1024
+
+/// Maximum pre-IDAT PNG chunks inspected while probing headers and APNG `acTL`.
+pub const MAX_PNG_HEADER_CHUNKS: u64 = 1024
+
+/// Maximum pre-IDAT PNG metadata bytes inspected while probing headers.
+pub const MAX_PNG_SCAN_BYTES: u64 = 1024 * 1024
+
+/// Maximum JPEG markers inspected before reaching a frame header (SOF).
+pub const MAX_JPEG_MARKERS: u64 = 4096
+
+/// Maximum JPEG metadata bytes inspected before reaching a frame header (SOF).
+pub const MAX_JPEG_SCAN_BYTES: u64 = 4 * 1024 * 1024
+
+/// Maximum WAV chunks inspected before reaching the `data` chunk header.
+pub const MAX_WAV_CHUNKS: u64 = 1024
+
+/// Maximum WAV metadata bytes fed into `fc.wav.HeaderParser` before `data`.
+pub const MAX_WAV_SCAN_BYTES: u64 = 1024 * 1024
+
+/// Maximum bytes read from `/proc/cpuinfo` or `/proc/meminfo` (capped via `LIMIT + 1`).
+pub const MAX_PROC_FILE_BYTES: u64 = 1024 * 1024
+
+/// Bounded step size used for incremental `std.sys.Fs.read_at` calls.
+priv const READ_STEP_BYTES: u64 = 4096
+
+/// Upper bound on path-component peels in `canonical_or_parent`.
+priv const MAX_PATH_COMPONENTS: u64 = 4096
+
+/// Signed index ceiling (`std.i64.MAX`) for overflow-safe byte offset and size math.
+priv const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+/// Closed error type returned at the `fastconv.probe` system boundary.
+@derive(Eq)
+pub enum Error {
+    /// Caller supplied an empty path string.
+    EmptyPath,
+    /// Path contains a forbidden byte (such as NUL) or malformed syntax.
+    InvalidPath { path: str, reason: str },
+    /// A `..` segment could not be resolved through an existing directory (CWE-22).
+    UnresolvedParentComponent { path: str },
+    /// Path does not exist.
+    NotFound { path: str },
+    /// Filesystem operation failed with an explicit OS error kind.
+    Io { path: str, kind: std.sys.IoKind, detail: str },
+    /// Expected a regular file but encountered a directory or non-regular entry.
+    NotAFile { path: str, kind: std.sys.FileKind },
+    /// Expected a directory but encountered a file or non-regular entry.
+    NotADirectory { path: str, kind: std.sys.FileKind },
+    /// Symbolic link rejected at a source or target boundary.
+    SymlinkRejected { path: str },
+    /// Hardlink (`nlink > 1`) rejected at a source or target boundary.
+    HardlinkRejected { path: str, nlink: u64 },
+    /// Path identity changed between `lstat` and opened-descriptor `fstat`.
+    PathIdentityChanged { path: str },
+    /// Input and output resolve to the same canonical path or file identity.
+    InputOutputAlias { source: str, target: str },
+    /// Output target already exists and overwriting is disallowed.
+    TargetExists { path: str },
+    /// Image header or container metadata is invalid or truncated.
+    InvalidImage { path: str, reason: str },
+    /// Audio header or container metadata is invalid or truncated.
+    InvalidAudio { path: str, reason: str },
+    /// Valid CUR cursor resource rejected by still-image probing (expect ICO type 1).
+    UnsupportedCursor { path: str },
+    /// Container magic bytes are unrecognized or unsupported.
+    UnsupportedFormat { path: str, reason: str },
+    /// Bounded header/metadata inspection cap was exceeded before completion.
+    ScanBudgetExceeded { path: str, reason: str },
+    /// Domain invariant validation rejected probed metadata or budget settings.
+    InvalidDomain { err: fastconv.domain.Error },
+    /// Required host topology file or environment query could not be read.
+    HostProbeUnavailable { path: str, detail: str },
+    /// Host topology file contents are malformed, empty, or out of range.
+    InvalidHostInfo { reason: str },
+    /// `BLOOD_THREADS` environment override failed strict positive-integer validation.
+    InvalidThreadsEnv { raw: str, reason: str },
+}
+
+/// Format a `std.sys.FileKind` label for diagnostics.
+priv fn file_kind_label(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "regular file",
+        .Dir => "directory",
+        .Symlink => "symbolic link",
+        .Other => "non-regular entry",
+    }
+}
+
+/// Format a `fastconv.domain.Error` variant name for diagnostics.
+priv fn domain_error_label(err: fastconv.domain.Error) -> str {
+    match err {
+        .UnknownFormat => "unknown format",
+        .UnsupportedInputFormat => "unsupported input format",
+        .QualityOutOfRange => "quality out of range",
+        .QualityNotAllowedForLossless => "quality not allowed for lossless mode",
+        .QualityNotSupported => "quality not supported",
+        .LosslessNotSupported => "lossless mode not supported",
+        .InvalidDimensions => "invalid dimensions",
+        .OddVideoDimensions => "odd video dimensions",
+        .InvalidLoopCount => "invalid loop count",
+        .InvalidBudget => "invalid resource budget",
+        .BudgetExceeded => "resource budget exceeded",
+        .IncompatibleContainerCodec => "incompatible container and codec",
+        .CpuHevcVideoUnsupported => "CPU HEVC video unsupported",
+        .UnsupportedGpuBackend => "unsupported GPU backend",
+        .GpuImageOnlyHeic => "GPU image encode supports HEIC only",
+        .GpuAudioUnsupported => "GPU audio encode unsupported",
+        .GpuZeroCopyRejectsCpuFilters => "GPU zero-copy rejects CPU filters",
+        .GpuZeroCopyRejectsAudio => "GPU zero-copy rejects audio transcode",
+        .InvalidCodecCopy => "invalid stream copy codec",
+    }
+}
+
+/// Format a human-readable diagnostic message for any `Error`.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .EmptyPath => "path must not be empty",
+        .InvalidPath { path, reason } => "invalid path '$path': $reason",
+        .UnresolvedParentComponent { path } => "cannot resolve '..' through a missing directory in '$path'",
+        .NotFound { path } => "path not found: '$path'",
+        .Io { path, kind, detail } => {
+            let _ = kind
+            "filesystem error on '$path': $detail"
+        },
+        .NotAFile { path, kind } => {
+            let label = file_kind_label(kind)
+            "expected a regular file at '$path', found $label"
+        },
+        .NotADirectory { path, kind } => {
+            let label = file_kind_label(kind)
+            "expected a directory at '$path', found $label"
+        },
+        .SymlinkRejected { path } => "symbolic link rejected at '$path'",
+        .HardlinkRejected { path, nlink } => "hardlink rejected at '$path' (nlink=$nlink)",
+        .PathIdentityChanged { path } => "file identity changed while opening '$path'",
+        .InputOutputAlias { source, target } => "input '$source' and output '$target' refer to the same file",
+        .TargetExists { path } => "output target already exists: '$path'",
+        .InvalidImage { path, reason } => "invalid image '$path': $reason",
+        .InvalidAudio { path, reason } => "invalid audio '$path': $reason",
+        .UnsupportedCursor { path } => "CUR cursor resource is not supported as a still image: '$path'",
+        .UnsupportedFormat { path, reason } => "unsupported format for '$path': $reason",
+        .ScanBudgetExceeded { path, reason } => "scan budget exceeded for '$path': $reason",
+        .InvalidDomain { err: inner } => {
+            let label = domain_error_label(inner)
+            "invalid domain invariant: $label"
+        },
+        .HostProbeUnavailable { path, detail } => "host probe unavailable for '$path': $detail",
+        .InvalidHostInfo { reason } => "invalid host info: $reason",
+        .InvalidThreadsEnv { raw, reason } => "invalid BLOOD_THREADS '$raw': $reason",
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(error_message(x))
+    }
+}
+
+/// Convert a `std.sys.IoError` into a typed `Error`.
+priv fn map_io_error(path: str, err: std.sys.IoError) -> Error {
+    match err.kind {
+        .NotFound => .NotFound { path: path.clone() },
+        other => .Io {
+            path: path.clone(),
+            kind: other,
+            detail: std.sys.IoKind.message(other),
+        },
+    }
+}
+
+/// Checked addition bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_SIGNED_LEN || b > MAX_SIGNED_LEN - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked multiplication bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Overflow-safe ceiling division for positive divisor `d`.
+priv fn checked_div_ceil_u64(n: u64, d: u64) -> Option<u64> {
+    if d == 0 {
+        .None
+    } else if n == 0 {
+        .Some(0u64)
+    } else {
+        .Some(((n - 1) / d) + 1)
+    }
+}
+
+/// Read a little-endian `u16` at `at` (caller must verify `at + 2 <= src.len()`).
+priv fn read_u16_le(src: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(src, at)
+}
+
+/// Read a big-endian `u16` at `at` (caller must verify `at + 2 <= src.len()`).
+priv fn read_u16_be(src: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(src, at)
+}
+
+/// Read a little-endian `u32` at `at` (caller must verify `at + 4 <= src.len()`).
+priv fn read_u32_le(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(src, at)
+}
+
+/// Read a big-endian `u32` at `at` (caller must verify `at + 4 <= src.len()`).
+priv fn read_u32_be(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(src, at)
+}
+
+/// Compare four consecutive bytes at `at` against four ASCII/literal bytes.
+priv fn eq4(src: [u8], at: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if at > src.len() || src.len() - at < 4 {
+        return false
+    }
+    src[at] == b0 && src[at + 1] == b1 && src[at + 2] == b2 && src[at + 3] == b3
+}
+
+/// Validate that a path string is non-empty and free of NUL bytes (spaces are allowed).
+pub fn validate_non_empty_no_nul(path: str) -> () fails { Error } {
+    if path.is_empty() {
+        fail .EmptyPath
+    }
+    let n = path.len()
+    for i in 0u64..n {
+        if path.byte(i) == 0u8 {
+            fail .InvalidPath { path: path.clone(), reason: "path contains NUL byte" }
+        }
+    }
+}
+
+/// Return true if `path` ends with a trailing `/` separator (excluding bare `"/"`).
+priv fn has_trailing_slash(path: str) -> bool {
+    let n = path.len()
+    n > 1 && path.byte(n - 1) == '/'
+}
+
+/// Split the final component off a POSIX path (after trimming trailing slashes).
+/// Returns `(parent_opt, name)` without splitting across UTF-8 boundaries.
+priv fn split_last_component(path: str) -> (Option<str>, str) {
+    let end = path.len()
+    while (end > 1 && path.byte(end - 1) == '/') {
+        end -= 1
+    }
+    if end == 1 && path.byte(0) == '/' {
+        return (.None, "")
+    }
+    let slash = end
+    let found = false
+    while (slash > 0) {
+        slash -= 1
+        if path.byte(slash) == '/' {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return (.None, path[0..end].clone())
+    }
+    let name = path[(slash + 1)..end].clone()
+    let parent_end = slash
+    while (parent_end > 1 && path.byte(parent_end - 1) == '/') {
+        parent_end -= 1
+    }
+    let parent = if parent_end == 0 {
+        "/"
+    } else {
+        path[0..parent_end].clone()
+    }
+    (.Some(parent), name)
+}
+
+/// Resolve `path` to an absolute canonical path using its nearest existing ancestor
+/// for missing trailing target components. Rejects any `..` inside a missing suffix
+/// with `Error.UnresolvedParentComponent` (CWE-22).
+pub fn canonical_or_parent(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    validate_non_empty_no_nul(path)?
+    let cursor = path.clone()
+    let missing: Vec<str> = []
+    let components: u64 = 0
+    loop {
+        if components >= MAX_PATH_COMPONENTS {
+            fail .InvalidPath { path: path.clone(), reason: "path exceeds maximum component depth" }
+        }
+        let resolved_res = try { std.sys.Fs.resolve(cursor)? }
+        match resolved_res {
+            .Ok(canonical) => {
+                let out = canonical
+                let i = missing.len()
+                while (i > 0) {
+                    i -= 1
+                    out = std.path.join(out, missing[i])
+                }
+                return out
+            },
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail map_io_error(cursor, err)
+                }
+            },
+        }
+        components += 1
+        let (parent_opt, name) = split_last_component(cursor)
+        if name == ".." {
+            fail .UnresolvedParentComponent { path: path.clone() }
+        }
+        match parent_opt {
+            .Some(parent) => {
+                if !name.is_empty() && name != "." {
+                    missing.push(name)
+                }
+                cursor = parent
+            },
+            .None => {
+                if !name.is_empty() && name != "." {
+                    missing.push(name)
+                }
+                let base_res = try { std.sys.Fs.resolve(".")? }
+                let out = match base_res {
+                    .Ok(cwd) => cwd,
+                    .Err(err) => fail map_io_error(".", err),
+                }
+                let i = missing.len()
+                while (i > 0) {
+                    i -= 1
+                    out = std.path.join(out, missing[i])
+                }
+                return out
+            },
+        }
+    }
+}
+
+/// Validate that a `std.sys.Stat` describes a non-symlink, non-hardlinked regular file.
+/// Exported so callers and tests can exercise `.Other` and `nlink > 1` rejection directly.
+pub fn validate_stat_regular(path: str, st: std.sys.Stat) -> () fails { Error } {
+    match st.kind {
+        .Symlink => fail .SymlinkRejected { path: path.clone() },
+        .Dir | .Other => fail .NotAFile { path: path.clone(), kind: st.kind },
+        .File => {
+            if st.nlink > 1 {
+                fail .HardlinkRejected { path: path.clone(), nlink: st.nlink }
+            }
+        },
+    }
+}
+
+/// Validated path metadata produced at the system boundary.
+pub struct ValidatedPath {
+    priv raw_path: str
+    priv canonical_path: str
+    priv metadata: Option<std.sys.Stat>
+}
+
+/// Original caller-supplied path string.
+pub fn ValidatedPath.path(vp: ValidatedPath) -> view str from { vp } {
+    vp.raw_path
+}
+
+/// Resolved canonical path string (anchored at the nearest existing ancestor for new targets).
+pub fn ValidatedPath.canonical(vp: ValidatedPath) -> view str from { vp } {
+    vp.canonical_path
+}
+
+/// `lstat` metadata if the path existed during validation, or `.None` for new targets.
+pub fn ValidatedPath.stat(vp: ValidatedPath) -> Option<std.sys.Stat> {
+    vp.metadata
+}
+
+/// Full `(dev, inode, inode_hi)` file identity when present and non-zero.
+pub fn ValidatedPath.file_id(vp: ValidatedPath) -> Option<std.sys.FileId> {
+    match vp.metadata {
+        .Some(st) => st.file_id(),
+        .None => .None,
+    }
+}
+
+/// Validate path syntax and resolve canonical path without requiring existence.
+pub fn validate_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    canonical_or_parent(path)?
+}
+
+/// Validate that `path` exists as a regular, non-symlink, non-hardlinked file.
+pub fn validate_source_file(path: str) -> ValidatedPath needs { std.sys.Fs } fails { Error } {
+    validate_non_empty_no_nul(path)?
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                // Distinguish missing/../file.png (CWE-22) from an ordinary missing file.
+                let _ = canonical_or_parent(path)?
+                fail .NotFound { path: path.clone() }
+            }
+            fail map_io_error(path, err)
+        },
+    }
+    validate_stat_regular(path, st)?
+    let canonical = canonical_or_parent(path)?
+    ValidatedPath {
+        raw_path: path.clone(),
+        canonical_path: canonical,
+        metadata: .Some(st),
+    }
+}
+
+/// Validate an existing directory (rejecting symlinks, regular files, and non-regular entries).
+pub fn validate_existing_directory(path: str) -> ValidatedPath needs { std.sys.Fs } fails { Error } {
+    validate_non_empty_no_nul(path)?
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                let _ = canonical_or_parent(path)?
+                fail .NotFound { path: path.clone() }
+            }
+            fail map_io_error(path, err)
+        },
+    }
+    match st.kind {
+        .Symlink => fail .SymlinkRejected { path: path.clone() },
+        .File | .Other => fail .NotADirectory { path: path.clone(), kind: st.kind },
+        .Dir => (),
+    }
+    let canonical = canonical_or_parent(path)?
+    ValidatedPath {
+        raw_path: path.clone(),
+        canonical_path: canonical,
+        metadata: .Some(st),
+    }
+}
+
+/// Validate an output file target path without following symlinks or permitting hardlinks.
+pub fn validate_output_target(
+    path: str,
+    allow_overwrite: bool,
+) -> ValidatedPath needs { std.sys.Fs } fails { Error } {
+    validate_non_empty_no_nul(path)?
+    let (_, last_component) = split_last_component(path)
+    if path == "/" || has_trailing_slash(path) || last_component == "." {
+        fail .NotAFile { path: path.clone(), kind: .Dir }
+    }
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    match st_res {
+        .Ok(st) => {
+            validate_stat_regular(path, st)?
+            let canonical = canonical_or_parent(path)?
+            if !allow_overwrite {
+                fail .TargetExists { path: path.clone() }
+            }
+            ValidatedPath {
+                raw_path: path.clone(),
+                canonical_path: canonical,
+                metadata: .Some(st),
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail map_io_error(path, err)
+            }
+            let canonical = canonical_or_parent(path)?
+            ValidatedPath {
+                raw_path: path.clone(),
+                canonical_path: canonical,
+                metadata: .None,
+            }
+        },
+    }
+}
+
+/// Validate an input/output pair, rejecting canonical-path and `(dev, inode, inode_hi)` aliasing
+/// before checking overwrite policy.
+pub fn validate_io_pair(
+    source: str,
+    target: str,
+    allow_overwrite: bool,
+) -> (ValidatedPath, ValidatedPath) needs { std.sys.Fs } fails { Error } {
+    let src = validate_source_file(source)?
+    // Check alias, symlink, hardlink, and unresolved '..' rules before TargetExists.
+    let dst = validate_output_target(target, true)?
+    if src.canonical_path == dst.canonical_path {
+        fail .InputOutputAlias { source: source.clone(), target: target.clone() }
+    }
+    if src.file_id() is .Some(sid) && dst.file_id() is .Some(did) && sid == did {
+        fail .InputOutputAlias { source: source.clone(), target: target.clone() }
+    }
+    if !allow_overwrite && dst.metadata.is_some() {
+        fail .TargetExists { path: target.clone() }
+    }
+    (src, dst)
+}
+
+/// Verify that two `Stat` records captured before and after `open` refer to the same file.
+priv fn check_identity_match(path: str, before: std.sys.Stat, after: std.sys.Stat) -> () fails { Error } {
+    match (before.file_id(), after.file_id()) {
+        (.Some(a), .Some(b)) => {
+            if a != b {
+                fail .PathIdentityChanged { path: path.clone() }
+            }
+        },
+        (.None, .None) => (),
+        _ => fail .PathIdentityChanged { path: path.clone() },
+    }
+}
+
+/// Linear handle holding one verified, non-blocking, no-follow open descriptor.
+/// Callers must consume it with `ValidatedInput.close` (or `probe_*_input`).
+pub linear struct ValidatedInput {
+    priv raw_path: str
+    priv canonical_path: str
+    priv fd: std.os.Fd
+    priv stat: std.sys.Stat
+}
+
+/// Original caller-supplied source path.
+pub fn ValidatedInput.path(input: ValidatedInput) -> view str from { input } {
+    input.raw_path
+}
+
+/// Canonical resolved source path.
+pub fn ValidatedInput.canonical(input: ValidatedInput) -> view str from { input } {
+    input.canonical_path
+}
+
+/// Opened descriptor metadata (`fstat`).
+pub fn ValidatedInput.stat(input: ValidatedInput) -> std.sys.Stat {
+    input.stat
+}
+
+/// Close the verified input descriptor without masking earlier errors.
+pub fn ValidatedInput.close(move input: ValidatedInput) needs { std.sys.Fs } {
+    let ValidatedInput { raw_path: _, canonical_path: _, fd, stat: _ } = input
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Validate `path` via `lstat`, open ONE descriptor with `OpenHow.ReadNonBlockNoFollow`,
+/// re-validate via `stat_fd`, and assert `file_id()` identity stability (zero TOCTOU).
+pub fn open_source(path: str) -> ValidatedInput needs { std.sys.Fs } fails { Error } {
+    let vp = validate_source_file(path)?
+    let .Some(before) = vp.metadata else {
+        fail .NotFound { path: path.clone() }
+    }
+    let open_res = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+    let fd = match open_res {
+        .Ok(handle) => handle,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .NotFound { path: path.clone() }
+            }
+            if err.kind == .IsDir {
+                fail .NotAFile { path: path.clone(), kind: .Dir }
+            }
+            if err.kind == (std.sys.IoKind.Other { code: std.os.ELOOP }) {
+                fail .SymlinkRejected { path: path.clone() }
+            }
+            // Re-check lstat on open failure to distinguish a symlink-swap race.
+            let retry_st = try { std.sys.Fs.lstat(path)? }
+            match retry_st {
+                .Ok(st) => {
+                    if st.kind == .Symlink {
+                        fail .SymlinkRejected { path: path.clone() }
+                    }
+                },
+                .Err(_) => (),
+            }
+            fail map_io_error(path, err)
+        },
+    }
+    let fstat_res = try { std.sys.Fs.stat_fd(fd)? }
+    let after = match fstat_res {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail map_io_error(path, err)
+        },
+    }
+    let reg_res = try { validate_stat_regular(path, after)? }
+    match reg_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    let id_res = try { check_identity_match(path, before, after)? }
+    match id_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    ValidatedInput {
+        raw_path: vp.raw_path,
+        canonical_path: vp.canonical_path,
+        fd: fd,
+        stat: after,
+    }
+}
+
+/// Clear `out` and read up to `len` bytes from `fd` starting at `at` into `out`,
+/// retrying transient `EINTR`. Returns total bytes read.
+priv fn fd_read_into_at(
+    fd: std.os.Fd,
+    path: str,
+    at: u64,
+    len: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    if len == 0 {
+        return 0
+    }
+    let _ = match checked_add_u64(at, len) {
+        .Some(v) => v,
+        .None => fail .InvalidPath { path: path.clone(), reason: "read offset overflows" },
+    }
+    let total: u64 = 0
+    while (total < len) {
+        let rem = len - total
+        let step = if rem < READ_STEP_BYTES { rem } else { READ_STEP_BYTES }
+        let read_res = try { std.sys.Fs.read_at(fd, at + total, step, mut out)? }
+        match read_res {
+            .Ok(got) => {
+                if got == 0 {
+                    break
+                }
+                if got > rem {
+                    fail .Io {
+                        path: path.clone(),
+                        kind: .Invalid,
+                        detail: "read_at returned more bytes than requested",
+                    }
+                }
+                total += got
+            },
+            .Err(err) => {
+                if err.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+                    continue
+                }
+                fail map_io_error(path, err)
+            },
+        }
+    }
+    total
+}
+
+/// Read up to `len` bytes from `fd` starting at `at` using bounded positional `read_at` calls.
+/// Retries transient `EINTR` without mutating buffer state (`R-IO-01`).
+priv fn fd_read_range(
+    fd: std.os.Fd,
+    path: str,
+    at: u64,
+    len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if len == 0 {
+        return []
+    }
+    let end = match checked_add_u64(at, len) {
+        .Some(v) => v,
+        .None => fail .InvalidPath { path: path.clone(), reason: "read offset overflows" },
+    }
+    let _ = end
+    let init_cap = if len < READ_STEP_BYTES { len } else { READ_STEP_BYTES }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let total: u64 = 0
+    while (total < len) {
+        let rem = len - total
+        let step = if rem < READ_STEP_BYTES { rem } else { READ_STEP_BYTES }
+        let read_res = try { std.sys.Fs.read_at(fd, at + total, step, mut out)? }
+        match read_res {
+            .Ok(got) => {
+                if got == 0 {
+                    break
+                }
+                if got > rem {
+                    fail .Io {
+                        path: path.clone(),
+                        kind: .Invalid,
+                        detail: "read_at returned more bytes than requested",
+                    }
+                }
+                total += got
+            },
+            .Err(err) => {
+                if err.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+                    continue
+                }
+                fail map_io_error(path, err)
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read an entire file from offset 0 through `LIMIT + 1` bytes using `read_at`.
+/// Returns `(bytes_up_to_limit, exceeded)` so callers detect over-limit files without
+/// relying on `Stat.len` (works for `/proc` pseudo-files where `st.len == 0`).
+priv fn fd_read_capped(
+    fd: std.os.Fd,
+    path: str,
+    max_bytes: u64,
+) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(READ_STEP_BYTES)
+    let total: u64 = 0
+    loop {
+        if total == max_bytes {
+            let probe = std.bytes.Bytes.with_capacity(1u64)
+            let p_res = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? }
+            match p_res {
+                .Ok(got) => {
+                    return (std.bytes.Bytes.into_vec(move out), got > 0)
+                },
+                .Err(err) => {
+                    if err.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+                        continue
+                    }
+                    fail map_io_error(path, err)
+                },
+            }
+        }
+        let rem = max_bytes - total
+        let step = if rem < READ_STEP_BYTES { rem } else { READ_STEP_BYTES }
+        let read_res = try { std.sys.Fs.read_at(fd, total, step, mut out)? }
+        match read_res {
+            .Ok(got) => {
+                if got == 0 {
+                    return (std.bytes.Bytes.into_vec(move out), false)
+                }
+                if got > rem {
+                    return (std.bytes.Bytes.into_vec(move out), true)
+                }
+                total += got
+            },
+            .Err(err) => {
+                if err.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+                    continue
+                }
+                fail map_io_error(path, err)
+            },
+        }
+    }
+}
