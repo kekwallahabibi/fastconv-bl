@@ -1,0 +1,800 @@
+namespace fc.png
+
+// Candidate B: pure in-memory PNG/APNG encoder with shared ChunkEmitter,
+// explicit WriterState transitions, linear Writer / StreamWriter handles,
+// and reusable integer/fixed-point adaptive filter scratch.
+
+/// Staged APNG frame-control parameters consumed by the next `write_image_data`.
+@derive(Copy, Eq)
+priv struct PendingControl {
+    priv width: Option<u32>
+    priv height: Option<u32>
+    priv x_offset: u32
+    priv y_offset: u32
+    priv delay_num: u16
+    priv delay_den: u16
+    priv dispose_op: DisposeOp
+    priv blend_op: BlendOp
+}
+
+priv fn pending_default() -> PendingControl {
+    PendingControl {
+        width: .None,
+        height: .None,
+        x_offset: 0,
+        y_offset: 0,
+        delay_num: 0,
+        delay_den: 0,
+        dispose_op: .None,
+        blend_op: .Source,
+    }
+}
+
+/// Lifecycle state of a `Writer`'s output stream.
+@derive(Copy, Eq)
+priv enum WriterState {
+    Header,
+    Image,
+    Poisoned,
+    Finished,
+}
+
+/// Reusable scratch buffers for scanline filtering and fixed-point entropy scoring.
+priv struct EncodeScratch {
+    priv prev_row: Vec<u8>
+    priv cand_row: Vec<u8>
+    priv best_row: Vec<u8>
+    priv hist: Vec<u64>
+}
+
+priv fn encode_scratch_new() -> EncodeScratch {
+    EncodeScratch {
+        prev_row: Vec.new(),
+        cand_row: Vec.new(),
+        best_row: Vec.new(),
+        hist: Vec.filled(256, 0u64),
+    }
+}
+
+/// Shared PNG chunk serializer writing length, type, payload, and CRC-32 into an owned buffer.
+priv struct ChunkEmitter {
+    priv out: std.bytes.Bytes
+}
+
+priv fn chunk_emitter_new(initial_cap: u64) -> ChunkEmitter {
+    ChunkEmitter { out: std.bytes.Bytes.with_capacity(initial_cap) }
+}
+
+priv fn emit_signature(mut e: ChunkEmitter) {
+    e.out.push_bytes(SIGNATURE)
+}
+
+priv fn emit_chunk(mut e: ChunkEmitter, kind: [u8; 4], data: [u8]) -> () fails { EncodingError } {
+    if data.len() > MAX_CHUNK_LENGTH.to_u64() {
+        fail .Parameter("chunk is too large")
+    }
+    e.out.push_u32_be(data.len().to_u32())
+    e.out.push_bytes(kind)
+    if data.len() > 0 {
+        e.out.push_bytes(data)
+    }
+    let crc = fc.deflate.crc32_update(fc.deflate.crc32(kind), data)
+    e.out.push_u32_be(crc)
+}
+
+/// Emit `IDAT` chunks (`sequence_opt == .None`) or `fdAT` chunks (`sequence_opt == .Some(seq)`)
+/// splitting `compressed` into payloads of at most `chunk_bytes` (clamped to `[1, MAX_CHUNK_LENGTH]`).
+/// Returns the next unused APNG sequence number.
+priv fn emit_data_chunks(
+    mut e: ChunkEmitter,
+    kind: [u8; 4],
+    sequence_opt: Option<u32>,
+    compressed: [u8],
+    chunk_bytes: u64,
+) -> u32 fails { EncodingError } {
+    let max_payload: u64 = if sequence_opt.is_some() {
+        MAX_CHUNK_LENGTH.to_u64() - 4
+    } else {
+        MAX_CHUNK_LENGTH.to_u64()
+    }
+    let step = std.num.min(std.num.max(chunk_bytes, 1), max_payload)
+    let total = compressed.len()
+    let pos: u64 = 0
+    let seq: u32 = match sequence_opt {
+        .Some(s) => s,
+        .None => 0u32,
+    }
+    while (pos < total) {
+        let take = std.num.min(step, total - pos)
+        if sequence_opt.is_some() {
+            let chunk_len = take + 4
+            if chunk_len > MAX_CHUNK_LENGTH.to_u64() {
+                fail .Parameter("chunk is too large")
+            }
+            let seq_be: [u8; 4] = [
+                ((seq >> 24) & 0xFF).to_u8(),
+                ((seq >> 16) & 0xFF).to_u8(),
+                ((seq >> 8) & 0xFF).to_u8(),
+                (seq & 0xFF).to_u8(),
+            ]
+            let part = compressed[pos..(pos + take)]
+            e.out.push_u32_be(chunk_len.to_u32())
+            e.out.push_bytes(kind)
+            e.out.push_bytes(seq_be)
+            e.out.push_bytes(part)
+            let crc = fc.deflate.crc32_update(fc.deflate.crc32_update(fc.deflate.crc32(kind), seq_be), part)
+            e.out.push_u32_be(crc)
+            seq = match checked_add_u32(seq, 1) {
+                .Some(next) => next,
+                .None => fail .Format("APNG sequence number overflow"),
+            }
+        } else {
+            emit_chunk(mut e, kind, compressed[pos..(pos + take)])?
+        }
+        pos += take
+    }
+    seq
+}
+
+priv fn emitter_into_vec(move e: ChunkEmitter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move e.out)
+}
+
+priv fn dispose_code(op: DisposeOp) -> u8 {
+    match op {
+        .None => 0,
+        .Background => 1,
+        .Previous => 2,
+    }
+}
+
+priv fn blend_code(op: BlendOp) -> u8 {
+    match op {
+        .Source => 0,
+        .Over => 1,
+    }
+}
+
+priv fn deflate_level(compression: Compression) -> fc.deflate.Compression {
+    match compression {
+        .Fastest => .Fast,
+        .Fast => .Fast,
+        .Balanced => .Default,
+        .High => .Best,
+    }
+}
+
+priv fn expected_data_len(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+) -> u64 fails { EncodingError } {
+    let row = match row_bytes(width.to_u64(), color.channels(), depth) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows the address space"),
+    }
+    match checked_mul_u64(row, height.to_u64()) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows the address space"),
+    }
+}
+
+/// Filter every scanline using reusable `EncodeScratch` and fixed-point Q12 entropy scoring.
+priv fn filter_image(
+    data: [u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+    compression: Compression,
+    mut scratch: EncodeScratch,
+) -> Vec<u8> fails { EncodingError } {
+    let row = match row_bytes(width.to_u64(), color.channels(), depth) {
+        .Some(v) => v,
+        .None => fail .Format("image row overflows"),
+    }
+    let h64 = height.to_u64()
+    let expected = match checked_mul_u64(row, h64) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows"),
+    }
+    if data.len() != expected {
+        fail .Parameter("expected ${expected} bytes of image data, got ${data.len()}")
+    }
+    let bpp = filter_bpp(color, depth)
+    let adaptive = compression == .Balanced || compression == .High
+    let cap = match checked_add_u64(expected, h64) {
+        .Some(v) => v,
+        .None => fail .Format("filtered image overflows"),
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    ensure_scratch_len(mut scratch.prev_row, row, true)
+    ensure_scratch_len(mut scratch.cand_row, row, false)
+    ensure_scratch_len(mut scratch.best_row, row, false)
+    if scratch.hist.len() < 256 {
+        scratch.hist = Vec.filled(256, 0u64)
+    }
+    for r in 0u64..h64 {
+        let start = r * row
+        let line = data[start..(start + row)]
+        if adaptive {
+            let best_filter = FILTERS[0]
+            let best_score = std.u64.MAX
+            for fi in 0u64..5 {
+                let kind = FILTERS[fi]
+                filter_row(kind, line, scratch.prev_row.view_of(), bpp, mut scratch.cand_row.view_of_mut())?
+                let score = entropy_cost_q12(scratch.cand_row.view_of(), mut scratch.hist.view_of_mut())
+                if score < best_score {
+                    best_score = score
+                    best_filter = kind
+                    std.mem.swap(mut scratch.best_row, mut scratch.cand_row)
+                }
+            }
+            out.push_byte(best_filter)
+            out.push_bytes(scratch.best_row.view_of())
+        } else {
+            filter_row(FILTER_UP, line, scratch.prev_row.view_of(), bpp, mut scratch.best_row.view_of_mut())?
+            out.push_byte(FILTER_UP)
+            out.push_bytes(scratch.best_row.view_of())
+        }
+        scratch.prev_row.copy_from_slice(0, line, 0, row)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Configures and begins encoding one in-memory PNG or APNG image.
+@derive(Copy)
+pub struct Encoder {
+    priv width: u32
+    priv height: u32
+    priv color: ColorType
+    priv depth: BitDepth
+    priv compression: Compression
+    priv animated: Option<AnimationControl>
+    priv sep_def_img: bool
+}
+
+/// Create an encoder for a `width` x `height` image (defaults: 8-bit greyscale, Balanced).
+pub fn Encoder.new(width: u32, height: u32) -> Encoder {
+    Encoder {
+        width: width,
+        height: height,
+        color: .Grayscale,
+        depth: .Eight,
+        compression: Compression.default(),
+        animated: .None,
+        sep_def_img: false,
+    }
+}
+
+/// Set the source colour type.
+pub fn Encoder.set_color(mut enc: Encoder, color: ColorType) {
+    enc.color = color
+}
+
+/// Set the source bit depth.
+pub fn Encoder.set_depth(mut enc: Encoder, depth: BitDepth) {
+    enc.depth = depth
+}
+
+/// Set the compression effort preset.
+pub fn Encoder.set_compression(mut enc: Encoder, compression: Compression) {
+    enc.compression = compression
+}
+
+/// Configure APNG animation (`acTL`). `std.u32.MAX` is accepted as the deferred frame-count
+/// sentinel patched by callers at byte offset 41 after `finish`.
+pub fn Encoder.set_animated(mut enc: Encoder, num_frames: u32, num_plays: u32) -> () fails { EncodingError } {
+    if enc.animated.is_some() {
+        fail .Parameter("animation is already configured")
+    }
+    if num_frames == 0 {
+        fail .Parameter("animated PNG needs at least one frame")
+    }
+    if num_frames != std.u32.MAX && num_frames > MAX_APNG_COUNT {
+        fail .Parameter("the APNG frame count exceeds 2^31-1")
+    }
+    if num_plays > MAX_APNG_COUNT {
+        fail .Parameter("the APNG play count exceeds 2^31-1")
+    }
+    enc.animated = .Some(AnimationControl { num_frames: num_frames, num_plays: num_plays })
+}
+
+/// Keep the default image out of the animation (`fcTL` emitted after `IDAT`).
+pub fn Encoder.set_sep_def_img(mut enc: Encoder, separate: bool) -> () fails { EncodingError } {
+    if enc.animated.is_none() {
+        fail .Parameter("a separate default image requires an animated PNG")
+    }
+    enc.sep_def_img = separate
+}
+
+/// Validate header settings, emit the PNG signature, IHDR, and optional acTL immediately
+/// after IHDR (num_frames at byte offset 41, num_plays at 45), and return a linear `Writer`.
+pub fn Encoder.write_header(move enc: Encoder) -> Writer fails { EncodingError } {
+    if enc.width == 0 || enc.height == 0 {
+        fail .Format("image dimensions must be nonzero")
+    }
+    if !valid_color_depth(enc.color, enc.depth) {
+        fail .Format("invalid colour type and bit depth combination")
+    }
+    if enc.color == .Indexed {
+        fail .Format("indexed colour is not supported by the encoder")
+    }
+    let emitter = chunk_emitter_new(128)
+    emit_signature(mut emitter)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(enc.width)
+    ihdr.push_u32_be(enc.height)
+    ihdr.push_byte(enc.depth.code())
+    ihdr.push_byte(enc.color.code())
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    emit_chunk(mut emitter, KIND_IHDR, ihdr.view_of())?
+    if enc.animated is .Some(anim) {
+        let actl = std.bytes.Bytes.with_capacity(8)
+        actl.push_u32_be(anim.num_frames)
+        actl.push_u32_be(anim.num_plays)
+        emit_chunk(mut emitter, KIND_ACTL, actl.view_of())?
+    }
+    Writer {
+        emitter: emitter,
+        scratch: encode_scratch_new(),
+        width: enc.width,
+        height: enc.height,
+        color: enc.color,
+        depth: enc.depth,
+        compression: enc.compression,
+        animated: enc.animated,
+        sep_def_img: enc.sep_def_img,
+        animation_frames: 0,
+        sequence: 0,
+        pending: pending_default(),
+        state: .Header,
+        poison: .None,
+    }
+}
+
+/// Linear PNG/APNG stream writer.
+///
+/// Must be explicitly consumed via `finish(move w)`, `abort(move w)`, or
+/// converted via `stream_writer_with_size(move w, chunk_bytes)`.
+pub linear struct Writer {
+    priv emitter: ChunkEmitter
+    priv scratch: EncodeScratch
+    priv width: u32
+    priv height: u32
+    priv color: ColorType
+    priv depth: BitDepth
+    priv compression: Compression
+    priv animated: Option<AnimationControl>
+    priv sep_def_img: bool
+    priv animation_frames: u32
+    priv sequence: u32
+    priv pending: PendingControl
+    priv state: WriterState
+    priv poison: Option<EncodingError>
+}
+
+priv fn poisoned_error(w: Writer) -> EncodingError {
+    match w.poison {
+        .Some(err) => clone_encoding_error(err),
+        .None => .Parameter("the PNG writer failed earlier and cannot continue"),
+    }
+}
+
+priv fn poison_writer(mut w: Writer, move err: EncodingError) {
+    w.state = .Poisoned
+    if w.poison.is_none() {
+        w.poison = .Some(err)
+    }
+}
+
+priv fn require_animated(w: Writer) -> () fails { EncodingError } {
+    match w.state {
+        .Poisoned => fail poisoned_error(w),
+        .Finished => fail .Parameter("the PNG stream is already finished"),
+        _ => (),
+    }
+    if w.animated.is_none() {
+        fail .Parameter("APNG frame control requires an animated PNG")
+    }
+}
+
+/// Return whether a prior error poisoned this writer.
+pub fn Writer.is_poisoned(w: Writer) -> bool {
+    w.state == .Poisoned
+}
+
+/// Return the number of bytes emitted into the writer buffer so far.
+pub fn Writer.bytes_written(w: Writer) -> u64 {
+    w.emitter.out.len()
+}
+
+/// Set the delay fraction of the next animation frame.
+pub fn Writer.set_frame_delay(mut w: Writer, num: u16, den: u16) -> () fails { EncodingError } {
+    require_animated(w)?
+    w.pending.delay_num = num
+    w.pending.delay_den = den
+}
+
+/// Set the disposal operation of the next animation frame.
+pub fn Writer.set_dispose_op(mut w: Writer, op: DisposeOp) -> () fails { EncodingError } {
+    require_animated(w)?
+    w.pending.dispose_op = op
+}
+
+/// Set the blend operation of the next animation frame.
+pub fn Writer.set_blend_op(mut w: Writer, op: BlendOp) -> () fails { EncodingError } {
+    require_animated(w)?
+    w.pending.blend_op = op
+}
+
+/// Set the width and height of the next animation frame (must be nonzero and fit canvas).
+pub fn Writer.set_frame_dimension(mut w: Writer, width: u32, height: u32) -> () fails { EncodingError } {
+    require_animated(w)?
+    if width == 0 || height == 0 || width > w.width || height > w.height {
+        fail .Parameter("frame dimensions ${width}x${height} do not fit the ${w.width}x${w.height} canvas")
+    }
+    w.pending.width = .Some(width)
+    w.pending.height = .Some(height)
+}
+
+/// Set the canvas offset of the next animation frame (must lie strictly inside canvas).
+pub fn Writer.set_frame_position(mut w: Writer, x: u32, y: u32) -> () fails { EncodingError } {
+    require_animated(w)?
+    if x >= w.width || y >= w.height {
+        fail .Parameter("frame position ${x},${y} is outside the ${w.width}x${w.height} canvas")
+    }
+    w.pending.x_offset = x
+    w.pending.y_offset = y
+}
+
+priv fn build_control(w: Writer) -> FrameControl fails { EncodingError } {
+    let fw = match w.pending.width {
+        .Some(v) => v,
+        .None => w.width,
+    }
+    let fh = match w.pending.height {
+        .Some(v) => v,
+        .None => w.height,
+    }
+    let x_end = match checked_add_u32(w.pending.x_offset, fw) {
+        .Some(v) => v,
+        .None => fail .Parameter("frame rectangle exceeds the canvas"),
+    }
+    let y_end = match checked_add_u32(w.pending.y_offset, fh) {
+        .Some(v) => v,
+        .None => fail .Parameter("frame rectangle exceeds the canvas"),
+    }
+    if x_end > w.width || y_end > w.height {
+        fail .Parameter("frame rectangle exceeds the canvas")
+    }
+    FrameControl {
+        width: fw,
+        height: fh,
+        x_offset: w.pending.x_offset,
+        y_offset: w.pending.y_offset,
+        delay_num: w.pending.delay_num,
+        delay_den: w.pending.delay_den,
+        dispose_op: w.pending.dispose_op,
+        blend_op: w.pending.blend_op,
+    }
+}
+
+priv fn emit_fctl(mut w: Writer, ctrl: FrameControl) -> () fails { EncodingError } {
+    let seq = w.sequence
+    let next_seq = match checked_add_u32(seq, 1) {
+        .Some(v) => v,
+        .None => fail .Format("APNG sequence number overflow"),
+    }
+    let payload = std.bytes.Bytes.with_capacity(26)
+    payload.push_u32_be(seq)
+    payload.push_u32_be(ctrl.width)
+    payload.push_u32_be(ctrl.height)
+    payload.push_u32_be(ctrl.x_offset)
+    payload.push_u32_be(ctrl.y_offset)
+    payload.push_u16_be(ctrl.delay_num)
+    payload.push_u16_be(ctrl.delay_den)
+    payload.push_byte(dispose_code(ctrl.dispose_op))
+    payload.push_byte(blend_code(ctrl.blend_op))
+    emit_chunk(mut w.emitter, KIND_FCTL, payload.view_of())?
+    w.sequence = next_seq
+}
+
+/// Write one still image or APNG frame. Validation, filtering, and compression complete
+/// before any chunk is emitted so validation errors leave the writer usable.
+pub fn Writer.write_image_data(mut w: Writer, data: [u8]) -> () fails { EncodingError } {
+    match w.state {
+        .Poisoned => fail poisoned_error(w),
+        .Finished => fail .Parameter("the PNG stream is already finished"),
+        _ => (),
+    }
+    let first_image = w.state == .Header
+    if w.animated.is_none() && !first_image {
+        fail .Parameter("image data was already written")
+    }
+    let animated_frame = w.animated.is_some() && (!first_image || !w.sep_def_img)
+    let ctrl_opt: Option<FrameControl> = if animated_frame {
+        .Some(build_control(w)?)
+    } else {
+        .None
+    }
+    let (fw, fh) = match ctrl_opt {
+        .Some(c) => (c.width, c.height),
+        .None => (w.width, w.height),
+    }
+    let expected = expected_data_len(fw, fh, w.color, w.depth)?
+    if data.len() != expected {
+        fail .Parameter("expected ${expected} bytes of image data, got ${data.len()}")
+    }
+    if ctrl_opt is .Some(ctrl) {
+        if first_image &&
+           (ctrl.width != w.width ||
+            ctrl.height != w.height ||
+            ctrl.x_offset != 0 ||
+            ctrl.y_offset != 0) {
+            fail .Parameter("the default image must cover the whole canvas")
+        }
+        if w.animated is .Some(anim) {
+            if anim.num_frames != std.u32.MAX && w.animation_frames >= anim.num_frames {
+                fail .Parameter("more frames written than declared")
+            }
+        }
+    }
+    let filtered = filter_image(data, fw, fh, w.color, w.depth, w.compression, mut w.scratch)?
+    let compressed = fc.deflate.zlib_compress(filtered.view_of(), deflate_level(w.compression))
+    let emit_res = try {
+        if ctrl_opt is .Some(ctrl) {
+            emit_fctl(mut w, ctrl)?
+        }
+        if first_image {
+            let _n1 = emit_data_chunks(mut w.emitter, KIND_IDAT, .None, compressed.view_of(), DATA_CHUNK_BYTES)?
+        } else {
+            w.sequence = emit_data_chunks(mut w.emitter, KIND_FDAT, .Some(w.sequence), compressed.view_of(), DATA_CHUNK_BYTES)?
+        }
+    }
+    match emit_res {
+        .Err(err) => {
+            let ret = clone_encoding_error(err)
+            poison_writer(mut w, move err)
+            fail ret
+        },
+        .Ok(_) => (),
+    }
+    if ctrl_opt.is_some() {
+        w.animation_frames = match checked_add_u32(w.animation_frames, 1) {
+            .Some(v) => v,
+            .None => {
+                let err = EncodingError.Format("APNG frame count overflow")
+                let ret = clone_encoding_error(err)
+                poison_writer(mut w, move err)
+                fail ret
+            },
+        }
+    }
+    w.state = .Image
+    w.pending = pending_default()
+}
+
+/// Convert a still-image `Writer` in `.Header` state into a linear `StreamWriter`
+/// accepting unfiltered pixel rows in arbitrary splits.
+pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> StreamWriter fails { EncodingError } {
+    match w.state {
+        .Poisoned => {
+            let err = poisoned_error(w)
+            Writer.abort(move w)
+            fail err
+        },
+        .Finished => {
+            Writer.abort(move w)
+            fail .Parameter("the PNG stream is already finished")
+        },
+        _ => (),
+    }
+    if w.animated.is_some() {
+        Writer.abort(move w)
+        fail .Parameter("streaming is not supported for animated PNG")
+    }
+    if w.state != .Header {
+        Writer.abort(move w)
+        fail .Parameter("image data was already written")
+    }
+    let exp_res = try { expected_data_len(w.width, w.height, w.color, w.depth)? }
+    let expected = match exp_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            Writer.abort(move w)
+            fail err
+        },
+    }
+    StreamWriter {
+        writer: w,
+        chunk_bytes: std.num.max(chunk_bytes, 1),
+        buffer: std.bytes.Bytes.new(),
+        expected: expected,
+        poison: .None,
+    }
+}
+
+/// Emit `IEND` and return the complete encoded PNG/APNG byte buffer.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> fails { EncodingError } {
+    let Writer {
+        emitter,
+        scratch,
+        width,
+        height,
+        color,
+        depth,
+        compression,
+        animated,
+        sep_def_img,
+        animation_frames,
+        sequence,
+        pending,
+        state,
+        poison,
+    } = w
+    let _s = scratch
+    let _w = width
+    let _h = height
+    let _c = color
+    let _d = depth
+    let _cmp = compression
+    let _sep = sep_def_img
+    let _seq = sequence
+    let _p = pending
+    match state {
+        .Poisoned => {
+            match poison {
+                .Some(err) => fail err,
+                .None => fail .Parameter("the PNG writer failed earlier and cannot be finalized"),
+            }
+        },
+        .Header => fail .Parameter("no image data was written"),
+        .Finished => fail .Parameter("the PNG stream is already finished"),
+        .Image => (),
+    }
+    if animated is .Some(anim) {
+        if animation_frames == 0 {
+            fail .Parameter("animated PNG has no frames")
+        }
+        if anim.num_frames != std.u32.MAX && anim.num_frames != animation_frames {
+            fail .Parameter("declared ${anim.num_frames} frames but wrote ${animation_frames}")
+        }
+    }
+    emit_chunk(mut emitter, KIND_IEND, b"")?
+    emitter_into_vec(move emitter)
+}
+
+/// Explicitly discard a `Writer` without emitting `IEND`.
+pub fn Writer.abort(move w: Writer) {
+    let Writer {
+        emitter,
+        scratch,
+        width,
+        height,
+        color,
+        depth,
+        compression,
+        animated,
+        sep_def_img,
+        animation_frames,
+        sequence,
+        pending,
+        state,
+        poison,
+    } = w
+    let _e = emitter
+    let _s = scratch
+    let _w = width
+    let _h = height
+    let _c = color
+    let _d = depth
+    let _cmp = compression
+    let _a = animated
+    let _sep = sep_def_img
+    let _af = animation_frames
+    let _seq = sequence
+    let _p = pending
+    let _st = state
+    let _po = poison
+}
+
+/// Linear streaming writer accepting unfiltered rows in arbitrary splits and emitting
+/// bounded `IDAT` chunks on `finish`.
+pub linear struct StreamWriter {
+    priv writer: Writer
+    priv chunk_bytes: u64
+    priv buffer: std.bytes.Bytes
+    priv expected: u64
+    priv poison: Option<EncodingError>
+}
+
+/// Append unfiltered pixel bytes. Rejects overflows or writes exceeding the frame length
+/// and poisons the stream so a subsequent `finish` cannot emit a truncated image.
+pub fn StreamWriter.write(mut sw: StreamWriter, chunk: [u8]) -> u64 fails { EncodingError } {
+    if sw.poison is .Some(err) {
+        fail clone_encoding_error(err)
+    }
+    let total = match checked_add_u64(sw.buffer.len(), chunk.len()) {
+        .Some(v) => v,
+        .None => {
+            let err = EncodingError.Parameter("PNG stream length overflow")
+            sw.poison = .Some(clone_encoding_error(err))
+            fail err
+        },
+    }
+    if total > sw.expected {
+        let err = EncodingError.Parameter("PNG stream exceeds the expected image size")
+        sw.poison = .Some(clone_encoding_error(err))
+        fail err
+    }
+    if chunk.len() > 0 {
+        sw.buffer.push_bytes(chunk)
+    }
+    chunk.len()
+}
+
+/// Append all bytes in `data` into the streaming frame buffer.
+pub fn StreamWriter.write_all(mut sw: StreamWriter, data: [u8]) -> () fails { EncodingError } {
+    let _written = StreamWriter.write(mut sw, data)?
+}
+
+/// Filter and compress buffered rows, emit bounded `IDAT` chunks, and return the `Writer`
+/// ready for `Writer.finish`.
+pub fn StreamWriter.finish(move sw: StreamWriter) -> Writer fails { EncodingError } {
+    let StreamWriter { writer, chunk_bytes, buffer, expected, poison } = sw
+    if poison is .Some(err) {
+        Writer.abort(move writer)
+        fail err
+    }
+    if buffer.len() != expected {
+        let got = buffer.len()
+        Writer.abort(move writer)
+        fail .Parameter("expected ${expected} bytes of image data, got ${got}")
+    }
+    let w = writer
+    let filt_res = try {
+        filter_image(
+            buffer.view_of(),
+            w.width,
+            w.height,
+            w.color,
+            w.depth,
+            w.compression,
+            mut w.scratch,
+        )?
+    }
+    let filtered = match filt_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            Writer.abort(move w)
+            fail err
+        },
+    }
+    let compressed = fc.deflate.zlib_compress(filtered.view_of(), deflate_level(w.compression))
+    let emit_res = try {
+        let _n = emit_data_chunks(mut w.emitter, KIND_IDAT, .None, compressed.view_of(), chunk_bytes)?
+    }
+    match emit_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move w)
+            fail err
+        },
+    }
+    w.state = .Image
+    w
+}
+
+/// Explicitly discard a `StreamWriter` and its inner `Writer` without emitting `IEND`.
+pub fn StreamWriter.abort(move sw: StreamWriter) {
+    let StreamWriter { writer, chunk_bytes, buffer, expected, poison } = sw
+    let _cb = chunk_bytes
+    let _buf = buffer
+    let _exp = expected
+    let _p = poison
+    Writer.abort(move writer)
+}

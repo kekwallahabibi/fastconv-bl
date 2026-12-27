@@ -1,0 +1,253 @@
+namespace fc.png
+
+// Shared helpers for hand-building and inspecting PNG/APNG byte streams in tests.
+
+priv fn test_chunk(kind: [u8; 4], data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 12)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    let crc = fc.deflate.crc32_update(fc.deflate.crc32(kind), data)
+    out.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_ihdr(width: u32, height: u32, depth: u8, color: u8, interlace: u8) -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(13)
+    data.push_u32_be(width)
+    data.push_u32_be(height)
+    data.push_byte(depth)
+    data.push_byte(color)
+    data.push_byte(0u8)
+    data.push_byte(0u8)
+    data.push_byte(interlace)
+    test_chunk(KIND_IHDR, data.view_of())
+}
+
+priv fn test_build_png(
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    interlace: u8,
+    before_idat: [Vec<u8>],
+    filtered: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let hdr = test_ihdr(width, height, depth, color, interlace)
+    out.push_bytes(hdr.view_of())
+    for i in 0u64..before_idat.len() {
+        out.push_bytes(before_idat[i].view_of())
+    }
+    let compressed = fc.deflate.zlib_compress(filtered, .Default)
+    let idat = test_chunk(KIND_IDAT, compressed.view_of())
+    out.push_bytes(idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_decode_first_frame_with(
+    bytes: [u8],
+    transformations: Transformations,
+    options: DecodeOptions,
+) -> (Vec<u8>, u32, u32) fails { DecodingError } {
+    let dec = Decoder.new_with_options(bytes, options)
+    Decoder.set_transformations(mut dec, transformations)
+    let reader = Decoder.read_info(move dec)?
+    let sz = match Reader.output_buffer_size(reader) {
+        .Some(v) => v,
+        .None => fail .LimitsExceeded,
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let frame = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    buf.truncate(FrameInfo.buffer_size(frame))
+    (buf, frame.width, frame.height)
+}
+
+priv fn test_decode_first_frame(
+    bytes: [u8],
+    transformations: Transformations,
+) -> (Vec<u8>, u32, u32) fails { DecodingError } {
+    test_decode_first_frame_with(bytes, transformations, DecodeOptions.default())?
+}
+
+priv fn test_encode_with(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+    compression: Compression,
+    pixels: [u8],
+) -> Vec<u8> fails { EncodingError } {
+    let enc = Encoder.new(width, height)
+    Encoder.set_color(mut enc, color)
+    Encoder.set_depth(mut enc, depth)
+    Encoder.set_compression(mut enc, compression)
+    let w = Encoder.write_header(move enc)?
+    let wr = try { Writer.write_image_data(mut w, pixels)? }
+    match wr {
+        .Ok(_) => (),
+        .Err(err) => {
+            Writer.abort(move w)
+            fail err
+        },
+    }
+    Writer.finish(move w)?
+}
+
+priv fn test_encode(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    depth: BitDepth,
+    pixels: [u8],
+) -> Vec<u8> fails { EncodingError } {
+    test_encode_with(width, height, color, depth, .Balanced, pixels)?
+}
+
+priv fn test_apply_filter(kind: u8, row: [u8], prev: [u8], bpp: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(row.len())
+    for i in 0u64..row.len() {
+        let left: u8 = if i >= bpp { row[i - bpp] } else { 0u8 }
+        let above = prev[i]
+        let ul: u8 = if i >= bpp { prev[i - bpp] } else { 0u8 }
+        let pred: u8 = match kind {
+            0 => 0u8,
+            1 => left,
+            2 => above,
+            3 => average(left, above),
+            _ => paeth(left, above, ul),
+        }
+        out.push(wrap_sub_u8(row[i], pred))
+    }
+    out
+}
+
+priv fn test_adam7_raw(width: u32, height: u32, channels: u64, image: [u8]) -> Vec<u8> {
+    let xs: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let ys: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let xsteps: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let ysteps: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = std.bytes.Bytes.new()
+    for p in 0u64..7 {
+        let x0 = xs[p]
+        let y0 = ys[p]
+        let xstep = xsteps[p]
+        let ystep = ysteps[p]
+        let pw: u64 = if w <= x0 { 0 } else { ((w - x0 - 1) / xstep) + 1 }
+        let ph: u64 = if h <= y0 { 0 } else { ((h - y0 - 1) / ystep) + 1 }
+        if pw == 0 || ph == 0 {
+            continue
+        }
+        for pr in 0u64..ph {
+            let y = y0 + pr * ystep
+            out.push_byte(0u8)
+            for pc in 0u64..pw {
+                let x = x0 + pc * xstep
+                let start = (y * w + x) * channels
+                out.push_bytes(image[start..(start + channels)])
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_chunk_offset(bytes: [u8], kind: [u8; 4]) -> Option<u64> {
+    let pos: u64 = 8
+    while (pos + 8 <= bytes.len()) {
+        let length = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let k = read_kind(bytes, pos + 4)
+        if kind_eq(k, kind) {
+            return .Some(pos)
+        }
+        let next = match checked_add_u64(pos, 12) {
+            .Some(v) => match checked_add_u64(v, length) {
+                .Some(e) => e,
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn test_crc_offset(bytes: [u8], kind: [u8; 4]) -> Option<u64> {
+    let pos = test_chunk_offset(bytes, kind)?
+    let length = std.bytes.load_u32_be(bytes, pos).to_u64()
+    let body_end = checked_add_u64(pos, 8)?
+    checked_add_u64(body_end, length)
+}
+
+priv fn assert_bytes_eq(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn test_solid_rgba(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let pixels = width.to_u64() * height.to_u64()
+    let out = std.bytes.Bytes.with_capacity(pixels * 4)
+    for _ in 0u64..pixels {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_pattern(width: u32, height: u32, channels: u64) -> Vec<u8> {
+    let pixels = width.to_u64() * height.to_u64()
+    let out = Vec.with_capacity(pixels * channels)
+    for idx in 0u64..pixels {
+        for ch in 0u64..channels {
+            out.push(((idx * 31 + ch * 67) % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn test_splice_after(bytes: [u8], kind: [u8; 4], occurrence: u64, extra: [u8]) -> Option<Vec<u8>> {
+    let pos: u64 = 8
+    let seen: u64 = 0
+    while (pos + 12 <= bytes.len()) {
+        let length = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let end = pos + 12 + length
+        let k = read_kind(bytes, pos + 4)
+        if kind_eq(k, kind) {
+            if seen == occurrence {
+                let out = std.bytes.Bytes.with_capacity(bytes.len() + extra.len())
+                out.push_bytes(bytes[0..end])
+                out.push_bytes(extra)
+                out.push_bytes(bytes[end..bytes.len()])
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+            seen += 1
+        }
+        pos = end
+    }
+    .None
+}
+
+priv fn test_noise(len: u64, seed: u32) -> Vec<u8> {
+    let state = seed
+    let out = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        state = test_lcg_step(state)
+        out.push((state >> 24).to_u8())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn test_lcg_step(state: u32) -> u32 {
+    state * 1664525u32 + 1013904223u32
+}

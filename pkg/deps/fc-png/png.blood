@@ -1,0 +1,539 @@
+namespace fc.png
+
+// Pure Blood PNG (RFC 2083) and APNG codec built on fc.deflate.
+//
+// Core types, public metadata structures, error enums, and checked geometry
+// helpers shared by the two-phase decoder, fixed-point filter scorer, and
+// linear-handle encoder.
+
+/// The eight-byte PNG file signature (RFC 2083 section 3.1).
+pub const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+/// Maximum legal chunk payload length (2^31 - 1 per RFC 2083 section 3.2).
+pub const MAX_CHUNK_LENGTH: u32 = 0x7FFF_FFFF
+
+/// Maximum APNG frame count / play count / non-deferred limit (2^31 - 1).
+pub const MAX_APNG_COUNT: u32 = 0x7FFF_FFFF
+
+/// Default chunk payload size for emitted IDAT and fdAT chunks.
+pub const DATA_CHUNK_BYTES: u64 = 8192
+
+/// Signed index ceiling (`std.i64.MAX`) for overflow-safe byte-size math.
+priv const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+/// Chunk type tag for IHDR.
+priv const KIND_IHDR: [u8; 4] = [0x49, 0x48, 0x44, 0x52]
+/// Chunk type tag for PLTE.
+priv const KIND_PLTE: [u8; 4] = [0x50, 0x4C, 0x54, 0x45]
+/// Chunk type tag for IDAT.
+priv const KIND_IDAT: [u8; 4] = [0x49, 0x44, 0x41, 0x54]
+/// Chunk type tag for IEND.
+priv const KIND_IEND: [u8; 4] = [0x49, 0x45, 0x4E, 0x44]
+/// Chunk type tag for tRNS.
+priv const KIND_TRNS: [u8; 4] = [0x74, 0x52, 0x4E, 0x53]
+/// Chunk type tag for acTL.
+priv const KIND_ACTL: [u8; 4] = [0x61, 0x63, 0x54, 0x4C]
+/// Chunk type tag for fcTL.
+priv const KIND_FCTL: [u8; 4] = [0x66, 0x63, 0x54, 0x4C]
+/// Chunk type tag for fdAT.
+priv const KIND_FDAT: [u8; 4] = [0x66, 0x64, 0x41, 0x54]
+
+/// Image colour types matching the IHDR colour-type codes.
+@derive(Copy, Eq, Show)
+pub enum ColorType {
+    /// Greyscale, colour type 0.
+    Grayscale,
+    /// Truecolour, colour type 2.
+    Rgb,
+    /// Indexed-colour, colour type 3.
+    Indexed,
+    /// Greyscale with alpha, colour type 4.
+    GrayscaleAlpha,
+    /// Truecolour with alpha, colour type 6.
+    Rgba,
+}
+
+/// Samples per pixel in the PNG colour model.
+pub fn ColorType.channels(c: ColorType) -> u64 {
+    match c {
+        .Grayscale => 1,
+        .Indexed => 1,
+        .GrayscaleAlpha => 2,
+        .Rgb => 3,
+        .Rgba => 4,
+    }
+}
+
+/// The IHDR colour-type byte code.
+pub fn ColorType.code(c: ColorType) -> u8 {
+    match c {
+        .Grayscale => 0,
+        .Rgb => 2,
+        .Indexed => 3,
+        .GrayscaleAlpha => 4,
+        .Rgba => 6,
+    }
+}
+
+/// Parse an IHDR colour-type code.
+pub fn ColorType.from_code(code: u8) -> Option<ColorType> {
+    match code {
+        0 => .Some(.Grayscale),
+        2 => .Some(.Rgb),
+        3 => .Some(.Indexed),
+        4 => .Some(.GrayscaleAlpha),
+        6 => .Some(.Rgba),
+        _ => .None,
+    }
+}
+
+/// Sample bit depths matching the IHDR bit-depth codes.
+@derive(Copy, Eq, Show)
+pub enum BitDepth {
+    /// 1 bit per sample.
+    One,
+    /// 2 bits per sample.
+    Two,
+    /// 4 bits per sample.
+    Four,
+    /// 8 bits per sample.
+    Eight,
+    /// 16 bits per sample.
+    Sixteen,
+}
+
+/// Bits per sample.
+pub fn BitDepth.bits(d: BitDepth) -> u64 {
+    match d {
+        .One => 1,
+        .Two => 2,
+        .Four => 4,
+        .Eight => 8,
+        .Sixteen => 16,
+    }
+}
+
+/// Bytes per sample once unpacked (sub-byte samples occupy one byte each).
+pub fn BitDepth.sample_bytes(d: BitDepth) -> u64 {
+    match d {
+        .Sixteen => 2,
+        _ => 1,
+    }
+}
+
+/// The IHDR bit-depth byte code.
+pub fn BitDepth.code(d: BitDepth) -> u8 {
+    match d {
+        .One => 1,
+        .Two => 2,
+        .Four => 4,
+        .Eight => 8,
+        .Sixteen => 16,
+    }
+}
+
+/// Parse an IHDR bit-depth code.
+pub fn BitDepth.from_code(code: u8) -> Option<BitDepth> {
+    match code {
+        1 => .Some(.One),
+        2 => .Some(.Two),
+        4 => .Some(.Four),
+        8 => .Some(.Eight),
+        16 => .Some(.Sixteen),
+        _ => .None,
+    }
+}
+
+/// Requested decoder output transformations (bit flags).
+@derive(Copy, Eq)
+pub struct Transformations {
+    priv bits: u8
+}
+
+/// No transformations requested; preserve source layout (sub-byte unpacked).
+pub const TRANSFORM_NONE: Transformations = Transformations { bits: 0 }
+/// Expand palettes to RGB(A), sub-byte greyscale to 8-bit, and tRNS to alpha.
+pub const TRANSFORM_EXPAND: Transformations = Transformations { bits: 1 }
+/// Strip 16-bit samples to their high byte.
+pub const TRANSFORM_STRIP_16: Transformations = Transformations { bits: 2 }
+
+/// Default empty transformation set.
+pub fn Transformations.default() -> Transformations {
+    TRANSFORM_NONE
+}
+
+/// Combine two transformation flag sets with bitwise OR.
+pub fn Transformations.union(a: Transformations, b: Transformations) -> Transformations {
+    Transformations { bits: a.bits | b.bits }
+}
+
+/// EXPAND | STRIP_16: always produce 8-bit-per-sample output.
+pub fn Transformations.normalize_to_color8() -> Transformations {
+    Transformations { bits: 3 }
+}
+
+/// Return true if every flag in `other` is set in `t`.
+pub fn Transformations.contains(t: Transformations, other: Transformations) -> bool {
+    (t.bits & other.bits) == other.bits
+}
+
+/// Encoder effort presets.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    /// Fastest: Up filter and fast DEFLATE strategy.
+    Fastest,
+    /// Fast: Up filter and fast DEFLATE strategy.
+    Fast,
+    /// Balanced: fixed-point entropy-adaptive filtering and default DEFLATE effort.
+    Balanced,
+    /// High: fixed-point entropy-adaptive filtering and exhaustive DEFLATE effort.
+    High,
+}
+
+/// Default encoder preset (`Balanced`).
+pub fn Compression.default() -> Compression {
+    .Balanced
+}
+
+/// Errors produced while parsing or decoding PNG/APNG streams.
+@derive(Eq)
+pub enum DecodingError {
+    /// Input ended before the expected header, payload, or CRC bytes arrived.
+    UnexpectedEof,
+    /// The chunk stream is structurally invalid.
+    Format(str),
+    /// A caller-supplied parameter or the stream state is invalid.
+    Parameter(str),
+    /// The stream would exceed the configured `Limits`.
+    LimitsExceeded,
+    /// A chunk checksum did not match its contents.
+    CrcMismatch { chunk: [u8; 4] },
+    /// The compressed payload is not a valid zlib stream.
+    Deflate(fc.deflate.Error),
+}
+
+priv fn push_chunk_label(mut s: str, chunk: [u8; 4]) {
+    let out = std.bytes.Bytes.with_capacity(4)
+    for i in 0u64..4 {
+        let b = chunk[i]
+        if b >= 0x20 && b <= 0x7E {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    let label = out.to_str() catch { std.Malformed { .. } => "????" }
+    s.push(label)
+}
+
+impl std.Show for DecodingError {
+    fn show(x: DecodingError, mut s: str) {
+        match x {
+            .UnexpectedEof => s.push("unexpected end of PNG input"),
+            .Format(reason) => {
+                s.push("invalid PNG: ")
+                s.push(reason)
+            },
+            .Parameter(reason) => {
+                s.push("invalid PNG parameter: ")
+                s.push(reason)
+            },
+            .LimitsExceeded => s.push("PNG data exceeds the configured memory limit"),
+            .CrcMismatch { chunk } => {
+                s.push("CRC mismatch in ")
+                push_chunk_label(mut s, chunk)
+                s.push(" chunk")
+            },
+            .Deflate(err) => {
+                s.push("DEFLATE error: ")
+                s.push(std.text.show(err))
+            },
+        }
+    }
+}
+
+/// Clone an `EncodingError` when latching a root cause inside a poisoned writer.
+priv fn clone_encoding_error(err: EncodingError) -> EncodingError {
+    match err {
+        .Parameter(reason) => .Parameter(reason.clone()),
+        .Format(reason) => .Format(reason.clone()),
+        .Deflate(inner) => .Deflate(inner),
+    }
+}
+
+/// Errors produced while encoding PNG/APNG streams.
+@derive(Eq)
+pub enum EncodingError {
+    /// A caller-supplied parameter or encoder state is invalid.
+    Parameter(str),
+    /// The requested colour/depth combination or image geometry is invalid.
+    Format(str),
+    /// The DEFLATE compressor reported an error.
+    Deflate(fc.deflate.Error),
+}
+
+impl std.Show for EncodingError {
+    fn show(x: EncodingError, mut s: str) {
+        match x {
+            .Parameter(reason) => {
+                s.push("invalid PNG parameter: ")
+                s.push(reason)
+            },
+            .Format(reason) => {
+                s.push("invalid PNG: ")
+                s.push(reason)
+            },
+            .Deflate(err) => {
+                s.push("DEFLATE error: ")
+                s.push(std.text.show(err))
+            },
+        }
+    }
+}
+
+/// Memory ceiling for one decode.
+@derive(Copy, Eq)
+pub struct Limits {
+    /// Maximum bytes allowed for compressed staging, metadata, decompressed data, and scratch.
+    pub bytes: u64
+}
+
+/// Default unset limit (`std.u64.MAX`), matching callers that validate dimensions up front.
+pub fn Limits.default() -> Limits {
+    Limits { bytes: std.u64.MAX }
+}
+
+/// Decoder options controlling non-memory behaviour.
+@derive(Copy, Eq)
+pub struct DecodeOptions {
+    priv skip_ancillary_crc_failures: bool
+}
+
+/// Default options: skip bad CRCs in ancillary chunks.
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions { skip_ancillary_crc_failures: true }
+}
+
+/// When `true` (default), skip ancillary chunks whose CRC fails; when `false`, error.
+pub fn DecodeOptions.set_skip_ancillary_crc_failures(mut options: DecodeOptions, skip: bool) {
+    options.skip_ancillary_crc_failures = skip
+}
+
+/// Return whether ancillary CRC failures are skipped.
+pub fn DecodeOptions.skip_ancillary_crc_failures(options: DecodeOptions) -> bool {
+    options.skip_ancillary_crc_failures
+}
+
+/// Transparency metadata parsed from a tRNS chunk.
+@derive(Eq)
+pub enum Trns {
+    /// Single transparent greyscale sample value.
+    Grayscale(u16),
+    /// Single transparent truecolour sample triple.
+    Rgb(u16, u16, u16),
+    /// Per-palette-entry alpha values (entries beyond the slice default to 255).
+    Palette(Vec<u8>),
+}
+
+/// `acTL` animation control metadata.
+@derive(Copy, Eq)
+pub struct AnimationControl {
+    /// Number of animation frames, including a default image when preceded by fcTL.
+    pub num_frames: u32
+    /// Number of plays; zero means loop forever.
+    pub num_plays: u32
+}
+
+/// `fcTL` frame disposal operation.
+@derive(Copy, Eq, Show)
+pub enum DisposeOp {
+    /// Leave the frame pixels on the canvas.
+    None,
+    /// Clear the frame rectangle to transparent black.
+    Background,
+    /// Restore the canvas region covered by the frame.
+    Previous,
+}
+
+/// `fcTL` frame blend operation.
+@derive(Copy, Eq, Show)
+pub enum BlendOp {
+    /// Replace canvas pixels with frame pixels.
+    Source,
+    /// Alpha-composite the frame over the canvas.
+    Over,
+}
+
+/// `fcTL` frame metadata.
+@derive(Copy, Eq)
+pub struct FrameControl {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Left offset on the canvas in pixels.
+    pub x_offset: u32
+    /// Top offset on the canvas in pixels.
+    pub y_offset: u32
+    /// Delay numerator.
+    pub delay_num: u16
+    /// Delay denominator (zero means 100ths of a second per APNG spec).
+    pub delay_den: u16
+    /// Disposal operation after displaying this frame.
+    pub dispose_op: DisposeOp
+    /// Blend operation onto the canvas.
+    pub blend_op: BlendOp
+}
+
+/// Parsed IHDR and pre-IDAT header metadata.
+pub struct Info {
+    /// Canvas width in pixels.
+    pub width: u32
+    /// Canvas height in pixels.
+    pub height: u32
+    /// Source colour type exactly as stored in IHDR.
+    pub color_type: ColorType
+    /// Source bit depth exactly as stored in IHDR.
+    pub bit_depth: BitDepth
+    /// Parsed tRNS transparency metadata, if present and accepted.
+    pub trns: Option<Trns>
+    /// Parsed acTL metadata, if valid and present.
+    pub animation_control: Option<AnimationControl>
+    /// Pre-IDAT fcTL metadata when the default image is frame zero.
+    pub frame_control: Option<FrameControl>
+    priv interlaced: bool
+    priv palette: Option<Vec<u8>>
+}
+
+/// Return the acTL animation metadata, if the image is animated.
+pub fn Info.animation_control(info: Info) -> Option<AnimationControl> {
+    info.animation_control
+}
+
+/// Return the pre-IDAT fcTL metadata, if the default image is frame zero.
+pub fn Info.frame_control(info: Info) -> Option<FrameControl> {
+    info.frame_control
+}
+
+/// Return whether IHDR selected Adam7 interlacing.
+pub fn Info.is_interlaced(info: Info) -> bool {
+    info.interlaced
+}
+
+/// Metadata for one decoded frame.
+@derive(Copy, Eq)
+pub struct FrameInfo {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Output colour type after transformations.
+    pub color_type: ColorType
+    /// Output bit depth after transformations.
+    pub bit_depth: BitDepth
+    /// Output row stride in bytes.
+    pub line_size: u64
+}
+
+/// Output byte length for the entire frame (`line_size * height`, saturating).
+pub fn FrameInfo.buffer_size(info: FrameInfo) -> u64 {
+    std.u64.saturating_mul(info.line_size, info.height.to_u64())
+}
+
+/// Whether `color` and `depth` form a legal IHDR combination (RFC 2083 table 11.1).
+pub fn valid_color_depth(color: ColorType, depth: BitDepth) -> bool {
+    match color {
+        .Grayscale => true,
+        .Rgb => depth == .Eight || depth == .Sixteen,
+        .GrayscaleAlpha => depth == .Eight || depth == .Sixteen,
+        .Rgba => depth == .Eight || depth == .Sixteen,
+        .Indexed => depth != .Sixteen,
+    }
+}
+
+/// Bytes per pixel used by the scanline filter predictors.
+pub fn filter_bpp(color: ColorType, depth: BitDepth) -> u64 {
+    let bits = std.u64.saturating_mul(color.channels(), depth.bits())
+    let bytes = if bits == 0 { 0 } else { (bits - 1) / 8 + 1 }
+    if bytes == 0 { 1 } else { bytes }
+}
+
+/// Checked multiplication bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Checked addition bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_SIGNED_LEN || b > MAX_SIGNED_LEN - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked addition for 32-bit unsigned geometry fields.
+priv fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    let sum = std.u32.checked_add(a, b) catch {
+        std.Overflow => return .None,
+    }
+    .Some(sum)
+}
+
+/// Overflow-safe ceiling division for positive divisor `d`.
+priv fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if n == 0 {
+        0
+    } else {
+        ((n - 1) / d) + 1
+    }
+}
+
+/// Bytes of one packed source row for `width` pixels, checked against `MAX_SIGNED_LEN`.
+pub fn row_bytes(width: u64, channels: u64, depth: BitDepth) -> Option<u64> {
+    let samples = checked_mul_u64(width, channels)?
+    let bits = checked_mul_u64(samples, depth.bits())?
+    let padded = checked_add_u64(bits, 7)?
+    .Some(padded / 8)
+}
+
+/// Compare two four-byte chunk type tags for exact equality.
+priv fn kind_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+/// Whether the chunk type's first letter is lowercase (ancillary bit per RFC 2083).
+priv fn is_ancillary(kind: [u8; 4]) -> bool {
+    (kind[0] & 0x20) != 0
+}
+
+/// Whether the chunk type's first letter is uppercase (critical bit per RFC 2083).
+priv fn is_critical(kind: [u8; 4]) -> bool {
+    !is_ancillary(kind)
+}
+
+/// Check whether `val` is within `start..=end` bounds safely before calling `load_u32_be`.
+priv fn read_u32_be(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(src, at)
+}
+
+/// Read a big-endian 16-bit integer at `at` (caller must guarantee `at + 2 <= src.len()`).
+priv fn read_u16_be(src: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(src, at)
+}
+
+/// Read a four-byte chunk tag at `at` (caller must guarantee `at + 4 <= src.len()`).
+priv fn read_kind(src: [u8], at: u64) -> [u8; 4] {
+    [src[at], src[at + 1], src[at + 2], src[at + 3]]
+}
+
+/// Copy `count` bytes from `src[src_at..]` into `dst[dst_at..]` (caller bounds-checks).
+priv fn copy_slice_range(mut dst: [u8], dst_at: u64, src: [u8], src_at: u64, count: u64) {
+    for i in 0u64..count {
+        dst[dst_at + i] = src[src_at + i]
+    }
+}

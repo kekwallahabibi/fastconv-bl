@@ -1,0 +1,1458 @@
+namespace fc.png
+
+// Candidate B: strict two-phase PNG/APNG decoder with persistent DecodeScratch.
+//
+// Phase 1 (`plan_output` / `plan_frame`) computes OutputLayout, RowTransform,
+// filter_bpp, Adam7 pass geometry, and exact checked buffer sizes against
+// `Limits` before allocating or touching scratch buffers.
+// Phase 2 executes row-wise unfiltering and transformation reusing the owned
+// `DecodeScratch` buffers across all APNG frames via `.clear()`.
+
+/// Precomputed geometry for one Adam7 interlace pass.
+@derive(Copy, Eq)
+priv struct PassGeom {
+    priv x_start: u32
+    priv y_start: u32
+    priv x_step: u32
+    priv y_step: u32
+    priv width: u32
+    priv height: u32
+    priv row_raw: u64
+}
+
+/// Output colour layout after requested transformations.
+@derive(Copy, Eq)
+priv struct OutputLayout {
+    priv color: ColorType
+    priv depth: BitDepth
+    priv bytes_per_pixel: u64
+}
+
+/// Per-row sample conversion selected by `plan_output`.
+@derive(Copy, Eq)
+priv enum RowTransform {
+    Copy,
+    Strip16,
+    GraySub8(u8),
+    GraySub8Trns(u8, u16),
+    IndexedRgb,
+    IndexedRgba,
+    GrayAlpha8(u16),
+    GrayAlpha16(u16),
+    GrayAlpha16To8(u16),
+    RgbAlpha8 { r: u16, g: u16, b: u16 },
+    RgbAlpha16 { r: u16, g: u16, b: u16 },
+    RgbAlpha16To8 { r: u16, g: u16, b: u16 },
+}
+
+/// Precomputed canvas-level decode plan derived from IHDR, PLTE, tRNS, and Transformations.
+@derive(Copy, Eq)
+priv struct OutputPlan {
+    priv layout: OutputLayout
+    priv transform: RowTransform
+    priv src_channels: u64
+    priv src_bits: u64
+    priv src_sample_bytes: u64
+    priv filter_bpp: u64
+    priv interlaced: bool
+}
+
+/// Precomputed per-frame plan validated against `Limits` before any buffer sizing.
+@derive(Eq)
+priv struct FramePlan {
+    priv width: u32
+    priv height: u32
+    priv row_raw: u64
+    priv row_out: u64
+    priv raw_len: u64
+    priv out_len: u64
+    priv max_pass_row_raw: u64
+    priv unpacked_row_len: u64
+    priv adam7_image_row: u64
+    priv adam7_image_len: u64
+    priv passes: [PassGeom; 7]
+}
+
+/// Persistent reusable decode scratch buffers cleared and retained across APNG frames.
+priv struct DecodeScratch {
+    priv prev_row: Vec<u8>
+    priv curr_row: Vec<u8>
+    priv unpacked: Vec<u8>
+    priv compressed: Vec<u8>
+    priv adam7_buf: Vec<u8>
+}
+
+priv fn decode_scratch_new() -> DecodeScratch {
+    DecodeScratch {
+        prev_row: Vec.new(),
+        curr_row: Vec.new(),
+        unpacked: Vec.new(),
+        compressed: Vec.new(),
+        adam7_buf: Vec.new(),
+    }
+}
+
+/// Resize `buf` to `len` reusing existing capacity when possible, zeroing `0..len` if `zero`.
+priv fn ensure_scratch_len(mut buf: Vec<u8>, len: u64, zero: bool) {
+    let cur = buf.len()
+    if cur > len {
+        buf.truncate(len)
+    } else if cur < len {
+        buf.resize_u8(len, 0u8)
+    }
+    if zero {
+        let slice = buf.view_of_mut()
+        for i in 0u64..len {
+            slice[i] = 0u8
+        }
+    }
+}
+
+/// Zero-copy slice cursor tracking the active PNG chunk header, unread range, and running CRC.
+@derive(Copy)
+priv struct ChunkCursor {
+    priv pos: u64
+    priv in_chunk: bool
+    priv kind: [u8; 4]
+    priv remaining: u64
+    priv crc: u32
+}
+
+priv fn chunk_cursor_new() -> ChunkCursor {
+    ChunkCursor {
+        pos: 0,
+        in_chunk: false,
+        kind: [0; 4],
+        remaining: 0,
+        crc: 0,
+    }
+}
+
+priv fn cursor_start_chunk(mut c: ChunkCursor, src: [u8]) -> () fails { DecodingError } {
+    if c.in_chunk {
+        fail .Format("chunk started before the previous one ended")
+    }
+    let avail = src.len() - c.pos
+    if avail < 8 {
+        fail .UnexpectedEof
+    }
+    let length = read_u32_be(src, c.pos)
+    if length > MAX_CHUNK_LENGTH {
+        fail .Format("chunk length exceeds 2^31-1")
+    }
+    let kind = read_kind(src, c.pos + 4)
+    c.pos += 8
+    c.in_chunk = true
+    c.kind = kind
+    c.remaining = length.to_u64()
+    c.crc = fc.deflate.crc32(kind)
+}
+
+priv fn cursor_read_range(mut c: ChunkCursor, src: [u8], count: u64) -> (u64, u64) fails { DecodingError } {
+    if !c.in_chunk {
+        fail .Format("no chunk in progress")
+    }
+    if count > c.remaining {
+        fail .Format("chunk read exceeds its length")
+    }
+    let avail = src.len() - c.pos
+    if count > avail {
+        fail .UnexpectedEof
+    }
+    let start = c.pos
+    let end = start + count
+    c.crc = fc.deflate.crc32_update(c.crc, src[start..end])
+    c.pos = end
+    c.remaining -= count
+    (start, end)
+}
+
+/// Append the remaining payload of the current chunk into `out`, enforcing both stream
+/// availability and `cap` before reserving or copying any bytes.
+priv fn cursor_append_remaining(
+    mut c: ChunkCursor,
+    src: [u8],
+    mut out: Vec<u8>,
+    cap: u64,
+) -> () fails { DecodingError } {
+    if !c.in_chunk {
+        fail .Format("no chunk in progress")
+    }
+    let rem = c.remaining
+    let total = match checked_add_u64(out.len(), rem) {
+        .Some(t) => t,
+        .None => fail .LimitsExceeded,
+    }
+    if total > cap {
+        fail .LimitsExceeded
+    }
+    let avail = src.len() - c.pos
+    if rem > avail {
+        fail .UnexpectedEof
+    }
+    if rem > 0 {
+        let (start, _end) = cursor_read_range(mut c, src, rem)?
+        out.reserve(rem)
+        let prev_len = out.len()
+        out.resize_u8(prev_len + rem, 0u8)
+        out.copy_from_slice(prev_len, src, start, rem)
+    }
+}
+
+priv fn cursor_skip_remaining(mut c: ChunkCursor, src: [u8]) -> () fails { DecodingError } {
+    if !c.in_chunk {
+        fail .Format("no chunk in progress")
+    }
+    let rem = c.remaining
+    let avail = src.len() - c.pos
+    if rem > avail {
+        fail .UnexpectedEof
+    }
+    if rem > 0 {
+        let (_start, _end) = cursor_read_range(mut c, src, rem)?
+    }
+}
+
+/// Consume and verify the 4-byte chunk CRC. With `lenient`, an ancillary chunk mismatch
+/// returns `false` (caller discards chunk payload); critical mismatches always fail.
+priv fn cursor_end_chunk_policy(mut c: ChunkCursor, src: [u8], lenient: bool) -> bool fails { DecodingError } {
+    if !c.in_chunk {
+        fail .Format("no chunk in progress")
+    }
+    if c.remaining != 0 {
+        fail .Format("chunk ended with unread payload bytes")
+    }
+    let avail = src.len() - c.pos
+    if avail < 4 {
+        fail .UnexpectedEof
+    }
+    let stored = read_u32_be(src, c.pos)
+    c.pos += 4
+    let kind = c.kind
+    let expected = c.crc
+    c.in_chunk = false
+    c.remaining = 0
+    if stored == expected {
+        return true
+    }
+    if lenient && is_ancillary(kind) {
+        return false
+    }
+    fail .CrcMismatch { chunk: kind }
+}
+
+priv fn cursor_end_chunk(mut c: ChunkCursor, src: [u8]) -> () fails { DecodingError } {
+    let _ok = cursor_end_chunk_policy(mut c, src, false)?
+}
+
+/// Compute the output layout for `info` and `transformations`.
+priv fn compute_output_layout(info: Info, transformations: Transformations) -> OutputLayout {
+    let expand = Transformations.contains(transformations, TRANSFORM_EXPAND)
+    let strip = Transformations.contains(transformations, TRANSFORM_STRIP_16)
+    let color = info.color_type
+    let depth = info.bit_depth
+    if expand {
+        match color {
+            .Indexed => {
+                color = if info.trns.is_some() { .Rgba } else { .Rgb }
+                depth = .Eight
+            },
+            .Grayscale => {
+                if depth == .One || depth == .Two || depth == .Four {
+                    depth = .Eight
+                }
+                if info.trns.is_some() {
+                    color = .GrayscaleAlpha
+                }
+            },
+            .Rgb => {
+                if info.trns.is_some() {
+                    color = .Rgba
+                }
+            },
+            _ => (),
+        }
+    }
+    if strip && depth == .Sixteen {
+        depth = .Eight
+    }
+    let bpp = std.u64.saturating_mul(color.channels(), depth.sample_bytes())
+    OutputLayout { color: color, depth: depth, bytes_per_pixel: bpp }
+}
+
+/// Select the per-row sample conversion for `info` and `transformations`.
+priv fn compute_row_transform(info: Info, transformations: Transformations) -> RowTransform {
+    let expand = Transformations.contains(transformations, TRANSFORM_EXPAND)
+    let strip = Transformations.contains(transformations, TRANSFORM_STRIP_16)
+    let sixteen = info.bit_depth == .Sixteen
+    if !expand {
+        return if sixteen && strip { .Strip16 } else { .Copy }
+    }
+    match info.color_type {
+        .Indexed => {
+            match info.trns {
+                .Some(.Palette(_)) => .IndexedRgba,
+                _ => .IndexedRgb,
+            }
+        },
+        .Grayscale => {
+            let scale_opt: Option<u8> = match info.bit_depth {
+                .One => .Some(255u8),
+                .Two => .Some(85u8),
+                .Four => .Some(17u8),
+                _ => .None,
+            }
+            if scale_opt is .Some(scale) {
+                return match info.trns {
+                    .Some(.Grayscale(v)) => .GraySub8Trns(scale, v),
+                    _ => .GraySub8(scale),
+                }
+            }
+            match info.trns {
+                .Some(.Grayscale(v)) => {
+                    if !sixteen {
+                        .GrayAlpha8(v)
+                    } else if !strip {
+                        .GrayAlpha16(v)
+                    } else {
+                        .GrayAlpha16To8(v)
+                    }
+                },
+                _ => if sixteen && strip { .Strip16 } else { .Copy },
+            }
+        },
+        .Rgb => {
+            match info.trns {
+                .Some(.Rgb(r, g, b)) => {
+                    if !sixteen {
+                        .RgbAlpha8 { r: r, g: g, b: b }
+                    } else if !strip {
+                        .RgbAlpha16 { r: r, g: g, b: b }
+                    } else {
+                        .RgbAlpha16To8 { r: r, g: g, b: b }
+                    }
+                },
+                _ => if sixteen && strip { .Strip16 } else { .Copy },
+            }
+        },
+        _ => if sixteen && strip { .Strip16 } else { .Copy },
+    }
+}
+
+/// Phase-1 canvas-level plan combining output layout, transform, and source geometry.
+priv fn plan_output(info: Info, transformations: Transformations) -> OutputPlan {
+    OutputPlan {
+        layout: compute_output_layout(info, transformations),
+        transform: compute_row_transform(info, transformations),
+        src_channels: info.color_type.channels(),
+        src_bits: info.bit_depth.bits(),
+        src_sample_bytes: info.bit_depth.sample_bytes(),
+        filter_bpp: filter_bpp(info.color_type, info.bit_depth),
+        interlaced: info.interlaced,
+    }
+}
+
+priv fn pass_extent(size: u32, start: u32, step: u32) -> u32 {
+    if size <= start { 0 } else { div_ceil_u32(size - start, step) }
+}
+
+priv fn empty_pass(xs: u32, ys: u32, xstep: u32, ystep: u32) -> PassGeom {
+    PassGeom {
+        x_start: xs,
+        y_start: ys,
+        x_step: xstep,
+        y_step: ystep,
+        width: 0,
+        height: 0,
+        row_raw: 0,
+    }
+}
+
+/// Phase-1 per-frame plan: compute exact layout, pass geometry, and checked buffer sizes
+/// against `limits.bytes` before allocating any frame or scratch buffer.
+priv fn plan_frame(
+    plan: OutputPlan,
+    src_color: ColorType,
+    src_depth: BitDepth,
+    width: u32,
+    height: u32,
+    limits: Limits,
+) -> FramePlan fails { DecodingError } {
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let row_raw = match row_bytes(w64, plan.src_channels, src_depth) {
+        .Some(v) => v,
+        .None => fail .Parameter("frame dimensions overflow the address space"),
+    }
+    let row_out = match checked_mul_u64(w64, plan.layout.bytes_per_pixel) {
+        .Some(v) => v,
+        .None => fail .LimitsExceeded,
+    }
+    let out_len = match checked_mul_u64(row_out, h64) {
+        .Some(v) => v,
+        .None => fail .LimitsExceeded,
+    }
+    let xs_arr: [u32; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let ys_arr: [u32; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let xstep_arr: [u32; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let ystep_arr: [u32; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let passes: [PassGeom; 7] = [
+        empty_pass(0, 0, 8, 8),
+        empty_pass(4, 0, 8, 8),
+        empty_pass(0, 4, 4, 8),
+        empty_pass(2, 0, 4, 4),
+        empty_pass(0, 2, 2, 4),
+        empty_pass(1, 0, 2, 2),
+        empty_pass(0, 1, 1, 2),
+    ]
+    let raw_len: u64 = 0
+    let max_pass_row_raw: u64 = 0
+    let adam7_image_row: u64 = 0
+    let adam7_image_len: u64 = 0
+    if !plan.interlaced {
+        let filtered_row = match checked_add_u64(row_raw, 1) {
+            .Some(v) => v,
+            .None => fail .Parameter("frame dimensions overflow the address space"),
+        }
+        raw_len = match checked_mul_u64(filtered_row, h64) {
+            .Some(v) => v,
+            .None => fail .Parameter("frame dimensions overflow the address space"),
+        }
+        max_pass_row_raw = row_raw
+    } else {
+        for p in 0u64..7 {
+            let pw = pass_extent(width, xs_arr[p], xstep_arr[p])
+            let ph = pass_extent(height, ys_arr[p], ystep_arr[p])
+            if pw == 0 || ph == 0 {
+                continue
+            }
+            let pr = match row_bytes(pw.to_u64(), plan.src_channels, src_depth) {
+                .Some(v) => v,
+                .None => fail .Parameter("frame dimensions overflow the address space"),
+            }
+            let pr_filt = match checked_add_u64(pr, 1) {
+                .Some(v) => v,
+                .None => fail .Parameter("frame dimensions overflow the address space"),
+            }
+            let pass_total = match checked_mul_u64(pr_filt, ph.to_u64()) {
+                .Some(v) => v,
+                .None => fail .Parameter("frame dimensions overflow the address space"),
+            }
+            raw_len = match checked_add_u64(raw_len, pass_total) {
+                .Some(v) => v,
+                .None => fail .Parameter("frame dimensions overflow the address space"),
+            }
+            if pr > max_pass_row_raw {
+                max_pass_row_raw = pr
+            }
+            passes[p] = PassGeom {
+                x_start: xs_arr[p],
+                y_start: ys_arr[p],
+                x_step: xstep_arr[p],
+                y_step: ystep_arr[p],
+                width: pw,
+                height: ph,
+                row_raw: pr,
+            }
+        }
+        let img_samples = match checked_mul_u64(w64, plan.src_channels) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
+        adam7_image_row = match checked_mul_u64(img_samples, plan.src_sample_bytes) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
+        adam7_image_len = match checked_mul_u64(adam7_image_row, h64) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
+    }
+    let unpacked_row_len: u64 = if plan.src_bits < 8 {
+        match checked_mul_u64(w64, plan.src_channels) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
+    } else {
+        0
+    }
+    // Preflight-check every buffer allocation against Limits before touching memory.
+    let _ = src_color
+    if raw_len > limits.bytes ||
+       out_len > limits.bytes ||
+       adam7_image_len > limits.bytes ||
+       max_pass_row_raw > limits.bytes ||
+       unpacked_row_len > limits.bytes {
+        fail .LimitsExceeded
+    }
+    FramePlan {
+        width: width,
+        height: height,
+        row_raw: row_raw,
+        row_out: row_out,
+        raw_len: raw_len,
+        out_len: out_len,
+        max_pass_row_raw: max_pass_row_raw,
+        unpacked_row_len: unpacked_row_len,
+        adam7_image_row: adam7_image_row,
+        adam7_image_len: adam7_image_len,
+        passes: passes,
+    }
+}
+
+/// Configured zero-copy PNG/APNG decoder.
+@derive(Copy)
+pub struct Decoder {
+    priv src: [u8]
+    priv transformations: Transformations
+    priv limits: Limits
+    priv options: DecodeOptions
+}
+
+/// Create a decoder with default transformations, unset limits, and lenient ancillary CRCs.
+pub fn Decoder.new(source: [u8]) -> Decoder {
+    Decoder.new_with_options(source, DecodeOptions.default())
+}
+
+/// Create a decoder with explicit `DecodeOptions`.
+pub fn Decoder.new_with_options(source: [u8], options: DecodeOptions) -> Decoder {
+    Decoder {
+        src: source,
+        transformations: Transformations.default(),
+        limits: Limits.default(),
+        options: options,
+    }
+}
+
+/// Request output transformations.
+pub fn Decoder.set_transformations(mut d: Decoder, transformations: Transformations) {
+    d.transformations = transformations
+}
+
+/// Set the memory ceiling applied to compressed staging, metadata, inflation, and scratch.
+pub fn Decoder.set_limits(mut d: Decoder, limits: Limits) {
+    d.limits = limits
+}
+
+/// Reads the signature, IHDR, and all pre-IDAT header chunks, returning a `Reader`.
+pub fn Decoder.read_info(move d: Decoder) -> Reader fails { DecodingError } {
+    read_info_inner(d.src, d.transformations, d.limits, d.options)?
+}
+
+priv fn read_info_inner(
+    src: [u8],
+    transformations: Transformations,
+    limits: Limits,
+    options: DecodeOptions,
+) -> Reader fails { DecodingError } {
+    if src.len() < 8 {
+        fail .UnexpectedEof
+    }
+    for i in 0u64..8 {
+        if src[i] != SIGNATURE[i] {
+            fail .Format("invalid PNG signature")
+        }
+    }
+    let cursor = chunk_cursor_new()
+    cursor.pos = 8
+    cursor_start_chunk(mut cursor, src)?
+    if !kind_eq(cursor.kind, KIND_IHDR) {
+        fail .Format("IHDR must be the first chunk")
+    }
+    if cursor.remaining != 13 {
+        fail .Format("IHDR must be 13 bytes")
+    }
+    let (hstart, _hend) = cursor_read_range(mut cursor, src, 13)?
+    cursor_end_chunk(mut cursor, src)?
+    let width = read_u32_be(src, hstart)
+    let height = read_u32_be(src, hstart + 4)
+    if width == 0 || height == 0 {
+        fail .Format("image dimensions must be nonzero")
+    }
+    let bit_depth = match BitDepth.from_code(src[hstart + 8]) {
+        .Some(bd) => bd,
+        .None => fail .Format("invalid bit depth"),
+    }
+    let color_type = match ColorType.from_code(src[hstart + 9]) {
+        .Some(ct) => ct,
+        .None => fail .Format("invalid colour type"),
+    }
+    if !valid_color_depth(color_type, bit_depth) {
+        fail .Format("invalid colour type and bit depth combination")
+    }
+    if src[hstart + 10] != 0 {
+        fail .Format("unsupported compression method")
+    }
+    if src[hstart + 11] != 0 {
+        fail .Format("unsupported filter method")
+    }
+    let interlaced = match src[hstart + 12] {
+        0 => false,
+        1 => true,
+        _ => fail .Format("unsupported interlace method"),
+    }
+    let info = Info {
+        width: width,
+        height: height,
+        color_type: color_type,
+        bit_depth: bit_depth,
+        trns: .None,
+        animation_control: .None,
+        frame_control: .None,
+        interlaced: interlaced,
+        palette: .None,
+    }
+    let plan = plan_output(info, transformations)
+    let reader = Reader {
+        src: src,
+        cursor: cursor,
+        info: info,
+        limits: limits,
+        skip_ancillary_crc_failures: DecodeOptions.skip_ancillary_crc_failures(options),
+        plan: plan,
+        scratch: decode_scratch_new(),
+        next_sequence: 0,
+        pending_control: .None,
+        remaining_frames: 1,
+        finished: false,
+        image_decoded: false,
+    }
+    prescan(mut reader)?
+    reader.plan = plan_output(reader.info, transformations)
+    reader.pending_control = reader.info.frame_control
+    reader.remaining_frames = match reader.info.animation_control {
+        .Some(anim) => {
+            let extra: u32 = if reader.info.frame_control.is_none() { 1 } else { 0 }
+            std.u32.saturating_add(anim.num_frames, extra)
+        },
+        .None => 1,
+    }
+    reader
+}
+
+/// Active PNG/APNG stream reader owning persistent reusable `DecodeScratch`.
+pub struct Reader {
+    priv src: [u8]
+    priv cursor: ChunkCursor
+    priv info: Info
+    priv limits: Limits
+    priv skip_ancillary_crc_failures: bool
+    priv plan: OutputPlan
+    priv scratch: DecodeScratch
+    priv next_sequence: u32
+    priv pending_control: Option<FrameControl>
+    priv remaining_frames: u32
+    priv finished: bool
+    priv image_decoded: bool
+}
+
+/// Return a zero-copy view of parsed header metadata.
+pub fn Reader.info(r: Reader) -> view Info from { r } {
+    r.info
+}
+
+/// Return the post-transform output colour type and bit depth.
+pub fn Reader.output_color_type(r: Reader) -> (ColorType, BitDepth) {
+    (r.plan.layout.color, r.plan.layout.depth)
+}
+
+/// Return bytes required for one full-canvas decoded frame, or `.None` if size overflows `i64`.
+pub fn Reader.output_buffer_size(r: Reader) -> Option<u64> {
+    let row = checked_mul_u64(r.info.width.to_u64(), r.plan.layout.bytes_per_pixel)?
+    checked_mul_u64(row, r.info.height.to_u64())
+}
+
+/// Return total heap allocation count delta visibility helper isn't needed on Reader;
+/// callers inspect `std.perf.heap_allocs()` around `next_frame`.
+priv fn check_sequence(mut r: Reader, sequence: u32, is_fdat: bool) -> () fails { DecodingError } {
+    if sequence != r.next_sequence {
+        if is_fdat {
+            fail .Format("fdAT sequence number out of order")
+        } else {
+            fail .Format("fcTL sequence number out of order")
+        }
+    }
+    r.next_sequence = match checked_add_u32(r.next_sequence, 1) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+priv fn parse_frame_control(
+    src: [u8],
+    start: u64,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> FrameControl fails { DecodingError } {
+    let width = read_u32_be(src, start + 4)
+    let height = read_u32_be(src, start + 8)
+    let x_offset = read_u32_be(src, start + 12)
+    let y_offset = read_u32_be(src, start + 16)
+    let delay_num = read_u16_be(src, start + 20)
+    let delay_den = read_u16_be(src, start + 22)
+    let dispose_op: DisposeOp = match src[start + 24] {
+        0 => .None,
+        1 => .Background,
+        2 => .Previous,
+        _ => fail .Format("invalid APNG dispose operation"),
+    }
+    let blend_op: BlendOp = match src[start + 25] {
+        0 => .Source,
+        1 => .Over,
+        _ => fail .Format("invalid APNG blend operation"),
+    }
+    if width == 0 || height == 0 {
+        fail .Format("APNG frame has zero width or height")
+    }
+    let x_end = match checked_add_u32(x_offset, width) {
+        .Some(v) => v,
+        .None => fail .Format("APNG frame rectangle exceeds the canvas"),
+    }
+    let y_end = match checked_add_u32(y_offset, height) {
+        .Some(v) => v,
+        .None => fail .Format("APNG frame rectangle exceeds the canvas"),
+    }
+    if x_end > canvas_width || y_end > canvas_height {
+        fail .Format("APNG frame rectangle exceeds the canvas")
+    }
+    FrameControl {
+        width: width,
+        height: height,
+        x_offset: x_offset,
+        y_offset: y_offset,
+        delay_num: delay_num,
+        delay_den: delay_den,
+        dispose_op: dispose_op,
+        blend_op: blend_op,
+    }
+}
+
+priv fn read_plte(mut r: Reader) -> () fails { DecodingError } {
+    let length = r.cursor.remaining
+    if length == 0 || (length % 3) != 0 || length > 768 {
+        fail .Format("invalid PLTE length")
+    }
+    if r.info.palette.is_some() {
+        fail .Format("duplicate PLTE chunk")
+    }
+    if length > r.limits.bytes {
+        fail .LimitsExceeded
+    }
+    let data = Vec.with_capacity(length)
+    cursor_append_remaining(mut r.cursor, r.src, mut data, r.limits.bytes)?
+    cursor_end_chunk(mut r.cursor, r.src)?
+    if r.info.color_type == .Indexed {
+        let max_entries = 1u64 << r.info.bit_depth.bits()
+        if (data.len() / 3) > max_entries {
+            fail .Format("PLTE has more entries than the bit depth allows")
+        }
+    }
+    r.info.palette = .Some(data)
+}
+
+priv fn read_trns(mut r: Reader) -> () fails { DecodingError } {
+    if r.info.trns.is_some() {
+        fail .Format("duplicate tRNS chunk")
+    }
+    let length = r.cursor.remaining
+    let max_length: u64 = match r.info.color_type {
+        .Indexed => 256,
+        .Grayscale => 2,
+        .Rgb => 6,
+        _ => fail .Format("tRNS is invalid for a colour type with alpha"),
+    }
+    // Reject oversized claimed lengths before inspecting payload or allocating.
+    if length > max_length {
+        fail .Format("tRNS has the wrong length")
+    }
+    if length > r.limits.bytes {
+        fail .LimitsExceeded
+    }
+    let cap = std.num.min(max_length, r.limits.bytes)
+    let data = Vec.with_capacity(length)
+    cursor_append_remaining(mut r.cursor, r.src, mut data, cap)?
+    let ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    if !ok {
+        return
+    }
+    match r.info.color_type {
+        .Indexed => {
+            match r.info.palette {
+                .Some(pal) => {
+                    if data.len() > (pal.len() / 3) {
+                        fail .Format("tRNS has more entries than the palette")
+                    }
+                },
+                .None => fail .Format("tRNS before PLTE"),
+            }
+            r.info.trns = .Some(.Palette(data))
+        },
+        .Grayscale => {
+            if data.len() != 2 {
+                fail .Format("tRNS must be 2 bytes for greyscale")
+            }
+            r.info.trns = .Some(.Grayscale(read_u16_be(data.view_of(), 0)))
+        },
+        .Rgb => {
+            if data.len() != 6 {
+                fail .Format("tRNS must be 6 bytes for truecolour")
+            }
+            let v = data.view_of()
+            r.info.trns = .Some(.Rgb(read_u16_be(v, 0), read_u16_be(v, 2), read_u16_be(v, 4)))
+        },
+        _ => fail .Format("tRNS is invalid for a colour type with alpha"),
+    }
+}
+
+priv fn read_actl(mut r: Reader) -> () fails { DecodingError } {
+    if r.cursor.remaining != 8 {
+        fail .Format("acTL must be 8 bytes")
+    }
+    let (start, _end) = cursor_read_range(mut r.cursor, r.src, 8)?
+    let ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    if !ok {
+        return
+    }
+    if r.info.animation_control.is_some() {
+        fail .Format("duplicate acTL chunk")
+    }
+    let num_frames = read_u32_be(r.src, start)
+    let num_plays = read_u32_be(r.src, start + 4)
+    // Ignore malformed acTL counts (matching Rust fc-png) so still PNGs remain decodable.
+    if num_frames == 0 || num_frames > MAX_APNG_COUNT || num_plays > MAX_APNG_COUNT {
+        return
+    }
+    r.info.animation_control = .Some(AnimationControl {
+        num_frames: num_frames,
+        num_plays: num_plays,
+    })
+}
+
+priv fn read_fctl(mut r: Reader) -> Option<FrameControl> fails { DecodingError } {
+    if r.cursor.remaining != 26 {
+        fail .Format("fcTL must be 26 bytes")
+    }
+    let (start, _end) = cursor_read_range(mut r.cursor, r.src, 26)?
+    let ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    if !ok {
+        return .None
+    }
+    let seq = read_u32_be(r.src, start)
+    check_sequence(mut r, seq, false)?
+    .Some(parse_frame_control(r.src, start, r.info.width, r.info.height)?)
+}
+
+priv fn prescan(mut r: Reader) -> () fails { DecodingError } {
+    loop {
+        cursor_start_chunk(mut r.cursor, r.src)?
+        let kind = r.cursor.kind
+        if kind_eq(kind, KIND_IDAT) {
+            if r.info.color_type == .Indexed && r.info.palette.is_none() {
+                fail .Format("indexed image is missing PLTE")
+            }
+            return
+        }
+        if kind_eq(kind, KIND_IEND) {
+            fail .Format("missing IDAT chunk")
+        }
+        if kind_eq(kind, KIND_IHDR) {
+            fail .Format("duplicate IHDR chunk")
+        }
+        if kind_eq(kind, KIND_PLTE) {
+            read_plte(mut r)?
+        } else if kind_eq(kind, KIND_TRNS) {
+            read_trns(mut r)?
+        } else if kind_eq(kind, KIND_ACTL) {
+            read_actl(mut r)?
+        } else if kind_eq(kind, KIND_FCTL) {
+            if read_fctl(mut r)? is .Some(ctrl) {
+                if r.info.frame_control.is_some() {
+                    fail .Format("more than one fcTL before the image data")
+                }
+                if ctrl.width != r.info.width ||
+                   ctrl.height != r.info.height ||
+                   ctrl.x_offset != 0 ||
+                   ctrl.y_offset != 0 {
+                    fail .Format("the fcTL before IDAT must match IHDR")
+                }
+                r.info.frame_control = .Some(ctrl)
+            }
+        } else if is_critical(kind) {
+            fail .Format("unknown critical chunk")
+        } else {
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+        }
+    }
+}
+
+priv fn skip_data_chunk(mut r: Reader, kind: [u8; 4]) -> () fails { DecodingError } {
+    let seq_opt: Option<u32> = if kind_eq(kind, KIND_FDAT) {
+        if r.cursor.remaining < 4 {
+            fail .Format("fdAT chunk is too short for sequence number")
+        }
+        let (start, _end) = cursor_read_range(mut r.cursor, r.src, 4)?
+        .Some(read_u32_be(r.src, start))
+    } else {
+        .None
+    }
+    cursor_skip_remaining(mut r.cursor, r.src)?
+    let ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    if !ok {
+        fail .Format("fdAT chunk failed its CRC")
+    }
+    if seq_opt is .Some(seq) {
+        check_sequence(mut r, seq, true)?
+    }
+}
+
+priv fn collect_frame_data(mut r: Reader, target_kind: [u8; 4]) -> () fails { DecodingError } {
+    r.scratch.compressed.clear()
+    let cap = r.limits.bytes
+    loop {
+        if !r.cursor.in_chunk {
+            cursor_start_chunk(mut r.cursor, r.src)?
+        }
+        let current = r.cursor.kind
+        if !kind_eq(current, target_kind) {
+            if kind_eq(current, KIND_FCTL) ||
+               kind_eq(current, KIND_ACTL) ||
+               kind_eq(current, KIND_IDAT) ||
+               kind_eq(current, KIND_FDAT) ||
+               is_critical(current) {
+                return
+            }
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+            continue
+        }
+        let seq_opt: Option<u32> = if kind_eq(target_kind, KIND_FDAT) {
+            if r.cursor.remaining < 4 {
+                fail .Format("fdAT chunk is too short for sequence number")
+            }
+            let (start, _end) = cursor_read_range(mut r.cursor, r.src, 4)?
+            .Some(read_u32_be(r.src, start))
+        } else {
+            .None
+        }
+        cursor_append_remaining(mut r.cursor, r.src, mut r.scratch.compressed, cap)?
+        let ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+        if !ok {
+            fail .Format("fdAT chunk failed its CRC")
+        }
+        if seq_opt is .Some(seq) {
+            check_sequence(mut r, seq, true)?
+        }
+    }
+}
+
+priv fn unpack_row_into(packed: [u8], count: u64, depth: BitDepth, mut out: Vec<u8>) {
+    let bits = depth.bits()
+    let mask = ((1u16 << bits.to_u16()) - 1u16).to_u8()
+    ensure_scratch_len(mut out, count, false)
+    let dst = out.view_of_mut()
+    let plen = packed.len()
+    for i in 0u64..count {
+        let bit = i * bits
+        let byte_idx = bit / 8
+        let byte = if byte_idx < plen { packed[byte_idx] } else { 0u8 }
+        let shift = (8u64 - bits - (bit % 8)).to_u8()
+        dst[i] = (byte >> shift) & mask
+    }
+}
+
+priv fn transform_strip16(source: [u8], mut output: [u8], out_at: u64, out_len: u64) {
+    let count = std.num.min(out_len, source.len() / 2)
+    for i in 0u64..count {
+        output[out_at + i] = source[i * 2]
+    }
+}
+
+priv fn transform_gray_sub8(source: [u8], mut output: [u8], out_at: u64, out_len: u64, scale: u8) {
+    let count = std.num.min(out_len, source.len())
+    for i in 0u64..count {
+        output[out_at + i] = std.u8.saturating_mul(source[i], scale)
+    }
+}
+
+priv fn transform_gray_sub8_trns(source: [u8], mut output: [u8], out_at: u64, out_len: u64, scale: u8, transparent: u16) {
+    let pixels = std.num.min(source.len(), out_len / 2)
+    for i in 0u64..pixels {
+        let v = source[i]
+        let base = out_at + i * 2
+        output[base] = std.u8.saturating_mul(v, scale)
+        output[base + 1] = if v.to_u16() == transparent { 0u8 } else { 255u8 }
+    }
+}
+
+priv fn transform_gray_alpha8(source: [u8], mut output: [u8], out_at: u64, out_len: u64, transparent: u16) {
+    let pixels = std.num.min(source.len(), out_len / 2)
+    for i in 0u64..pixels {
+        let v = source[i]
+        let base = out_at + i * 2
+        output[base] = v
+        output[base + 1] = if v.to_u16() == transparent { 0u8 } else { 255u8 }
+    }
+}
+
+priv fn transform_gray_alpha16(source: [u8], mut output: [u8], out_at: u64, out_len: u64, transparent: u16) -> () fails { DecodingError } {
+    let pixels = source.len() / 2
+    if pixels * 4 > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..pixels {
+        let sb = i * 2
+        let db = out_at + i * 4
+        let v = read_u16_be(source, sb)
+        output[db] = source[sb]
+        output[db + 1] = source[sb + 1]
+        let a: u8 = if v == transparent { 0u8 } else { 0xFFu8 }
+        output[db + 2] = a
+        output[db + 3] = a
+    }
+}
+
+priv fn transform_gray_alpha16_to_8(source: [u8], mut output: [u8], out_at: u64, out_len: u64, transparent: u16) -> () fails { DecodingError } {
+    let pixels = source.len() / 2
+    if pixels * 2 > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..pixels {
+        let sb = i * 2
+        let db = out_at + i * 2
+        let v = read_u16_be(source, sb)
+        output[db] = source[sb]
+        output[db + 1] = if v == transparent { 0u8 } else { 255u8 }
+    }
+}
+
+priv fn transform_rgb_alpha8(source: [u8], mut output: [u8], out_at: u64, out_len: u64, tr: u16, tg: u16, tb: u16) -> () fails { DecodingError } {
+    let pixels = source.len() / 3
+    if pixels * 4 > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..pixels {
+        let sb = i * 3
+        let db = out_at + i * 4
+        let r = source[sb]
+        let g = source[sb + 1]
+        let b = source[sb + 2]
+        output[db] = r
+        output[db + 1] = g
+        output[db + 2] = b
+        let hit = r.to_u16() == tr && g.to_u16() == tg && b.to_u16() == tb
+        output[db + 3] = if hit { 0u8 } else { 255u8 }
+    }
+}
+
+priv fn transform_rgb_alpha16(source: [u8], mut output: [u8], out_at: u64, out_len: u64, tr: u16, tg: u16, tb: u16) -> () fails { DecodingError } {
+    let pixels = source.len() / 6
+    if pixels * 8 > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..pixels {
+        let sb = i * 6
+        let db = out_at + i * 8
+        let r = read_u16_be(source, sb)
+        let g = read_u16_be(source, sb + 2)
+        let b = read_u16_be(source, sb + 4)
+        copy_slice_range(mut output, db, source, sb, 6)
+        let a: u8 = if r == tr && g == tg && b == tb { 0u8 } else { 0xFFu8 }
+        output[db + 6] = a
+        output[db + 7] = a
+    }
+}
+
+priv fn transform_rgb_alpha16_to_8(source: [u8], mut output: [u8], out_at: u64, out_len: u64, tr: u16, tg: u16, tb: u16) -> () fails { DecodingError } {
+    let pixels = source.len() / 6
+    if pixels * 4 > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..pixels {
+        let sb = i * 6
+        let db = out_at + i * 4
+        let r = read_u16_be(source, sb)
+        let g = read_u16_be(source, sb + 2)
+        let b = read_u16_be(source, sb + 4)
+        output[db] = source[sb]
+        output[db + 1] = source[sb + 2]
+        output[db + 2] = source[sb + 4]
+        output[db + 3] = if r == tr && g == tg && b == tb { 0u8 } else { 255u8 }
+    }
+}
+
+priv fn expand_indexed_row(
+    info: Info,
+    transform: RowTransform,
+    source: [u8],
+    mut output: [u8],
+    out_at: u64,
+    out_len: u64,
+) -> () fails { DecodingError } {
+    let pal: [u8] = match info.palette {
+        .Some(p) => p.view_of(),
+        .None => fail .Format("indexed image has no palette"),
+    }
+    let entries = pal.len() / 3
+    let with_alpha = transform == .IndexedRgba
+    let alpha_view: [u8] = if with_alpha {
+        match info.trns {
+            .Some(.Palette(a)) => a.view_of(),
+            _ => fail .Format("indexed image is missing its palette alpha"),
+        }
+    } else {
+        b""
+    }
+    let alpha_len = alpha_view.len()
+    let pixel_bytes: u64 = if with_alpha { 4 } else { 3 }
+    let count = source.len()
+    if count * pixel_bytes > out_len {
+        fail .Parameter("output row is too small")
+    }
+    for i in 0u64..count {
+        let entry = source[i].to_u64()
+        if entry >= entries {
+            fail .Format("palette index out of range")
+        }
+        let sb = entry * 3
+        let db = out_at + i * pixel_bytes
+        output[db] = pal[sb]
+        output[db + 1] = pal[sb + 1]
+        output[db + 2] = pal[sb + 2]
+        if with_alpha {
+            output[db + 3] = if entry < alpha_len { alpha_view[entry] } else { 255u8 }
+        }
+    }
+}
+
+priv fn apply_row_transform(
+    info: Info,
+    plan: OutputPlan,
+    source: [u8],
+    mut output: [u8],
+    out_at: u64,
+    out_len: u64,
+) -> () fails { DecodingError } {
+    match plan.transform {
+        .Copy => {
+            if source.len() < out_len {
+                fail .Format("source row is shorter than the output row")
+            }
+            copy_slice_range(mut output, out_at, source, 0, out_len)
+        },
+        .Strip16 => transform_strip16(source, mut output, out_at, out_len),
+        .GraySub8(scale) => transform_gray_sub8(source, mut output, out_at, out_len, scale),
+        .GraySub8Trns(scale, t) => transform_gray_sub8_trns(source, mut output, out_at, out_len, scale, t),
+        .IndexedRgb => expand_indexed_row(info, plan.transform, source, mut output, out_at, out_len)?,
+        .IndexedRgba => expand_indexed_row(info, plan.transform, source, mut output, out_at, out_len)?,
+        .GrayAlpha8(t) => transform_gray_alpha8(source, mut output, out_at, out_len, t),
+        .GrayAlpha16(t) => transform_gray_alpha16(source, mut output, out_at, out_len, t)?,
+        .GrayAlpha16To8(t) => transform_gray_alpha16_to_8(source, mut output, out_at, out_len, t)?,
+        .RgbAlpha8 { r, g, b } => transform_rgb_alpha8(source, mut output, out_at, out_len, r, g, b)?,
+        .RgbAlpha16 { r, g, b } => transform_rgb_alpha16(source, mut output, out_at, out_len, r, g, b)?,
+        .RgbAlpha16To8 { r, g, b } => transform_rgb_alpha16_to_8(source, mut output, out_at, out_len, r, g, b)?,
+    }
+}
+
+priv fn render_sequential(
+    info: Info,
+    plan: OutputPlan,
+    fp: FramePlan,
+    raw: [u8],
+    mut output: [u8],
+    mut scratch: DecodeScratch,
+) -> () fails { DecodingError } {
+    ensure_scratch_len(mut scratch.prev_row, fp.row_raw, true)
+    ensure_scratch_len(mut scratch.curr_row, fp.row_raw, false)
+    let height = fp.height.to_u64()
+    let row_raw = fp.row_raw
+    let row_out = fp.row_out
+    let stride_in = row_raw + 1
+    let need_unpack = plan.src_bits < 8
+    let sample_count = fp.width.to_u64() * plan.src_channels
+    let packed_at: u64 = 0
+    for row_idx in 0u64..height {
+        if packed_at + stride_in > raw.len() {
+            fail .Format("truncated image data")
+        }
+        let filter_byte = raw[packed_at]
+        scratch.curr_row.copy_from_slice(0, raw, packed_at + 1, row_raw)
+        unfilter_row(filter_byte, mut scratch.curr_row.view_of_mut(), scratch.prev_row.view_of(), plan.filter_bpp)?
+        let out_start = row_idx * row_out
+        if out_start + row_out > output.len() {
+            fail .Parameter("output buffer is smaller than the frame")
+        }
+        if need_unpack {
+            unpack_row_into(scratch.curr_row.view_of(), sample_count, info.bit_depth, mut scratch.unpacked)
+            apply_row_transform(info, plan, scratch.unpacked.view_of(), mut output, out_start, row_out)?
+        } else {
+            apply_row_transform(info, plan, scratch.curr_row.view_of(), mut output, out_start, row_out)?
+        }
+        std.mem.swap(mut scratch.prev_row, mut scratch.curr_row)
+        packed_at += stride_in
+    }
+}
+
+priv fn render_interlaced(
+    info: Info,
+    plan: OutputPlan,
+    fp: FramePlan,
+    raw: [u8],
+    mut output: [u8],
+    mut scratch: DecodeScratch,
+) -> () fails { DecodingError } {
+    ensure_scratch_len(mut scratch.adam7_buf, fp.adam7_image_len, true)
+    let width = fp.width.to_u64()
+    let height = fp.height.to_u64()
+    let img_row = fp.adam7_image_row
+    let row_out = fp.row_out
+    let pixel_bytes = plan.src_channels * plan.src_sample_bytes
+    let need_unpack = plan.src_bits < 8
+    let packed_at: u64 = 0
+    for p in 0u64..7 {
+        let pass = fp.passes[p]
+        if pass.width == 0 || pass.height == 0 {
+            continue
+        }
+        let pw = pass.width.to_u64()
+        let ph = pass.height.to_u64()
+        let pr = pass.row_raw
+        let stride_in = pr + 1
+        ensure_scratch_len(mut scratch.prev_row, pr, true)
+        ensure_scratch_len(mut scratch.curr_row, pr, false)
+        let x_start = pass.x_start.to_u64()
+        let y_start = pass.y_start.to_u64()
+        let x_step = pass.x_step.to_u64()
+        let y_step = pass.y_step.to_u64()
+        for pass_row in 0u64..ph {
+            if packed_at + stride_in > raw.len() {
+                fail .Format("truncated image data")
+            }
+            let filter_byte = raw[packed_at]
+            scratch.curr_row.copy_from_slice(0, raw, packed_at + 1, pr)
+            unfilter_row(filter_byte, mut scratch.curr_row.view_of_mut(), scratch.prev_row.view_of(), plan.filter_bpp)?
+            if need_unpack {
+                unpack_row_into(scratch.curr_row.view_of(), pw * plan.src_channels, info.bit_depth, mut scratch.unpacked)
+            }
+            let pass_src: [u8] = if need_unpack {
+                scratch.unpacked.view_of()
+            } else {
+                scratch.curr_row.view_of()
+            }
+            let y = y_start + pass_row * y_step
+            for pass_col in 0u64..pw {
+                let x = x_start + pass_col * x_step
+                if x >= width || y >= height {
+                    continue
+                }
+                let src_start = pass_col * pixel_bytes
+                if src_start + pixel_bytes > pass_src.len() {
+                    fail .Format("truncated pass row")
+                }
+                let dst_start = y * img_row + x * pixel_bytes
+                if dst_start + pixel_bytes > scratch.adam7_buf.len() {
+                    fail .Format("pass pixel outside the image")
+                }
+                scratch.adam7_buf.copy_from_slice(dst_start, pass_src, src_start, pixel_bytes)
+            }
+            std.mem.swap(mut scratch.prev_row, mut scratch.curr_row)
+            packed_at += stride_in
+        }
+    }
+    let img_view = scratch.adam7_buf.view_of()
+    for row_idx in 0u64..height {
+        let src_start = row_idx * img_row
+        let out_start = row_idx * row_out
+        if src_start + img_row > img_view.len() {
+            fail .Format("truncated image data")
+        }
+        if out_start + row_out > output.len() {
+            fail .Parameter("output buffer is smaller than the frame")
+        }
+        apply_row_transform(info, plan, img_view[src_start..(src_start + img_row)], mut output, out_start, row_out)?
+    }
+}
+
+/// Decode the next image or APNG frame into `buffer`, reusing internal `DecodeScratch`.
+pub fn Reader.next_frame(mut r: Reader, mut buffer: [u8]) -> FrameInfo fails { DecodingError } {
+    if r.finished || r.remaining_frames == 0 {
+        fail .Parameter("PNG stream is finished")
+    }
+    let kind: [u8; 4] = loop {
+        if !r.cursor.in_chunk {
+            cursor_start_chunk(mut r.cursor, r.src)?
+        }
+        let k = r.cursor.kind
+        if kind_eq(k, KIND_IDAT) || kind_eq(k, KIND_FDAT) {
+            break k
+        }
+        if is_critical(k) {
+            fail .Parameter("no image data to decode")
+        }
+        cursor_skip_remaining(mut r.cursor, r.src)?
+        let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    }
+    let is_idat = kind_eq(kind, KIND_IDAT)
+    if is_idat {
+        if r.image_decoded {
+            fail .Parameter("image data was already decoded")
+        }
+    } else if r.pending_control.is_none() {
+        fail .Format("fdAT without a frame control")
+    }
+    let (frame_width, frame_height) = match r.pending_control {
+        .Some(ctrl) => (ctrl.width, ctrl.height),
+        .None => (r.info.width, r.info.height),
+    }
+    if r.info.interlaced &&
+       r.info.animation_control.is_some() &&
+       (frame_width != r.info.width || frame_height != r.info.height) {
+        fail .Parameter("interlaced APNG sub-frames are not supported")
+    }
+    // Phase 1: precompute layout, pass geometry, and checked limits before allocating.
+    let fp = plan_frame(r.plan, r.info.color_type, r.info.bit_depth, frame_width, frame_height, r.limits)?
+    if buffer.len() < fp.out_len {
+        fail .Parameter("output buffer is smaller than the frame")
+    }
+    // Phase 2: collect compressed data, inflate bounded by exact raw_len, and render with reused scratch.
+    collect_frame_data(mut r, kind)?
+    let raw = fc.deflate.zlib_decompress(r.scratch.compressed.view_of(), fp.raw_len) catch {
+        err => fail .Deflate(err),
+    }
+    r.scratch.compressed.clear()
+    if raw.len() != fp.raw_len {
+        fail .Format("decompressed image data has the wrong length")
+    }
+    if r.plan.interlaced {
+        render_interlaced(r.info, r.plan, fp, raw.view_of(), mut buffer, mut r.scratch)?
+    } else {
+        render_sequential(r.info, r.plan, fp, raw.view_of(), mut buffer, mut r.scratch)?
+    }
+    if is_idat {
+        r.image_decoded = true
+    }
+    r.remaining_frames = std.u32.saturating_sub(r.remaining_frames, 1)
+    r.pending_control = .None
+    FrameInfo {
+        width: frame_width,
+        height: frame_height,
+        color_type: r.plan.layout.color,
+        bit_depth: r.plan.layout.depth,
+        line_size: fp.row_out,
+    }
+}
+
+/// Advance to the next APNG frame control without inflating the previous frame's payload.
+pub fn Reader.next_frame_info(mut r: Reader) -> FrameControl fails { DecodingError } {
+    if r.finished {
+        fail .Parameter("no more APNG frames")
+    }
+    if !r.cursor.in_chunk {
+        cursor_start_chunk(mut r.cursor, r.src)?
+    }
+    let skipped_frame = false
+    loop {
+        let kind = r.cursor.kind
+        if kind_eq(kind, KIND_IDAT) || kind_eq(kind, KIND_FDAT) {
+            skip_data_chunk(mut r, kind)?
+            skipped_frame = true
+            if !r.cursor.in_chunk {
+                cursor_start_chunk(mut r.cursor, r.src)?
+            }
+            continue
+        }
+        if kind_eq(kind, KIND_FCTL) {
+            if read_fctl(mut r)? is .Some(ctrl) {
+                if skipped_frame {
+                    r.remaining_frames = std.u32.saturating_sub(r.remaining_frames, 1)
+                    skipped_frame = false
+                }
+                r.pending_control = .Some(ctrl)
+                return ctrl
+            }
+            if !r.cursor.in_chunk {
+                cursor_start_chunk(mut r.cursor, r.src)?
+            }
+            continue
+        }
+        if kind_eq(kind, KIND_IEND) {
+            if skipped_frame {
+                r.remaining_frames = std.u32.saturating_sub(r.remaining_frames, 1)
+                skipped_frame = false
+            }
+            if r.cursor.remaining != 0 {
+                fail .Format("IEND chunk carries data")
+            }
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            cursor_end_chunk(mut r.cursor, r.src)?
+            r.finished = true
+            if r.info.animation_control.is_some() && r.remaining_frames > 0 {
+                fail .Format("APNG ended before all declared frames were read")
+            }
+            fail .Parameter("no more APNG frames")
+        }
+        if kind_eq(kind, KIND_ACTL) {
+            fail .Format("acTL after image data")
+        }
+        if is_critical(kind) {
+            fail .Format("unexpected critical chunk after image data")
+        }
+        cursor_skip_remaining(mut r.cursor, r.src)?
+        let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+        if !r.cursor.in_chunk {
+            cursor_start_chunk(mut r.cursor, r.src)?
+        }
+    }
+}
+
+/// Consume trailing chunks up to and including IEND, verifying CRCs without inflating image data.
+pub fn Reader.finish(mut r: Reader) -> () fails { DecodingError } {
+    loop {
+        if !r.cursor.in_chunk {
+            if r.finished {
+                return
+            }
+            cursor_start_chunk(mut r.cursor, r.src)?
+        }
+        let kind = r.cursor.kind
+        if kind_eq(kind, KIND_IEND) {
+            if r.cursor.remaining != 0 {
+                fail .Format("IEND chunk carries data")
+            }
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            cursor_end_chunk(mut r.cursor, r.src)?
+            r.finished = true
+            return
+        }
+        if kind_eq(kind, KIND_FDAT) {
+            skip_data_chunk(mut r, kind)?
+            continue
+        }
+        if kind_eq(kind, KIND_IDAT) {
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            cursor_end_chunk(mut r.cursor, r.src)?
+            continue
+        }
+        if kind_eq(kind, KIND_FCTL) {
+            if r.cursor.remaining != 26 {
+                fail .Format("fcTL must be 26 bytes")
+            }
+            let (start, _end) = cursor_read_range(mut r.cursor, r.src, 4)?
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            if cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)? {
+                check_sequence(mut r, read_u32_be(r.src, start), false)?
+            }
+            continue
+        }
+        if kind_eq(kind, KIND_ACTL) {
+            cursor_skip_remaining(mut r.cursor, r.src)?
+            let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+            continue
+        }
+        if is_critical(kind) {
+            fail .Format("unexpected critical chunk")
+        }
+        cursor_skip_remaining(mut r.cursor, r.src)?
+        let _ok = cursor_end_chunk_policy(mut r.cursor, r.src, r.skip_ancillary_crc_failures)?
+    }
+}

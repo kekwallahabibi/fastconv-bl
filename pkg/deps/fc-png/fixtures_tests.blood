@@ -1,0 +1,613 @@
+namespace fc.png
+
+// Hand-built PNG fixtures, error/truncation/CRC/limit/overflow tests,
+// and @budget(max_heap_allocs: 0) hot-loop checks.
+
+test "palette expands to rgb and rgba and rejects out of range index" {
+    let palette: [u8; 9] = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let raw: [u8; 8] = [0, 0, 1, 2, 0, 0, 1, 2]
+    let plte = test_chunk(KIND_PLTE, palette)
+    let plain = test_build_png(3, 2, 8, 3, 0, [plte.clone()], raw)
+    let (indexed, _w1, _h1) = test_decode_first_frame(plain.view_of(), Transformations.default())?
+    let want_idx: [u8; 6] = [0, 1, 2, 0, 1, 2]
+    assert_bytes_eq(indexed.view_of(), want_idx)
+
+    let (expanded, _w2, _h2) = test_decode_first_frame(plain.view_of(), TRANSFORM_EXPAND)?
+    let want_rgb: [u8; 18] = [
+        255, 0, 0, 0, 255, 0, 0, 0, 255,
+        255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ]
+    assert_bytes_eq(expanded.view_of(), want_rgb)
+
+    let trns_bytes: [u8; 2] = [10, 20]
+    let trns = test_chunk(KIND_TRNS, trns_bytes)
+    let with_alpha = test_build_png(3, 2, 8, 3, 0, [plte.clone(), trns], raw)
+    let (expanded_a, _w3, _h3) = test_decode_first_frame(with_alpha.view_of(), TRANSFORM_EXPAND)?
+    let want_rgba: [u8; 24] = [
+        255, 0, 0, 10, 0, 255, 0, 20, 0, 0, 255, 255,
+        255, 0, 0, 10, 0, 255, 0, 20, 0, 0, 255, 255,
+    ]
+    assert_bytes_eq(expanded_a.view_of(), want_rgba)
+
+    let oor_raw: [u8; 8] = [0, 0, 1, 3, 0, 0, 1, 2]
+    let invalid = test_build_png(3, 2, 8, 3, 0, [plte], oor_raw)
+    let r = try { test_decode_first_frame(invalid.view_of(), TRANSFORM_EXPAND)? }
+    assert r is .Err(.Format(_))
+}
+
+test "sixteen bit samples strip to high byte" {
+    let pixels: [u8; 16] = [
+        0x12, 0x34, 0xAB, 0xCD, 0x00, 0xFF, 0x80, 0x01,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    let bytes = test_encode(2, 1, .Rgba, .Sixteen, pixels)?
+    let (stripped, _w1, _h1) = test_decode_first_frame(bytes.view_of(), TRANSFORM_STRIP_16)?
+    let want_strip: [u8; 8] = [0x12, 0xAB, 0x00, 0x80, 0xFE, 0xBA, 0x76, 0x32]
+    assert_bytes_eq(stripped.view_of(), want_strip)
+
+    let (full, _w2, _h2) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert_bytes_eq(full.view_of(), pixels)
+}
+
+test "sub byte greyscale expands and scales" {
+    let raw4: [u8; 6] = [0, 0x05, 0xA0, 0, 0xF3, 0x80]
+    let b4 = test_build_png(3, 2, 4, 0, 0, [], raw4)
+    let (unpacked, _w1, _h1) = test_decode_first_frame(b4.view_of(), Transformations.default())?
+    let want_unp: [u8; 6] = [0, 5, 10, 15, 3, 8]
+    assert_bytes_eq(unpacked.view_of(), want_unp)
+    let (exp4, _w2, _h2) = test_decode_first_frame(b4.view_of(), TRANSFORM_EXPAND)?
+    let want_exp4: [u8; 6] = [0, 85, 170, 255, 51, 136]
+    assert_bytes_eq(exp4.view_of(), want_exp4)
+
+    let raw1: [u8; 2] = [0, 0x96]
+    let b1 = test_build_png(8, 1, 1, 0, 0, [], raw1)
+    let (exp1, _w3, _h3) = test_decode_first_frame(b1.view_of(), TRANSFORM_EXPAND)?
+    let want_exp1: [u8; 8] = [255, 0, 0, 255, 0, 255, 255, 0]
+    assert_bytes_eq(exp1.view_of(), want_exp1)
+
+    // Also test 2-bit scaling (0, 1, 2, 3 -> 0, 85, 170, 255).
+    let raw2: [u8; 2] = [0, 0x1B]
+    let b2 = test_build_png(4, 1, 2, 0, 0, [], raw2)
+    let (exp2, _w4, _h4) = test_decode_first_frame(b2.view_of(), TRANSFORM_EXPAND)?
+    let want_exp2: [u8; 4] = [0, 85, 170, 255]
+    assert_bytes_eq(exp2.view_of(), want_exp2)
+}
+
+test "sub byte greyscale trns expands to alpha" {
+    let raw: [u8; 2] = [0, 0xA0]
+    let tdata: [u8; 2] = [0, 1]
+    let trns = test_chunk(KIND_TRNS, tdata)
+    let bytes = test_build_png(4, 1, 1, 0, 0, [trns], raw)
+    let (expanded, _w, _h) = test_decode_first_frame(bytes.view_of(), TRANSFORM_EXPAND)?
+    let want: [u8; 8] = [255, 0, 0, 255, 255, 0, 0, 255]
+    assert_bytes_eq(expanded.view_of(), want)
+}
+
+test "greyscale and rgb trns expand at 8 and 16 bit and normalize" {
+    let raw_g16: [u8; 5] = [0, 0x12, 0x34, 0x56, 0x78]
+    let tg16: [u8; 2] = [0x12, 0x34]
+    let bg16 = test_build_png(2, 1, 16, 0, 0, [test_chunk(KIND_TRNS, tg16)], raw_g16)
+    let (exp16, _w1, _h1) = test_decode_first_frame(bg16.view_of(), TRANSFORM_EXPAND)?
+    let want16: [u8; 8] = [0x12, 0x34, 0, 0, 0x56, 0x78, 0xFF, 0xFF]
+    assert_bytes_eq(exp16.view_of(), want16)
+    let (norm16, _w2, _h2) = test_decode_first_frame(bg16.view_of(), Transformations.normalize_to_color8())?
+    let want_n16: [u8; 4] = [0x12, 0, 0x56, 255]
+    assert_bytes_eq(norm16.view_of(), want_n16)
+
+    // 8-bit greyscale tRNS
+    let raw_g8: [u8; 3] = [0, 10, 20]
+    let tg8: [u8; 2] = [0, 10]
+    let bg8 = test_build_png(2, 1, 8, 0, 0, [test_chunk(KIND_TRNS, tg8)], raw_g8)
+    let (eg8, _w3, _h3) = test_decode_first_frame(bg8.view_of(), TRANSFORM_EXPAND)?
+    let want_g8: [u8; 4] = [10, 0, 20, 255]
+    assert_bytes_eq(eg8.view_of(), want_g8)
+
+    // 8-bit RGB tRNS
+    let raw_rgb8: [u8; 7] = [0, 1, 2, 3, 4, 5, 6]
+    let tr8: [u8; 6] = [0, 1, 0, 2, 0, 3]
+    let br8 = test_build_png(2, 1, 8, 2, 0, [test_chunk(KIND_TRNS, tr8)], raw_rgb8)
+    let (er8, _w4, _h4) = test_decode_first_frame(br8.view_of(), TRANSFORM_EXPAND)?
+    let want_r8: [u8; 8] = [1, 2, 3, 0, 4, 5, 6, 255]
+    assert_bytes_eq(er8.view_of(), want_r8)
+
+    // 16-bit RGB tRNS (native precision test: low byte distinguishes transparent vs opaque!)
+    let raw_rgb16: [u8; 13] = [
+        0,
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+        0x10, 0x21, 0x30, 0x40, 0x50, 0x60,
+    ]
+    let tr16: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]
+    let br16 = test_build_png(2, 1, 16, 2, 0, [test_chunk(KIND_TRNS, tr16)], raw_rgb16)
+    let (er16, _w5, _h5) = test_decode_first_frame(br16.view_of(), TRANSFORM_EXPAND)?
+    let want_r16: [u8; 16] = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x00, 0x00,
+        0x10, 0x21, 0x30, 0x40, 0x50, 0x60, 0xFF, 0xFF,
+    ]
+    assert_bytes_eq(er16.view_of(), want_r16)
+    let (nr16, _w6, _h6) = test_decode_first_frame(br16.view_of(), Transformations.normalize_to_color8())?
+    let want_nr16: [u8; 8] = [0x10, 0x30, 0x50, 0, 0x10, 0x30, 0x50, 255]
+    assert_bytes_eq(nr16.view_of(), want_nr16)
+}
+
+test "interlaced still decodes pixel exact" {
+    let image = Vec.with_capacity(25)
+    for i in 0u64..25 {
+        image.push(((i * 9) % 256).to_u8())
+    }
+    let raw = test_adam7_raw(5, 5, 1, image.view_of())
+    let bytes = test_build_png(5, 5, 8, 0, 1, [], raw.view_of())
+    let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert dw == 5 && dh == 5
+    assert_bytes_eq(decoded.view_of(), image.view_of())
+}
+
+test "all five filters decode" {
+    let width: u32 = 4
+    let height: u32 = 5
+    let channels: u64 = 3
+    let image = Vec.with_capacity(60)
+    for i in 0u64..60 {
+        image.push(((i * 7) % 256).to_u8())
+    }
+    let row_len = 4u64 * channels
+    let raw = std.bytes.Bytes.new()
+    let prev = Vec.filled(row_len, 0u8)
+    for row in 0u64..5 {
+        let start = row * row_len
+        let line = image.view_of()[start..(start + row_len)]
+        let kind = row.to_u8()
+        raw.push_byte(kind)
+        let filt = test_apply_filter(kind, line, prev.view_of(), channels)
+        raw.push_bytes(filt.view_of())
+        prev.copy_from_slice(0, line, 0, row_len)
+    }
+    let bytes = test_build_png(width, height, 8, 2, 0, [], raw.view_of())
+    let (decoded, _w, _h) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+    assert_bytes_eq(decoded.view_of(), image.view_of())
+}
+
+test "bad critical crc is rejected" {
+    let pixels = Vec.filled(12, 7u8)
+    let corrupt = test_encode(2, 2, .Rgb, .Eight, pixels.view_of())?
+    let .Some(crc_pos) = test_crc_offset(corrupt.view_of(), KIND_IHDR) else {
+        assert false
+        return
+    }
+    corrupt[crc_pos] = corrupt[crc_pos] ^ 0xFF
+    let r = try { Decoder.read_info(Decoder.new(corrupt.view_of()))? }
+    assert r is .Err(.CrcMismatch { .. })
+}
+
+test "ancillary crc is lenient by default and strict on request" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(2, 1, 8, 0, 0)
+    out.push_bytes(ihdr.view_of())
+    let kind_text: [u8; 4] = [0x74, 0x45, 0x58, 0x74]
+    let text_chunk = test_chunk(kind_text, b"key\0value")
+    out.push_bytes(text_chunk.view_of())
+    let filt: [u8; 3] = [0, 1, 2]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let .Some(crc_pos) = test_crc_offset(bytes.view_of(), kind_text) else {
+        assert false
+        return
+    }
+    bytes[crc_pos] = bytes[crc_pos] ^ 0xFF
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf: [u8; 2] = [0, 0]
+    let _f = Reader.next_frame(mut reader, mut buf)?
+    let want: [u8; 2] = [1, 2]
+    assert_bytes_eq(buf, want)
+
+    let opts = DecodeOptions.default()
+    DecodeOptions.set_skip_ancillary_crc_failures(mut opts, false)
+    let strict_r = try { Decoder.read_info(Decoder.new_with_options(bytes.view_of(), opts))? }
+    assert strict_r is .Err(.CrcMismatch { .. })
+}
+
+test "bad trns crc is ignored when lenient" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(2, 1, 8, 0, 0)
+    out.push_bytes(ihdr.view_of())
+    let tdata: [u8; 2] = [0, 1]
+    let trns = test_chunk(KIND_TRNS, tdata)
+    out.push_bytes(trns.view_of())
+    let filt: [u8; 3] = [0, 1, 2]
+    let comp = fc.deflate.zlib_compress(filt, .Default)
+    let idat = test_chunk(KIND_IDAT, comp.view_of())
+    out.push_bytes(idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let .Some(crc_pos) = test_crc_offset(bytes.view_of(), KIND_TRNS) else {
+        assert false
+        return
+    }
+    bytes[crc_pos] = bytes[crc_pos] ^ 0xFF
+
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    assert Reader.info(reader).trns.is_none()
+}
+
+test "truncated idat and invalid zlib payload are rejected" {
+    let pixels = Vec.filled(64, 3u8)
+    let bytes = test_encode(4, 4, .Rgba, .Eight, pixels.view_of())?
+    let .Some(idat_pos) = test_chunk_offset(bytes.view_of(), KIND_IDAT) else {
+        assert false
+        return
+    }
+    let truncated = bytes.view_of()[0..(idat_pos + 10)]
+    let reader = Decoder.read_info(Decoder.new(truncated))?
+    let buf = Vec.filled(64, 0u8)
+    let r1 = try { Reader.next_frame(mut reader, mut buf.view_of_mut())? }
+    assert r1 is .Err(.UnexpectedEof)
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(2, 2, 8, 6, 0)
+    out.push_bytes(ihdr.view_of())
+    let bad_zlib: [u8; 6] = [0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF]
+    let bad_idat = test_chunk(KIND_IDAT, bad_zlib)
+    out.push_bytes(bad_idat.view_of())
+    let iend = test_chunk(KIND_IEND, b"")
+    out.push_bytes(iend.view_of())
+    let bad_bytes = std.bytes.Bytes.into_vec(move out)
+    let r2_reader = Decoder.read_info(Decoder.new(bad_bytes.view_of()))?
+    let r2 = try { Reader.next_frame(mut r2_reader, mut buf.view_of_mut())? }
+    assert r2 is .Err(.Deflate(_))
+}
+
+test "invalid filter type is rejected" {
+    let raw: [u8; 4] = [7, 1, 2, 3]
+    let bytes = test_build_png(1, 1, 8, 2, 0, [], raw)
+    let r = try { test_decode_first_frame(bytes.view_of(), Transformations.default())? }
+    assert r is .Err(.Format(_))
+
+    // Decompressed payload longer than the planned frame size is stopped by zlib_decompress cap.
+    let over_raw: [u8; 5] = [0, 1, 2, 3, 4]
+    let over_bytes = test_build_png(1, 1, 8, 2, 0, [], over_raw)
+    let r_over = try { test_decode_first_frame(over_bytes.view_of(), Transformations.default())? }
+    assert r_over is .Err(.Deflate(.OutputTooLarge))
+}
+
+test "limits bound decompressed size, plte, trns, and default is unset" {
+    assert Limits.default().bytes == std.u64.MAX
+
+    let pixels = Vec.filled(340, 1u8)
+    let bytes = test_encode(17, 5, .Rgba, .Eight, pixels.view_of())?
+    let dec = Decoder.new(bytes.view_of())
+    Decoder.set_limits(mut dec, Limits { bytes: 8 })
+    let reader = Decoder.read_info(move dec)?
+    let .Some(sz) = Reader.output_buffer_size(reader) else {
+        assert false
+        return
+    }
+    let buf = Vec.filled(sz, 0u8)
+    let r1 = try { Reader.next_frame(mut reader, mut buf.view_of_mut())? }
+    assert r1 is .Err(.LimitsExceeded)
+
+    // PLTE exceeding Limits is rejected before allocation.
+    let palette: [u8; 9] = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let raw_p: [u8; 4] = [0, 0, 1, 2]
+    let pal_png = test_build_png(3, 1, 8, 3, 0, [test_chunk(KIND_PLTE, palette)], raw_p)
+    let r_p = try {
+        let dp = Decoder.new(pal_png.view_of())
+        Decoder.set_limits(mut dp, Limits { bytes: 4 })
+        Decoder.read_info(move dp)?
+    }
+    assert r_p is .Err(.LimitsExceeded)
+
+    // tRNS exceeding Limits is rejected before allocation.
+    let trns_d: [u8; 6] = [0, 1, 0, 2, 0, 3]
+    let raw_r: [u8; 4] = [0, 1, 2, 3]
+    let trns_png = test_build_png(1, 1, 8, 2, 0, [test_chunk(KIND_TRNS, trns_d)], raw_r)
+    let r_t = try {
+        let dt = Decoder.new(trns_png.view_of())
+        Decoder.set_limits(mut dt, Limits { bytes: 3 })
+        Decoder.read_info(move dt)?
+    }
+    assert r_t is .Err(.LimitsExceeded)
+}
+
+test "oversized trns and claimed bomb chunk length rejected before reading" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    let ihdr = test_ihdr(2, 1, 8, 0, 0)
+    out.push_bytes(ihdr.view_of())
+    out.push_u32_be(0x7FFF_FFFFu32)
+    out.push_bytes(KIND_TRNS)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = try { Decoder.read_info(Decoder.new(bytes.view_of()))? }
+    assert r is .Err(.Format(_))
+
+    // Claimed IDAT length exceeding file size fails cleanly without allocating 2 GiB.
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_bytes(SIGNATURE)
+    bomb.push_bytes(ihdr.view_of())
+    bomb.push_u32_be(0x7FFF_FFFFu32)
+    bomb.push_bytes(KIND_IDAT)
+    let bvec = std.bytes.Bytes.into_vec(move bomb)
+    let br = Decoder.read_info(Decoder.new(bvec.view_of()))?
+    let bbuf: [u8; 2] = [0, 0]
+    let rr = try { Reader.next_frame(mut br, mut bbuf)? }
+    assert rr is .Err(.UnexpectedEof)
+
+    // Overflowing dimensions (u32::MAX x u32::MAX) fail cleanly during plan_frame.
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes(SIGNATURE)
+    let huge_ihdr = test_ihdr(std.u32.MAX, std.u32.MAX, 8, 6, 0)
+    huge.push_bytes(huge_ihdr.view_of())
+    let empty_idat = test_chunk(KIND_IDAT, b"")
+    huge.push_bytes(empty_idat.view_of())
+    let hvec = std.bytes.Bytes.into_vec(move huge)
+    let hr = Decoder.read_info(Decoder.new(hvec.view_of()))?
+    assert Reader.output_buffer_size(hr).is_none()
+    let hbuf: [u8; 4] = [0; 4]
+    let hres = try { Reader.next_frame(mut hr, mut hbuf)? }
+    assert hres is .Err(.LimitsExceeded)
+}
+
+test "invalid colour depth, missing palette, and unsupported interlace are rejected" {
+    let bad_cd = test_build_png(1, 1, 4, 2, 0, [], [0u8, 0u8])
+    let r1 = try { Decoder.read_info(Decoder.new(bad_cd.view_of()))? }
+    assert r1 is .Err(.Format(_))
+
+    let no_pal = test_build_png(1, 1, 8, 3, 0, [], [0u8, 0u8])
+    let r2 = try { Decoder.read_info(Decoder.new(no_pal.view_of()))? }
+    assert r2 is .Err(.Format(_))
+
+    let bad_il = test_build_png(1, 1, 8, 0, 2, [], [0u8, 0u8])
+    let r3 = try { Decoder.read_info(Decoder.new(bad_il.view_of()))? }
+    assert r3 is .Err(.Format(_))
+
+    let bad_sig: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let r4 = try { Decoder.read_info(Decoder.new(bad_sig))? }
+    assert r4 is .Err(.Format(_))
+
+    let short_sig: [u8; 4] = [0x89, 0x50, 0x4E, 0x47]
+    let r5 = try { Decoder.read_info(Decoder.new(short_sig))? }
+    assert r5 is .Err(.UnexpectedEof)
+}
+
+test "finish consumes trailing chunks checks crc and rejects truncation" {
+    let pixels = Vec.filled(12, 5u8)
+    let bytes = test_encode(2, 2, .Rgb, .Eight, pixels.view_of())?
+    let reader = Decoder.read_info(Decoder.new(bytes.view_of()))?
+    let buf = Vec.filled(12, 0u8)
+    let _f1 = Reader.next_frame(mut reader, mut buf.view_of_mut())?
+    Reader.finish(mut reader)?
+
+    let corrupt = bytes.clone()
+    let .Some(crc_pos) = test_crc_offset(corrupt.view_of(), KIND_IEND) else {
+        assert false
+        return
+    }
+    corrupt[crc_pos] = corrupt[crc_pos] ^ 0xFF
+    let r_bad = Decoder.read_info(Decoder.new(corrupt.view_of()))?
+    let _f2 = Reader.next_frame(mut r_bad, mut buf.view_of_mut())?
+    let err_crc = try { Reader.finish(mut r_bad)? }
+    assert err_crc is .Err(.CrcMismatch { .. })
+
+    let .Some(iend_pos) = test_chunk_offset(bytes.view_of(), KIND_IEND) else {
+        assert false
+        return
+    }
+    let truncated = bytes.view_of()[0..iend_pos]
+    let r_trunc = Decoder.read_info(Decoder.new(truncated))?
+    let err_trunc = try { Reader.finish(mut r_trunc)? }
+    assert err_trunc is .Err(.UnexpectedEof)
+}
+
+test "decode options are accepted and error show messages are informative" {
+    let px: [u8; 3] = [1, 2, 3]
+    let bytes = test_encode(1, 1, .Rgb, .Eight, px)?
+    let opts = DecodeOptions.default()
+    DecodeOptions.set_skip_ancillary_crc_failures(mut opts, false)
+    let (decoded, _w, _h) = test_decode_first_frame_with(bytes.view_of(), Transformations.default(), opts)?
+    assert_bytes_eq(decoded.view_of(), px)
+
+    assert std.text.show(DecodingError.LimitsExceeded).contains("memory limit")
+    assert std.text.show(DecodingError.CrcMismatch { chunk: KIND_IHDR }).contains("IHDR")
+    assert std.text.show(EncodingError.Format("bad")).contains("bad")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_filter_unfilter_zero_alloc(
+    kind: u8,
+    row: [u8],
+    prev: [u8],
+    bpp: u64,
+    mut scratch: [u8],
+) -> () fails { DecodingError, EncodingError } {
+    filter_row(kind, row, prev, bpp, mut scratch)?
+    unfilter_row(kind, mut scratch, prev, bpp)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_entropy_zero_alloc(row: [u8], mut hist: [u64]) -> u64 {
+    entropy_cost_q12(row, mut hist)
+}
+
+test "filter unfilter and fixed point entropy run with zero heap allocations" {
+    let row: [u8; 24] = [
+        10, 20, 30, 40, 12, 25, 31, 45,
+        255, 0, 128, 64, 1, 254, 127, 65,
+        100, 100, 100, 100, 101, 99, 102, 98,
+    ]
+    let prev: [u8; 24] = [
+        9, 19, 29, 39, 15, 22, 33, 44,
+        0, 255, 127, 63, 254, 1, 128, 64,
+        100, 100, 100, 100, 100, 100, 100, 100,
+    ]
+    let scratch = Vec.filled(24, 0u8)
+    let hist = Vec.filled(256, 0u64)
+    for fi in 0u64..5 {
+        run_filter_unfilter_zero_alloc(FILTERS[fi], row, prev, 4, mut scratch.view_of_mut())?
+        assert_bytes_eq(scratch.view_of(), row)
+    }
+    let uniform = Vec.filled(24, 42u8)
+    assert run_entropy_zero_alloc(uniform.view_of(), mut hist.view_of_mut()) == 0
+    let varied_cost = run_entropy_zero_alloc(row, mut hist.view_of_mut())
+    assert varied_cost > 0
+}
+
+test "filter_row validates preconditions without trapping" {
+    let row: [u8; 4] = [1, 2, 3, 4]
+    let prev_ok: [u8; 4] = [0, 0, 0, 0]
+    let prev_short: [u8; 3] = [0, 0, 0]
+    let out_ok: [u8; 4] = [0, 0, 0, 0]
+    let out_short: [u8; 3] = [0, 0, 0]
+    let r1 = try { filter_row(FILTER_SUB, row, prev_short, 1, mut out_ok)? }
+    assert r1 is .Err(.Format(_))
+    let r2 = try { filter_row(FILTER_SUB, row, prev_ok, 1, mut out_short)? }
+    assert r2 is .Err(.Format(_))
+    let r3 = try { filter_row(FILTER_SUB, row, prev_ok, 0, mut out_ok)? }
+    assert r3 is .Err(.Format(_))
+}
+
+test "paeth tie breaking follows RFC 2083 left then above then upper left" {
+    // All equal -> left.
+    assert paeth(10, 10, 10) == 10
+    // p = 10 + 20 - 15 = 15: dl=5, da=5, dul=0 -> upper_left.
+    assert paeth(10, 20, 15) == 15
+    // p = 10 + 20 - 30 = 0: dl=10, da=20, dul=30 -> left.
+    assert paeth(10, 20, 30) == 10
+    // Tie between left and above: p = 10 + 20 - 15 is not a tie; use l=10, a=30, ul=20 -> p=20: dl=10, da=10, dul=0 -> ul.
+    // Tie between left and above strictly less than dul: l=0, a=2, ul=2 -> p=0, dl=0.
+    // Use l=10, a=20, ul=0 -> p=30: dl=20, da=10, dul=30 -> above.
+    assert paeth(10, 20, 0) == 20
+    // Exact tie dl == da < dul: l=10, a=20, ul=25 -> p=5: dl=5, da=15, dul=20 -> left.
+    assert paeth(10, 20, 25) == 10
+    // Tie da == dul < dl: l=0, a=20, ul=10 -> p=10: dl=10, da=10, dul=0 -> ul.
+    assert paeth(0, 20, 10) == 10
+    // Tie dl == da == 0? l=a=ul -> left.
+    // Verify tie dl == da < dul with algebraic construction: l=0, a=10, ul=10 -> p=0;
+    // actual dl==da<dul occurs when p=(l+a)/2 and ul is farther: l+a-ul=(l+a)/2 => ul=(l+a)/2, so dul=0 always!
+    // Hence RFC tie cases with 2-way ties are:
+    // - dl == dul < da: l=10, a=0, ul=20 -> p=-10 (dl=20, da=10, dul=30) -> above.
+    // - l=10, a=30, ul=0 -> p=40 (dl=30, da=10, dul=40) -> above.
+    // - l=10, a=10, ul=0 -> p=20 (dl=10, da=10, dul=20) -> dl==da<dul -> left!
+    assert paeth(10, 10, 0) == 10
+    assert paeth(10, 10, 20) == 10
+    // da == dul < dl: l=0, a=10, ul=10 -> p=0 (dl=0, da=10, dul=10) -> left.
+    assert paeth(0, 10, 10) == 0
+    // l=20, a=10, ul=10 -> p=20 (dl=0, da=10, dul=10) -> left.
+    assert paeth(20, 10, 10) == 20
+}
+
+test "full 25 pair valid_color_depth matrix matches RFC 2083 table 11.1" {
+    let colors: [ColorType; 5] = [.Grayscale, .Rgb, .Indexed, .GrayscaleAlpha, .Rgba]
+    let depths: [BitDepth; 5] = [.One, .Two, .Four, .Eight, .Sixteen]
+    let expected: [bool; 25] = [
+        // Grayscale: 1, 2, 4, 8, 16
+        true, true, true, true, true,
+        // Rgb: 8, 16
+        false, false, false, true, true,
+        // Indexed: 1, 2, 4, 8
+        true, true, true, true, false,
+        // GrayscaleAlpha: 8, 16
+        false, false, false, true, true,
+        // Rgba: 8, 16
+        false, false, false, true, true,
+    ]
+    for ci in 0u64..5 {
+        for di in 0u64..5 {
+            assert valid_color_depth(colors[ci], depths[di]) == expected[ci * 5 + di]
+        }
+    }
+}
+
+priv fn test_adam7_subbyte_raw(width: u32, height: u32, depth: BitDepth, pixels: [u8]) -> Vec<u8> {
+    let bits = depth.bits()
+    let xs: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let ys: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let xsteps: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let ysteps: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = std.bytes.Bytes.new()
+    for p in 0u64..7 {
+        let x0 = xs[p]
+        let y0 = ys[p]
+        let xstep = xsteps[p]
+        let ystep = ysteps[p]
+        let pw: u64 = if w <= x0 { 0 } else { ((w - x0 - 1) / xstep) + 1 }
+        let ph: u64 = if h <= y0 { 0 } else { ((h - y0 - 1) / ystep) + 1 }
+        if pw == 0 || ph == 0 {
+            continue
+        }
+        let pr = (pw * bits + 7) / 8
+        for pass_row in 0u64..ph {
+            let y = y0 + pass_row * ystep
+            out.push_byte(0u8)
+            let row_buf = Vec.filled(pr, 0u8)
+            for pass_col in 0u64..pw {
+                let x = x0 + pass_col * xstep
+                let val = pixels[y * w + x]
+                let bit = pass_col * bits
+                let byte_idx = bit / 8
+                let shift = (8u64 - bits - (bit % 8)).to_u8()
+                row_buf[byte_idx] = row_buf[byte_idx] | (val << shift)
+            }
+            out.push_bytes(row_buf.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "tiny adam7 subbyte and 16bit trns decode pixel exact" {
+    let dims: [(u32, u32); 4] = [(1, 1), (2, 2), (3, 5), (7, 7)]
+    for di in 0u64..4 {
+        let (w, h) = dims[di]
+        let image = test_pattern(w, h, 3)
+        let raw = test_adam7_raw(w, h, 3, image.view_of())
+        let bytes = test_build_png(w, h, 8, 2, 1, [], raw.view_of())
+        let (decoded, dw, dh) = test_decode_first_frame(bytes.view_of(), Transformations.default())?
+        assert dw == w && dh == h
+        assert_bytes_eq(decoded.view_of(), image.view_of())
+    }
+
+    // Sub-byte 1-bit, 2-bit, 4-bit Adam7 (7x5).
+    let depths: [BitDepth; 3] = [.One, .Two, .Four]
+    let mods: [u64; 3] = [2, 4, 16]
+    let scales: [u8; 3] = [255, 85, 17]
+    for idx in 0u64..3 {
+        let w: u32 = 7
+        let h: u32 = 5
+        let n = w.to_u64() * h.to_u64()
+        let src = Vec.with_capacity(n)
+        let want = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let v = ((i * 5 + 1) % mods[idx]).to_u8()
+            src.push(v)
+            want.push(std.u8.saturating_mul(v, scales[idx]))
+        }
+        let raw = test_adam7_subbyte_raw(w, h, depths[idx], src.view_of())
+        let bytes = test_build_png(w, h, depths[idx].code(), 0, 1, [], raw.view_of())
+        let (decoded, _dw, _dh) = test_decode_first_frame(bytes.view_of(), TRANSFORM_EXPAND)?
+        assert_bytes_eq(decoded.view_of(), want.view_of())
+    }
+
+    // 16-bit Grayscale + tRNS over Adam7 (3x3).
+    let g16_pixels = std.bytes.Bytes.with_capacity(18)
+    let g16_want = std.bytes.Bytes.with_capacity(36)
+    for i in 0u16..9 {
+        let v: u16 = if i == 4 { 0x1234u16 } else if i == 5 { 0x1235u16 } else { 0x2000u16 + i }
+        g16_pixels.push_u16_be(v)
+        g16_want.push_u16_be(v)
+        let a: u16 = if v == 0x1234u16 { 0x0000u16 } else { 0xFFFFu16 }
+        g16_want.push_u16_be(a)
+    }
+    let trns_g16: [u8; 2] = [0x12, 0x34]
+    let raw_g16 = test_adam7_raw(3, 3, 2, g16_pixels.view_of())
+    let png_g16 = test_build_png(3, 3, 16, 0, 1, [test_chunk(KIND_TRNS, trns_g16)], raw_g16.view_of())
+    let (dec_g16, _w16, _h16) = test_decode_first_frame(png_g16.view_of(), TRANSFORM_EXPAND)?
+    assert_bytes_eq(dec_g16.view_of(), g16_want.view_of())
+}
