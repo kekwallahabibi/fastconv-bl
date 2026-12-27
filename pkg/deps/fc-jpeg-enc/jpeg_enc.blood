@@ -1,0 +1,306 @@
+namespace fc.jpeg_enc
+
+/// Pure-Blood baseline JPEG (`ITU-T T.81 SOF0`, 8-bit) encoder configuration.
+///
+/// Immutable builder-style value (`Copy <= 64 B`). Defaults match the reference
+/// encoder: `4:2:0` below quality 90 and `4:4:4` at quality 90+, `Nearest`
+/// chroma downsampling, standard Annex K Huffman tables, no restart markers,
+/// `MAX_OUTPUT_BYTES`, and `MAX_MEMORY_BYTES`.
+@derive(Copy, Eq)
+pub struct JpegEncoder {
+    priv quality: u8
+    priv sampling_factor: Option<SamplingFactor>
+    priv chroma_method: ChromaSubsamplingMethod
+    priv optimized_huffman: bool
+    priv restart_interval: u16
+    priv max_output_bytes: u64
+    priv max_memory_bytes: u64
+}
+
+/// Create a baseline JPEG encoder at `quality` (clamped to `1..=100`).
+pub fn JpegEncoder.new(quality: u8) -> JpegEncoder {
+    JpegEncoder {
+        quality: clamp_quality(quality),
+        sampling_factor: .None,
+        chroma_method: .Nearest,
+        optimized_huffman: false,
+        restart_interval: 0,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_memory_bytes: MAX_MEMORY_BYTES,
+    }
+}
+
+/// Override the chroma sampling factor.
+///
+/// `Luma` and `Cmyk` stay `1x1`; `Ycck` applies the override to `Y` and `K`
+/// while keeping `Cb` and `Cr` at `1x1`.
+pub fn JpegEncoder.set_sampling_factor(enc: JpegEncoder, factor: SamplingFactor) -> JpegEncoder {
+    JpegEncoder { sampling_factor: .Some(factor), ..enc }
+}
+
+/// Select the chroma downsampling filter (default `Nearest`).
+pub fn JpegEncoder.set_chroma_subsampling_method(
+    enc: JpegEncoder,
+    method: ChromaSubsamplingMethod,
+) -> JpegEncoder {
+    JpegEncoder { chroma_method: method, ..enc }
+}
+
+/// Enable or disable two-pass optimized Huffman tables (default `false`).
+pub fn JpegEncoder.set_optimized_huffman_tables(enc: JpegEncoder, on: bool) -> JpegEncoder {
+    JpegEncoder { optimized_huffman: on, ..enc }
+}
+
+/// Set the restart interval in MCUs (`0` disables `DRI` and `RST0..RST7`).
+pub fn JpegEncoder.set_restart_interval(enc: JpegEncoder, mcus: u16) -> JpegEncoder {
+    JpegEncoder { restart_interval: mcus, ..enc }
+}
+
+/// Set the hard cap on encoded output bytes (default `MAX_OUTPUT_BYTES`).
+pub fn JpegEncoder.set_max_output_bytes(enc: JpegEncoder, limit: u64) -> JpegEncoder {
+    JpegEncoder { max_output_bytes: limit, ..enc }
+}
+
+/// Set the unified peak working-set cap in bytes (default `MAX_MEMORY_BYTES`).
+pub fn JpegEncoder.set_max_memory_bytes(enc: JpegEncoder, limit: u64) -> JpegEncoder {
+    JpegEncoder { max_memory_bytes: limit, ..enc }
+}
+
+priv fn validate_interleaved_input(
+    data_len: u64,
+    width: u16,
+    height: u16,
+    color: ColorType,
+) -> ScanKind fails { Error } {
+    let bpp = color_bpp(color)
+    let pixels = validate_dims_and_pixels(width, height, bpp)?
+    let expected = checked_dim_mul(pixels, bpp) catch { _ => fail .InvalidBufferLength }
+    if data_len != expected {
+        fail .InvalidBufferLength
+    }
+    match color {
+        .Luma => .Luma,
+        .Rgb | .Rgba => .Ycbcr,
+        .Cmyk => .Cmyk,
+        .CmykAsYcck => .Ycck,
+    }
+}
+
+priv fn prepare_interleaved(
+    enc: JpegEncoder,
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+) -> Prepared fails { Error } {
+    let _ = validate_interleaved_input(data.len(), width, height, color)?
+    let (planes, kind) = planes_from_interleaved(data, width, height, color, enc.max_memory_bytes)?
+    prepare_frame(enc, move planes, width, height, kind)?
+}
+
+priv fn prepare_image_buffer(enc: JpegEncoder, move image: ImageBuffer) -> Prepared fails { Error } {
+    let kind = scan_kind_from_jpeg_color(image.color)
+    let ncomp = scan_components(kind)
+    let pixels = validate_dims_and_pixels(image.width, image.height, ncomp)?
+    if image.p0.len() != pixels { fail .InvalidBufferLength }
+    if ncomp > 1 && image.p1.len() != pixels { fail .InvalidBufferLength }
+    if ncomp > 2 && image.p2.len() != pixels { fail .InvalidBufferLength }
+    if ncomp > 3 && image.p3.len() != pixels { fail .InvalidBufferLength }
+
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    let p0 = move image.p0
+    let p1: Vec<u8> = if ncomp > 1 { move image.p1 } else { [] }
+    let p2: Vec<u8> = if ncomp > 2 { move image.p2 } else { [] }
+    let p3: Vec<u8> = if ncomp > 3 { move image.p3 } else { [] }
+    let planes = PlaneSet {
+        p0,
+        p1,
+        p2,
+        p3,
+        w: [w, if ncomp > 1 { w } else { 0 }, if ncomp > 2 { w } else { 0 }, if ncomp > 3 { w } else { 0 }],
+        h: [h, if ncomp > 1 { h } else { 0 }, if ncomp > 2 { h } else { 0 }, if ncomp > 3 { h } else { 0 }],
+        count: ncomp,
+    }
+    check_memory_budget(plane_set_total_cap(planes), enc.max_memory_bytes)?
+    prepare_frame(enc, move planes, image.width, image.height, kind)?
+}
+
+/// Predict `Vec` capacity after calling `reserve(want - cur_len)`, matching
+/// geometric doubling when growing past current capacity.
+priv fn predict_vec_reserve_cap(cur_cap: u64, want: u64) -> u64 fails { Error } {
+    if want <= cur_cap {
+        return cur_cap
+    }
+    let doubled = if cur_cap == 0 {
+        if want < 64 { 64 } else { want }
+    } else if cur_cap > MAX_SIGNED_LEN / 2 {
+        want
+    } else {
+        cur_cap * 2
+    }
+    let pred = if doubled > want { doubled } else { want }
+    if pred > MAX_SIGNED_LEN {
+        fail .MemoryLimitExceeded
+    }
+    pred
+}
+
+/// Reserve and append one row into `target`, charging old and predicted
+/// replacement capacities together whenever `Vec.reserve` will reallocate.
+priv fn reserve_plane_row(
+    mut target: Vec<u8>,
+    src: [u8],
+    all_planes_cap: u64,
+    staging_cap: u64,
+    max_memory: u64,
+) fails { Error } {
+    let row_len = src.len()
+    let cur_cap = target.cap()
+    let pred_cap = predict_vec_reserve_cap(cur_cap, checked_add_u64(target.len(), row_len)?)?
+    let live = checked_add_u64(all_planes_cap, staging_cap)?
+    if pred_cap > cur_cap {
+        check_memory_budget(checked_add_u64(live, pred_cap)?, max_memory)?
+    } else {
+        check_memory_budget(live, max_memory)?
+    }
+    target.reserve(row_len)
+    for x in 0..row_len {
+        target.push(src[x])
+    }
+}
+
+/// Collect planar rows via callback, reserving per delivered row rather than
+/// upfront from declared dimensions so short/lying sources cannot force huge
+/// pre-allocations.
+priv fn collect_planar_rows(
+    width: u16,
+    height: u16,
+    color: JpegColorType,
+    max_memory: u64,
+    fill_row: |u16, mut RowBuffers| -> (),
+) -> (PlaneSet, ScanKind) fails { Error } {
+    let kind = scan_kind_from_jpeg_color(color)
+    let ncomp = scan_components(kind)
+    let _ = validate_dims_and_pixels(width, height, ncomp)?
+
+    let row_len = width.to_u64()
+    let h = height.to_u64()
+    let planes = plane_set_new(ncomp)
+    let rows = RowBuffers.new()
+
+    for y in 0..h {
+        clear_row_buffers(mut rows)
+        fill_row(y.to_u16(), mut rows)
+
+        let staging_cap = checked_add_u64(
+            checked_add_u64(rows.p0.cap(), rows.p1.cap())?,
+            checked_add_u64(rows.p2.cap(), rows.p3.cap())?,
+        )?
+        // Charge row staging before length checks so oversized callback buffers fail MemoryLimitExceeded.
+        check_memory_budget(checked_add_u64(plane_set_total_cap(planes), staging_cap)?, max_memory)?
+
+        if rows.p0.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 1 && rows.p1.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 2 && rows.p2.len() != row_len { fail .InvalidBufferLength }
+        if ncomp > 3 && rows.p3.len() != row_len { fail .InvalidBufferLength }
+
+        let live0 = plane_set_total_cap(planes)
+        reserve_plane_row(mut planes.p0, rows.p0.view_of(), live0, staging_cap, max_memory)?
+        if ncomp > 1 {
+            let live1 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p1, rows.p1.view_of(), live1, staging_cap, max_memory)?
+        }
+        if ncomp > 2 {
+            let live2 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p2, rows.p2.view_of(), live2, staging_cap, max_memory)?
+        }
+        if ncomp > 3 {
+            let live3 = plane_set_total_cap(planes)
+            reserve_plane_row(mut planes.p3, rows.p3.view_of(), live3, staging_cap, max_memory)?
+        }
+        // Defense-in-depth after `reserve` in case allocator class rounding exceeded prediction.
+        check_memory_budget(checked_add_u64(plane_set_total_cap(planes), staging_cap)?, max_memory)?
+    }
+
+    for i in 0..ncomp {
+        planes.w[i] = row_len
+        planes.h[i] = h
+    }
+    (planes, kind)
+}
+
+/// Encode interleaved pixel data into a freshly allocated bounded `Vec<u8>`.
+pub fn JpegEncoder.encode(
+    enc: JpegEncoder,
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+) -> Vec<u8> fails { Error } {
+    let prep = prepare_interleaved(enc, data, width, height, color)?
+    encode_prepared_owned(enc, prep)?
+}
+
+/// Encode interleaved pixel data directly into caller-provided `dst`.
+///
+/// Returns the exact number of bytes written. Fails with `OutputTooSmall` or
+/// `OutputLimitExceeded` without emitting a truncated result.
+pub fn JpegEncoder.encode_into(
+    enc: JpegEncoder,
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+    mut dst: [u8],
+) -> u64 fails { Error } {
+    let prep = prepare_interleaved(enc, data, width, height, color)?
+    encode_prepared_into(enc, prep, mut dst)?
+}
+
+/// Encode a full-resolution planar `ImageBuffer` into a bounded `Vec<u8>`.
+pub fn JpegEncoder.encode_image(enc: JpegEncoder, move image: ImageBuffer) -> Vec<u8> fails { Error } {
+    let prep = prepare_image_buffer(enc, move image)?
+    encode_prepared_owned(enc, prep)?
+}
+
+/// Encode a full-resolution planar `ImageBuffer` directly into `dst`.
+pub fn JpegEncoder.encode_image_into(
+    enc: JpegEncoder,
+    move image: ImageBuffer,
+    mut dst: [u8],
+) -> u64 fails { Error } {
+    let prep = prepare_image_buffer(enc, move image)?
+    encode_prepared_into(enc, prep, mut dst)?
+}
+
+/// Encode a row-by-row planar source into a freshly allocated bounded `Vec<u8>`.
+///
+/// Calls `fill_row(y, mut rows)` for `y` in `0..height` and reserves storage
+/// per delivered row so sources that lie about their height cannot force large
+/// upfront allocations.
+pub fn JpegEncoder.encode_planar(
+    enc: JpegEncoder,
+    width: u16,
+    height: u16,
+    color: JpegColorType,
+    fill_row: |u16, mut RowBuffers| -> (),
+) -> Vec<u8> fails { Error } {
+    let (planes, kind) = collect_planar_rows(width, height, color, enc.max_memory_bytes, fill_row)?
+    let prep = prepare_frame(enc, move planes, width, height, kind)?
+    encode_prepared_owned(enc, prep)?
+}
+
+/// Encode a row-by-row planar source directly into caller-provided `dst`.
+pub fn JpegEncoder.encode_planar_into(
+    enc: JpegEncoder,
+    width: u16,
+    height: u16,
+    color: JpegColorType,
+    mut dst: [u8],
+    fill_row: |u16, mut RowBuffers| -> (),
+) -> u64 fails { Error } {
+    let (planes, kind) = collect_planar_rows(width, height, color, enc.max_memory_bytes, fill_row)?
+    let prep = prepare_frame(enc, move planes, width, height, kind)?
+    encode_prepared_into(enc, prep, mut dst)?
+}

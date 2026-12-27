@@ -1,0 +1,231 @@
+namespace fc.jpeg_enc
+
+// Integer Loeffler-style 1D/2D forward DCT and fixed-point quantization.
+//
+// Zero floating point and zero heap allocations anywhere in this module; all
+// arithmetic runs under Blood's default `@overflow(trap)` with wide margin.
+
+priv const FIX_SHIFT: i64 = 14
+priv const FIX_ROUND: i64 = 8192
+priv const FIX_INV_SQRT2: i64 = 11585
+priv const COS_PI_8: i64 = 15137
+priv const SIN_PI_8: i64 = 6270
+priv const COS_PI_16: i64 = 16069
+priv const SIN_PI_16: i64 = 3196
+priv const COS_3PI_16: i64 = 13623
+priv const SIN_3PI_16: i64 = 9102
+
+/// Scale carried through both DCT passes (first pass pre-scales by this).
+priv const PASS_SCALE: i64 = 128
+
+/// Quantization factors approximating `Cu * Cv / 4 * 16384`.
+priv const QUANT_FACTOR_DC: i64 = 2048
+priv const QUANT_FACTOR_EDGE: i64 = 2896
+priv const QUANT_FACTOR_AC: i64 = 4096
+
+/// Sign-symmetric rounding right shift by 14 bits.
+priv fn shr14_round(value: i64) -> i64 {
+    if value >= 0 {
+        (value + FIX_ROUND) >> FIX_SHIFT
+    } else {
+        -(((-value) + FIX_ROUND) >> FIX_SHIFT)
+    }
+}
+
+priv fn rot2(a: i64, ca: i64, b: i64, cb: i64) -> i64 {
+    shr14_round(a * ca + b * cb)
+}
+
+priv fn mul_fixed(value: i64, coeff: i64) -> i64 {
+    shr14_round(value * coeff)
+}
+
+/// One-dimensional integer Loeffler-style FDCT (unnormalized DCT-II).
+///
+/// Even frequencies come from symmetric sums (`s`); odd frequencies are a
+/// 4-point DCT-IV over differences (`d`) using `pi/16` and `3pi/16` rotations.
+priv fn fdct_1d(x: [i64; 8]) -> [i64; 8] {
+    let s0 = x[0] + x[7]
+    let s1 = x[1] + x[6]
+    let s2 = x[2] + x[5]
+    let s3 = x[3] + x[4]
+    let d0 = x[0] - x[7]
+    let d1 = x[1] - x[6]
+    let d2 = x[2] - x[5]
+    let d3 = x[3] - x[4]
+
+    let p0 = s0 + s3
+    let p1 = s1 + s2
+    let q0 = s0 - s3
+    let q1 = s1 - s2
+    let f0 = p0 + p1
+    let f2 = rot2(q0, COS_PI_8, q1, SIN_PI_8)
+    let f4 = mul_fixed(p0 - p1, FIX_INV_SQRT2)
+    let f6 = rot2(q0, SIN_PI_8, q1, -COS_PI_8)
+
+    let a0 = rot2(d0, COS_PI_16, d3, SIN_PI_16)
+    let a1 = rot2(d0, SIN_PI_16, d3, -COS_PI_16)
+    let b0 = rot2(d1, COS_3PI_16, d2, SIN_3PI_16)
+    let b1 = rot2(d1, SIN_3PI_16, d2, -COS_3PI_16)
+    let f1 = a0 + b0
+    let f3 = mul_fixed(a0 + a1 - b0 + b1, FIX_INV_SQRT2)
+    let f5 = mul_fixed(a0 - a1 - b0 - b1, FIX_INV_SQRT2)
+    let f7 = a1 - b1
+
+    [f0, f1, f2, f3, f4, f5, f6, f7]
+}
+
+/// IJG quality-scaled 8-bit quantization table (`quality` clamped to `1..=100`).
+priv fn scaled_quant_table(base: [u8; 64], quality: u8) -> [u8; 64] {
+    let q = clamp_quality(quality).to_u32()
+    let scale: u32 = if q < 50 { 5000 / q } else { 200 - 2 * q }
+    let table: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        let scaled = (base[i].to_u32() * scale + 50) / 100
+        table[i] = if scaled < 1 {
+            1
+        } else if scaled > 255 {
+            255
+        } else {
+            scaled.to_u8()
+        }
+    }
+    table
+}
+
+/// Precompute `ceil(2^32 / q)` for all 64 quantizer entries (`q` in `1..=255`).
+///
+/// After the `2^21` denominator shift the numerator magnitude is far below
+/// `2^15`, so `(shifted * recip) >> 32 == shifted / q` bit-exactly for every
+/// `q in 1..=255` under `@overflow(trap)` (`shifted * recip < 2^48 << u64.MAX`).
+priv fn build_quant_recip(quant: [u8; 64]) -> [u64; 64] {
+    let two32: u64 = 1 << 32
+    let recip: [u64; 64] = [0; 64]
+    for i in 0..64 {
+        let q = quant[i].to_u64()
+        let divisor = if q == 0 { 1 } else { q }
+        recip[i] = div_ceil_u64(two32, divisor)
+    }
+    recip
+}
+
+/// Clamp quantized coefficient into baseline 11-bit category range:
+/// DC in `-1024..=1023`, AC in `-1023..=1023`.
+priv fn clamp_coeff(value: i64, index: u64) -> i16 {
+    let low: i64 = if index == 0 { -1024 } else { -1023 }
+    let high: i64 = 1023
+    if value < low {
+        low.to_i16()
+    } else if value > high {
+        high.to_i16()
+    } else {
+        value.to_i16()
+    }
+}
+
+/// Forward-DCT, quantize, and zigzag-order one 8x8 block using precomputed reciprocals.
+///
+/// Right and bottom edge partial blocks replicate the last valid sample.
+priv fn quantize_block_with_recip(
+    plane: [u8],
+    plane_w: u64,
+    plane_h: u64,
+    block_x: u64,
+    block_y: u64,
+    quant: [u8; 64],
+    recip: [u64; 64],
+) -> [i16; 64] {
+    let x0 = block_x * 8
+    let y0 = block_y * 8
+    let interior = x0 + 8 <= plane_w && y0 + 8 <= plane_h
+    let max_x = plane_w - 1
+    let max_y = plane_h - 1
+    let temp: [i64; 64] = [0; 64]
+
+    for row in 0..8 {
+        let sy = if interior { y0 + row } else { min_u64(y0 + row, max_y) }
+        let base = sy * plane_w
+        let input: [i64; 8] = [0; 8]
+        if interior {
+            for col in 0..8 {
+                input[col] = (plane[base + x0 + col].to_i64() - 128) * PASS_SCALE
+            }
+        } else {
+            for col in 0..8 {
+                let sx = min_u64(x0 + col, max_x)
+                input[col] = (plane[base + sx].to_i64() - 128) * PASS_SCALE
+            }
+        }
+        let out = fdct_1d(input)
+        let row_off = row * 8
+        for freq in 0..8 {
+            temp[row_off + freq] = out[freq]
+        }
+    }
+
+    let raster: [i16; 64] = [0; 64]
+    for col in 0..8 {
+        let input: [i64; 8] = [0; 8]
+        for row in 0..8 {
+            input[row] = temp[row * 8 + col]
+        }
+        let out = fdct_1d(input)
+        for v_freq in 0..8 {
+            let factor: i64 = if col == 0 && v_freq == 0 {
+                QUANT_FACTOR_DC
+            } else if col == 0 || v_freq == 0 {
+                QUANT_FACTOR_EDGE
+            } else {
+                QUANT_FACTOR_AC
+            }
+            let idx = v_freq * 8 + col
+            let q = quant[idx].to_u64()
+            let numerator = out[v_freq] * factor
+            let magnitude = numerator.unsigned_abs()
+            let half = q << 20
+            let shifted = (magnitude + half) >> 21
+            let quotient = (shifted * recip[idx]) >> 32
+            let rounded = quotient.to_i64()
+            let signed_val = if numerator < 0 { -rounded } else { rounded }
+            raster[idx] = clamp_coeff(signed_val, idx)
+        }
+    }
+
+    let zigzag: [i16; 64] = [0; 64]
+    for pos in 0..64 {
+        zigzag[pos] = raster[ZIGZAG[pos]]
+    }
+    zigzag
+}
+
+/// Forward-DCT, quantize, and zigzag-order one 8x8 block (zero heap allocations).
+priv fn quantize_block(
+    plane: [u8],
+    plane_w: u64,
+    plane_h: u64,
+    block_x: u64,
+    block_y: u64,
+    quant: [u8; 64],
+) -> [i16; 64] {
+    let recip = build_quant_recip(quant)
+    quantize_block_with_recip(plane, plane_w, plane_h, block_x, block_y, quant, recip)
+}
+
+/// JPEG magnitude category (bit width of `|value|`; `0` for `value == 0`).
+priv fn category(value: i32) -> u8 {
+    let magnitude = value.unsigned_abs()
+    if magnitude == 0 {
+        return 0
+    }
+    (32 - std.u32.leading_zeros(magnitude)).to_u8()
+}
+
+/// Amplitude bit pattern for a signed JPEG coefficient difference of length `size`.
+priv fn value_bits(value: i32, size: u8) -> u32 {
+    if value >= 0 {
+        value.to_u32()
+    } else {
+        let one: i32 = 1
+        (value + ((one << size.to_i32()) - 1)).to_u32()
+    }
+}

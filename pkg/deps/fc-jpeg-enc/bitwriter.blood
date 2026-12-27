@@ -1,0 +1,352 @@
+namespace fc.jpeg_enc
+
+// Unified overflow-latching JPEG writer targeting either a capped owned
+// `std.bytes.Bytes` buffer or a caller-provided fixed `[u8]` slice.
+//
+// Entropy bytes pass through a fixed 4096-byte staging buffer performing
+// `0xFF -> 0xFF 0x00` byte stuffing. Any limit overflow or invalid Huffman
+// lookup latches `error` and turns subsequent writes into no-ops so callers
+// never receive truncated streams or partial markers.
+
+priv const STAGE_CAP: u64 = 4096
+priv const GROWTH_STEP_THRESHOLD: u64 = 1024 * 1024
+priv const GROWTH_STEP_LARGE: u64 = 1024 * 1024
+
+/// Destination mode for `BitWriter`.
+@derive(Copy, Eq)
+priv enum SinkMode {
+    OwnedBytes,
+    FixedSlice,
+}
+
+/// Overflow-latching writer shared by headers, markers, and entropy scans.
+priv struct BitWriter {
+    priv mode: SinkMode
+    priv owned: std.bytes.Bytes
+    priv max_output: u64
+    priv max_memory: u64
+    priv fixed_working: u64
+    priv cursor: u64
+    priv acc: u32
+    priv nbits: u32
+    priv stage: [u8; 4096]
+    priv stage_len: u64
+    priv error: Option<Error>
+}
+
+priv fn bw_for_owned(
+    initial_cap: u64,
+    max_output: u64,
+    max_memory: u64,
+    fixed_working: u64,
+) -> BitWriter {
+    let owned = if initial_cap == 0 {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.with_capacity(initial_cap)
+    }
+    BitWriter {
+        mode: .OwnedBytes,
+        owned,
+        max_output,
+        max_memory,
+        fixed_working,
+        cursor: 0,
+        acc: 0,
+        nbits: 0,
+        stage: [0; 4096],
+        stage_len: 0,
+        error: .None,
+    }
+}
+
+priv fn bw_for_slice(max_output: u64, max_memory: u64, fixed_working: u64) -> BitWriter {
+    BitWriter {
+        mode: .FixedSlice,
+        owned: std.bytes.Bytes.new(),
+        max_output,
+        max_memory,
+        fixed_working,
+        cursor: 0,
+        acc: 0,
+        nbits: 0,
+        stage: [0; 4096],
+        stage_len: 0,
+        error: .None,
+    }
+}
+
+priv fn bw_latch(mut bw: BitWriter, err: Error) {
+    if bw.error.is_none() {
+        bw.error = .Some(err)
+    }
+}
+
+priv fn compute_grown_cap(current: u64, need: u64, max_allowed: u64) -> u64 {
+    let base: u64 = if current < 256 { 256 } else { current }
+    let next = base
+    while (next < need) {
+        if next < GROWTH_STEP_THRESHOLD {
+            let doubled = if next > MAX_SIGNED_LEN / 2 { MAX_SIGNED_LEN } else { next * 2 }
+            next = max_u64(doubled, need)
+            if next > max_allowed {
+                next = max_allowed
+                break
+            }
+        } else {
+            let stepped = if next > MAX_SIGNED_LEN - GROWTH_STEP_LARGE {
+                MAX_SIGNED_LEN
+            } else {
+                next + GROWTH_STEP_LARGE
+            }
+            next = if stepped < need { need } else { stepped }
+            if next > max_allowed {
+                next = max_allowed
+                break
+            }
+        }
+    }
+    if next > max_allowed { max_allowed } else { next }
+}
+
+/// Validate caps and reserve backing room for `count` additional output bytes.
+///
+/// Returns `.Some(start_cursor)` on success, or latches the first error and
+/// returns `.None`.
+priv fn bw_ensure_space(mut bw: BitWriter, count: u64, dst_len: u64) -> Option<u64> {
+    if bw.error.is_some() {
+        return .None
+    }
+    if count > bw.max_output || bw.cursor > bw.max_output - count {
+        bw_latch(mut bw, .OutputLimitExceeded)
+        return .None
+    }
+    match bw.mode {
+        .FixedSlice => {
+            if count > dst_len || bw.cursor > dst_len - count {
+                bw_latch(mut bw, .OutputTooSmall)
+                return .None
+            }
+            .Some(bw.cursor)
+        },
+        .OwnedBytes => {
+            if count > MAX_SIGNED_LEN || bw.cursor > MAX_SIGNED_LEN - count {
+                bw_latch(mut bw, .OutputLimitExceeded)
+                return .None
+            }
+            let need = bw.cursor + count
+            let current_cap = bw.owned.cap()
+            if need > current_cap {
+                if bw.fixed_working > bw.max_memory {
+                    bw_latch(mut bw, .MemoryLimitExceeded)
+                    return .None
+                }
+                let mem_room = bw.max_memory - bw.fixed_working
+                let max_allowed = min_u64(bw.max_output, mem_room)
+                if need > max_allowed {
+                    bw_latch(mut bw, .MemoryLimitExceeded)
+                    return .None
+                }
+                let target_cap = compute_grown_cap(current_cap, need, max_allowed)
+                // Reallocate explicitly to `target_cap` instead of `Bytes.grow`,
+                // which doubles above 1 MiB and could overshoot `max_memory`.
+                // Old `bw.owned` (`current_cap`) and `grown` (`target_cap`) coexist
+                // during the copy, so require `current_cap + target_cap <= mem_room`.
+                if current_cap > mem_room || target_cap > mem_room - current_cap {
+                    bw_latch(mut bw, .MemoryLimitExceeded)
+                    return .None
+                }
+                let grown = std.bytes.Bytes.with_capacity(target_cap)
+                if bw.owned.len() > 0 {
+                    grown.push_bytes(bw.owned.view_of())
+                }
+                bw.owned = move grown
+            }
+            .Some(bw.cursor)
+        },
+    }
+}
+
+priv fn bw_flush_stage(mut bw: BitWriter, mut dst: [u8]) {
+    let n = bw.stage_len
+    if n == 0 {
+        return
+    }
+    let .Some(start) = bw_ensure_space(mut bw, n, dst.len()) else {
+        bw.stage_len = 0
+        return
+    }
+    match bw.mode {
+        .FixedSlice => {
+            for i in 0..n {
+                dst[start + i] = bw.stage[i]
+            }
+        },
+        .OwnedBytes => {
+            bw.owned.push_bytes(bw.stage[0..n])
+        },
+    }
+    bw.cursor = start + n
+    bw.stage_len = 0
+}
+
+priv fn bw_write_raw_bytes(mut bw: BitWriter, bytes: [u8], mut dst: [u8]) {
+    let n = bytes.len()
+    if n == 0 {
+        return
+    }
+    let .Some(start) = bw_ensure_space(mut bw, n, dst.len()) else {
+        return
+    }
+    match bw.mode {
+        .FixedSlice => {
+            for i in 0..n {
+                dst[start + i] = bytes[i]
+            }
+        },
+        .OwnedBytes => {
+            bw.owned.push_bytes(bytes)
+        },
+    }
+    bw.cursor = start + n
+}
+
+priv fn bw_write_raw_byte(mut bw: BitWriter, b: u8, mut dst: [u8]) {
+    let .Some(start) = bw_ensure_space(mut bw, 1, dst.len()) else {
+        return
+    }
+    match bw.mode {
+        .FixedSlice => {
+            dst[start] = b
+        },
+        .OwnedBytes => {
+            bw.owned.push_byte(b)
+        },
+    }
+    bw.cursor = start + 1
+}
+
+priv fn bw_write_marker(mut bw: BitWriter, marker: u8, mut dst: [u8]) {
+    let pair: [u8; 2] = [0xFF, marker]
+    bw_write_raw_bytes(mut bw, pair, mut dst)
+}
+
+/// Write a JPEG marker segment `[0xFF, marker, len_hi, len_lo, payload...]`.
+///
+/// Explicitly rejects payloads whose total segment length would exceed `u16.MAX`.
+priv fn bw_write_segment(mut bw: BitWriter, marker: u8, payload: [u8], mut dst: [u8]) {
+    if bw.error.is_some() {
+        return
+    }
+    let plen = payload.len()
+    if plen > 65533 {
+        bw_latch(mut bw, .InvalidHuffmanTable)
+        return
+    }
+    let seg_len = (plen + 2).to_u16()
+    let header: [u8; 4] = [
+        0xFF,
+        marker,
+        ((seg_len >> 8) & 0xFF).to_u8(),
+        (seg_len & 0xFF).to_u8(),
+    ]
+    bw_write_raw_bytes(mut bw, header, mut dst)
+    bw_write_raw_bytes(mut bw, payload, mut dst)
+}
+
+priv fn bw_put_stuffed_byte(mut bw: BitWriter, byte: u8, mut dst: [u8]) {
+    if bw.error.is_some() {
+        return
+    }
+    if bw.stage_len == STAGE_CAP {
+        bw_flush_stage(mut bw, mut dst)
+        if bw.error.is_some() {
+            return
+        }
+    }
+    bw.stage[bw.stage_len] = byte
+    bw.stage_len += 1
+    if byte == 0xFF {
+        if bw.stage_len == STAGE_CAP {
+            bw_flush_stage(mut bw, mut dst)
+            if bw.error.is_some() {
+                return
+            }
+        }
+        bw.stage[bw.stage_len] = 0x00
+        bw.stage_len += 1
+    }
+}
+
+priv fn bw_put_bits(mut bw: BitWriter, code: u32, len: u8, mut dst: [u8]) {
+    if bw.error.is_some() {
+        return
+    }
+    let bits = len.to_u32()
+    bw.acc = (bw.acc << bits) | code
+    bw.nbits += bits
+    let one: u32 = 1
+    while (bw.nbits >= 8) {
+        bw.nbits -= 8
+        let byte = ((bw.acc >> bw.nbits) & 0xFF).to_u8()
+        bw_put_stuffed_byte(mut bw, byte, mut dst)
+        if bw.error.is_some() {
+            return
+        }
+        let mask: u32 = if bw.nbits == 0 { 0 } else { (one << bw.nbits) - 1 }
+        bw.acc = bw.acc & mask
+    }
+}
+
+priv fn bw_put_table(mut bw: BitWriter, table: HuffTable, symbol: u8, mut dst: [u8]) {
+    if bw.error.is_some() {
+        return
+    }
+    let idx = symbol.to_u64()
+    let len = table.lens[idx]
+    if len == 0 {
+        bw_latch(mut bw, .InvalidHuffmanTable)
+        return
+    }
+    bw_put_bits(mut bw, table.codes[idx], len, mut dst)
+}
+
+priv fn bw_flush_pad(mut bw: BitWriter, mut dst: [u8]) {
+    if bw.error.is_some() {
+        return
+    }
+    if bw.nbits > 0 {
+        let pad = 8 - bw.nbits
+        let one: u32 = 1
+        let ones = (one << pad) - 1
+        bw_put_bits(mut bw, ones, pad.to_u8(), mut dst)
+    }
+}
+
+priv fn bw_write_restart(mut bw: BitWriter, rst_n: u8, mut dst: [u8]) {
+    bw_flush_stage(mut bw, mut dst)
+    if bw.error.is_some() {
+        return
+    }
+    let marker: u8 = 0xD0 | (rst_n & 7)
+    bw_write_marker(mut bw, marker, mut dst)
+}
+
+priv fn bw_check_error(bw: BitWriter) fails { Error } {
+    match bw.error {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}
+
+priv fn bw_finish_owned(move bw: BitWriter) -> Vec<u8> fails { Error } {
+    match bw.error {
+        .Some(err) => fail err,
+        .None => std.bytes.Bytes.into_vec(move bw.owned),
+    }
+}
+
+priv fn bw_finish_slice(bw: BitWriter) -> u64 fails { Error } {
+    bw_check_error(bw)?
+    bw.cursor
+}

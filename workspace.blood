@@ -7,6 +7,7 @@ Workspace {
         "pkg/deps/fc-wav",
         "pkg/deps/fc-yuv",
         "pkg/deps/fc-jpeg-dec",
+        "pkg/deps/fc-jpeg-enc",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

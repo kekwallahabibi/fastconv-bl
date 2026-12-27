@@ -1,0 +1,227 @@
+namespace fc.jpeg_enc
+
+// Colour conversion and chroma subsampling dispatcher (Axis B: isolated `fc.yuv` fast path).
+//
+// `fc.yuv`'s `fwd444_bt601_full` uses the exact same BT.601 full-range Q16
+// coefficients and rounding as Rust `fc-jpeg-enc`'s `rgb_to_ycbcr`
+// (`19595, 38470, 7471`, `-11058, -21710, 32768`, `32768, -27439, -5329`,
+// `+ (128 << 16) + 32768`, `>> 16`).
+//
+// We deliberately do NOT call `fc.yuv.rgb_to_yuv420` / `rgba_to_yuv420` here:
+// `fc.yuv`'s `fwd420_bt601_full` averages `(r, g, b)` across the 2x2 quad BEFORE
+// applying the BT.601 matrix, whereas baseline `fc-jpeg-enc` converts every
+// pixel to clamped `(y, cb, cr)` FIRST and then box-averages `cb`/`cr`. Calling
+// `fc.yuv`'s 4:4:4 fast path followed by `subsample_plane` preserves 100%
+// bit-for-bit parity across all 8 sampling factors, both `Nearest` and
+// `Average` methods, and all odd dimensions.
+
+/// Dispatch interleaved `Rgb`, `Rgba`, or `CmykAsYcck` conversion directly into
+/// `fc.yuv`'s exact BT.601 full-range 4:4:4 fast path (`rgba_to_yuv444` ignores
+/// the 4th byte, so `CmykAsYcck` converts `CMY` with zero temporary staging).
+priv fn try_fc_yuv_forward444(
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+    mut y_plane: [u8],
+    mut cb_plane: [u8],
+    mut cr_plane: [u8],
+) -> bool fails { Error } {
+    if color != .Rgb && color != .Rgba && color != .CmykAsYcck {
+        return false
+    }
+    let w = width.to_u32()
+    let h = height.to_u32()
+    let bpp = color_bpp(color).to_u32()
+    let src_stride = w * bpp
+    if color == .Rgb {
+        fc.yuv.rgb_to_yuv444(
+            mut y_plane, w,
+            mut cb_plane, w,
+            mut cr_plane, w,
+            data, src_stride,
+            w, h,
+            .Full, .Bt601, .Balanced,
+        ) catch { e => fail .Yuv(e) }
+    } else {
+        fc.yuv.rgba_to_yuv444(
+            mut y_plane, w,
+            mut cb_plane, w,
+            mut cr_plane, w,
+            data, src_stride,
+            w, h,
+            .Full, .Bt601, .Balanced,
+        ) catch { e => fail .Yuv(e) }
+    }
+    true
+}
+
+/// Convert validated interleaved pixels into full-resolution component planes.
+///
+/// Enforces `full_plane_bytes <= max_memory` before allocating any plane.
+priv fn planes_from_interleaved(
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+    max_memory: u64,
+) -> (PlaneSet, ScanKind) fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    match color {
+        .Luma => {
+            check_memory_budget(pixels, max_memory)?
+            let p0 = Vec.with_capacity<u8>(pixels)
+            for b in data {
+                p0.push(b)
+            }
+            let set = PlaneSet {
+                p0,
+                p1: [],
+                p2: [],
+                p3: [],
+                w: [w, 0, 0, 0],
+                h: [h, 0, 0, 0],
+                count: 1,
+            }
+            (set, .Luma)
+        },
+        .Rgb | .Rgba => {
+            let need = checked_mul_u64(pixels, 3)?
+            check_memory_budget(need, max_memory)?
+            let p0 = Vec.zeroed_u8(pixels)
+            let p1 = Vec.zeroed_u8(pixels)
+            let p2 = Vec.zeroed_u8(pixels)
+            let used = try_fc_yuv_forward444(
+                data, width, height, color,
+                mut p0.view_of_mut(),
+                mut p1.view_of_mut(),
+                mut p2.view_of_mut(),
+            )?
+            if !used {
+                fail .UnsupportedColorType
+            }
+            let set = PlaneSet {
+                p0,
+                p1,
+                p2,
+                p3: [],
+                w: [w, w, w, 0],
+                h: [h, h, h, 0],
+                count: 3,
+            }
+            (set, .Ycbcr)
+        },
+        .Cmyk => {
+            let need = checked_mul_u64(pixels, 4)?
+            check_memory_budget(need, max_memory)?
+            let p0 = Vec.zeroed_u8(pixels)
+            let p1 = Vec.zeroed_u8(pixels)
+            let p2 = Vec.zeroed_u8(pixels)
+            let p3 = Vec.zeroed_u8(pixels)
+            for i in 0..pixels {
+                let base = i * 4
+                p0[i] = 255 - data[base]
+                p1[i] = 255 - data[base + 1]
+                p2[i] = 255 - data[base + 2]
+                p3[i] = 255 - data[base + 3]
+            }
+            let set = PlaneSet {
+                p0,
+                p1,
+                p2,
+                p3,
+                w: [w, w, w, w],
+                h: [h, h, h, h],
+                count: 4,
+            }
+            (set, .Cmyk)
+        },
+        .CmykAsYcck => {
+            let need = checked_mul_u64(pixels, 4)?
+            check_memory_budget(need, max_memory)?
+            let p0 = Vec.zeroed_u8(pixels)
+            let p1 = Vec.zeroed_u8(pixels)
+            let p2 = Vec.zeroed_u8(pixels)
+            let p3 = Vec.zeroed_u8(pixels)
+            let used = try_fc_yuv_forward444(
+                data, width, height, .CmykAsYcck,
+                mut p0.view_of_mut(),
+                mut p1.view_of_mut(),
+                mut p2.view_of_mut(),
+            )?
+            if !used {
+                fail .UnsupportedColorType
+            }
+            for i in 0..pixels {
+                p3[i] = 255 - data[i * 4 + 3]
+            }
+            let set = PlaneSet {
+                p0,
+                p1,
+                p2,
+                p3,
+                w: [w, w, w, w],
+                h: [h, h, h, h],
+                count: 4,
+            }
+            (set, .Ycck)
+        },
+    }
+}
+
+/// Downsample a full-resolution plane by integer factors `(step_x, step_y)`.
+///
+/// Moves `plane` through untouched when `step_x == 1 && step_y == 1`.
+priv fn subsample_plane(
+    move plane: Vec<u8>,
+    width: u64,
+    height: u64,
+    step_x: u64,
+    step_y: u64,
+    method: ChromaSubsamplingMethod,
+) -> (Vec<u8>, u64, u64) {
+    if step_x == 1 && step_y == 1 {
+        return (move plane, width, height)
+    }
+    let out_w = div_ceil_u64(width, step_x)
+    let out_h = div_ceil_u64(height, step_y)
+    let out_len = out_w * out_h
+    let out = Vec.zeroed_u8(out_len)
+    let max_x = width - 1
+    let max_y = height - 1
+    match method {
+        .Nearest => {
+            for sy in 0..out_h {
+                let src_y = min_u64(sy * step_y, max_y)
+                let src_row = src_y * width
+                let dst_row = sy * out_w
+                for sx in 0..out_w {
+                    let src_x = min_u64(sx * step_x, max_x)
+                    out[dst_row + sx] = plane[src_row + src_x]
+                }
+            }
+        },
+        .Average => {
+            let count = step_x * step_y
+            let half = count / 2
+            for sy in 0..out_h {
+                let dst_row = sy * out_w
+                for sx in 0..out_w {
+                    let sum: u64 = 0
+                    for dy in 0..step_y {
+                        let src_y = min_u64(sy * step_y + dy, max_y)
+                        let src_row = src_y * width
+                        for dx in 0..step_x {
+                            let src_x = min_u64(sx * step_x + dx, max_x)
+                            sum += plane[src_row + src_x].to_u64()
+                        }
+                    }
+                    out[dst_row + sx] = clamp_u8_u64((sum + half) / count)
+                }
+            }
+        },
+    }
+    (out, out_w, out_h)
+}

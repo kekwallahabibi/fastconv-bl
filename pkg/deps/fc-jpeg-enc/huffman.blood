@@ -1,0 +1,413 @@
+namespace fc.jpeg_enc
+
+// Standard Annex K and frequency-optimized baseline JPEG Huffman tables.
+//
+// Optimized table construction uses a flat parallel-array binary min-heap
+// (zero `Vec.remove` linear scans, zero per-node heap objects) with exact
+// `(freq, order)` deterministic tie-breaking matching the reference encoder.
+
+priv const DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+priv const DC_LUMA_SYMBOLS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+priv const DC_CHROMA_SYMBOLS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+priv const AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D]
+priv const AC_LUMA_SYMBOLS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+]
+
+priv const AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+priv const AC_CHROMA_SYMBOLS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+]
+
+/// Inline array storage per `HuffTable` (`bits[16]`, `codes[256]`, `lens[256]`).
+priv const HUFF_TABLE_INLINE_BYTES: u64 = 16 + 1024 + 256
+
+/// Minimum storage for the four standard Annex K Huffman tables before allocation.
+priv const STANDARD_TABLES_MIN_BYTES: u64 = 4 * HUFF_TABLE_INLINE_BYTES + 12 + 12 + 162 + 162
+
+/// Peak temporary headroom while building optimized tables alongside live fallback
+/// tables and `coeffs`: `FreqTables` (`4 * 256 * 8`), 4 replacement `HuffTable`s
+/// with worst-case 256-symbol `Vec`s, and the transient 256 B symbol `Vec` inside
+/// `table_from_lengths`.
+priv const OPT_TABLE_BUILD_HEADROOM_BYTES: u64 =
+    4 * 256 * 8 + 4 * (HUFF_TABLE_INLINE_BYTES + 256) + 256
+
+/// Canonical baseline Huffman table ready for DHT emission and code lookup.
+priv struct HuffTable {
+    priv bits: [u8; 16]
+    priv symbols: Vec<u8>
+    priv codes: [u32; 256]
+    priv lens: [u8; 256]
+}
+
+/// Complete set of baseline DC and AC Huffman tables (luma index 0, chroma index 1).
+priv struct HuffTables {
+    priv dc0: HuffTable
+    priv dc1: HuffTable
+    priv ac0: HuffTable
+    priv ac1: HuffTable
+}
+
+/// Total inline plus retained `Vec` symbol capacity for all four Huffman tables.
+priv fn huff_tables_bytes(tables: HuffTables) -> u64 {
+    4 * HUFF_TABLE_INLINE_BYTES
+        + tables.dc0.symbols.cap()
+        + tables.dc1.symbols.cap()
+        + tables.ac0.symbols.cap()
+        + tables.ac1.symbols.cap()
+}
+
+/// DC and AC symbol frequency histograms accumulated over an image scan.
+priv struct FreqTables {
+    priv dc0: [u64; 256]
+    priv dc1: [u64; 256]
+    priv ac0: [u64; 256]
+    priv ac1: [u64; 256]
+}
+
+priv fn freq_tables_new() -> FreqTables {
+    FreqTables {
+        dc0: [0; 256],
+        dc1: [0; 256],
+        ac0: [0; 256],
+        ac1: [0; 256],
+    }
+}
+
+priv fn build_table(bits: [u8; 16], symbols: [u8]) -> HuffTable {
+    let owned = Vec.with_capacity<u8>(symbols.len())
+    for s in symbols {
+        owned.push(s)
+    }
+    let codes: [u32; 256] = [0; 256]
+    let lens: [u8; 256] = [0; 256]
+    let code: u32 = 0
+    let idx: u64 = 0
+    for len_minus_1 in 0..16 {
+        let len = (len_minus_1 + 1).to_u8()
+        let count = bits[len_minus_1].to_u64()
+        for _ in 0..count {
+            if idx < symbols.len() {
+                let sym = symbols[idx].to_u64()
+                codes[sym] = code
+                lens[sym] = len
+            }
+            code += 1
+            idx += 1
+        }
+        code = code << 1
+    }
+    HuffTable {
+        bits,
+        symbols: owned,
+        codes,
+        lens,
+    }
+}
+
+priv fn clone_table(table: HuffTable) -> HuffTable {
+    HuffTable {
+        bits: table.bits,
+        symbols: table.symbols.clone(),
+        codes: table.codes,
+        lens: table.lens,
+    }
+}
+
+priv fn standard_tables() -> HuffTables {
+    HuffTables {
+        dc0: build_table(DC_LUMA_BITS, DC_LUMA_SYMBOLS),
+        dc1: build_table(DC_CHROMA_BITS, DC_CHROMA_SYMBOLS),
+        ac0: build_table(AC_LUMA_BITS, AC_LUMA_SYMBOLS),
+        ac1: build_table(AC_CHROMA_BITS, AC_CHROMA_SYMBOLS),
+    }
+}
+
+priv fn table_from_lengths(lengths: [u8; 256]) -> HuffTable {
+    let bits: [u8; 16] = [0; 16]
+    let symbols = Vec.with_capacity<u8>(256)
+    // Bucket by length `1..=16` in ascending symbol order: equivalent to sorting `(len, sym)`.
+    for target_len in 1..=16 {
+        let target_u8 = target_len.to_u8()
+        for sym in 0..256 {
+            if lengths[sym] == target_u8 {
+                bits[target_len - 1] += 1
+                symbols.push(sym.to_u8())
+            }
+        }
+    }
+    build_table(bits, symbols.view_of())
+}
+
+// Flat parallel-array binary min-heap keyed by `(freq, order)` over node indices.
+priv fn heap_less(
+    heap_freq: [u64; 256],
+    heap_order: [u32; 256],
+    a: u64,
+    b: u64,
+) -> bool {
+    if heap_freq[a] != heap_freq[b] {
+        heap_freq[a] < heap_freq[b]
+    } else {
+        heap_order[a] < heap_order[b]
+    }
+}
+
+priv fn heap_swap(
+    mut heap_freq: [u64; 256],
+    mut heap_order: [u32; 256],
+    mut heap_node: [u16; 256],
+    a: u64,
+    b: u64,
+) {
+    let tf = heap_freq[a]
+    heap_freq[a] = heap_freq[b]
+    heap_freq[b] = tf
+    let to = heap_order[a]
+    heap_order[a] = heap_order[b]
+    heap_order[b] = to
+    let tn = heap_node[a]
+    heap_node[a] = heap_node[b]
+    heap_node[b] = tn
+}
+
+priv fn heap_push(
+    mut heap_freq: [u64; 256],
+    mut heap_order: [u32; 256],
+    mut heap_node: [u16; 256],
+    mut heap_len: u64,
+    freq: u64,
+    order: u32,
+    node: u16,
+) {
+    let i = heap_len
+    heap_freq[i] = freq
+    heap_order[i] = order
+    heap_node[i] = node
+    heap_len += 1
+    while (i > 0) {
+        let parent = (i - 1) / 2
+        if !heap_less(heap_freq, heap_order, i, parent) {
+            break
+        }
+        heap_swap(mut heap_freq, mut heap_order, mut heap_node, i, parent)
+        i = parent
+    }
+}
+
+priv fn heap_pop(
+    mut heap_freq: [u64; 256],
+    mut heap_order: [u32; 256],
+    mut heap_node: [u16; 256],
+    mut heap_len: u64,
+) -> (u64, u16) {
+    let top_freq = heap_freq[0]
+    let top_node = heap_node[0]
+    heap_len -= 1
+    if heap_len > 0 {
+        heap_freq[0] = heap_freq[heap_len]
+        heap_order[0] = heap_order[heap_len]
+        heap_node[0] = heap_node[heap_len]
+        let i: u64 = 0
+        while (true) {
+            let left = i * 2 + 1
+            if left >= heap_len {
+                break
+            }
+            let right = left + 1
+            let best = if right < heap_len && heap_less(heap_freq, heap_order, right, left) {
+                right
+            } else {
+                left
+            }
+            if !heap_less(heap_freq, heap_order, best, i) {
+                break
+            }
+            heap_swap(mut heap_freq, mut heap_order, mut heap_node, i, best)
+            i = best
+        }
+    }
+    (top_freq, top_node)
+}
+
+/// Compute optimal Huffman code lengths using a flat parallel-array binary min-heap.
+priv fn huffman_lengths(freq: [u64; 256]) -> [u8; 256] {
+    let node_left: [u16; 512] = [0; 512]
+    let node_right: [u16; 512] = [0; 512]
+    let node_sym: [u8; 512] = [0; 512]
+    let node_leaf: [bool; 512] = [false; 512]
+    let node_count: u64 = 0
+
+    let heap_freq: [u64; 256] = [0; 256]
+    let heap_order: [u32; 256] = [0; 256]
+    let heap_node: [u16; 256] = [0; 256]
+    let heap_len: u64 = 0
+
+    for sym in 0..256 {
+        let count = freq[sym]
+        if count > 0 {
+            let idx = node_count
+            node_sym[idx] = sym.to_u8()
+            node_leaf[idx] = true
+            node_count += 1
+            heap_push(
+                mut heap_freq, mut heap_order, mut heap_node, mut heap_len,
+                count, sym.to_u32(), idx.to_u16(),
+            )
+        }
+    }
+
+    let lengths: [u8; 256] = [0; 256]
+    if heap_len < 2 {
+        return lengths
+    }
+
+    while (heap_len > 1) {
+        let (left_freq, left_idx) = heap_pop(mut heap_freq, mut heap_order, mut heap_node, mut heap_len)
+        let (right_freq, right_idx) = heap_pop(mut heap_freq, mut heap_order, mut heap_node, mut heap_len)
+        let merged_freq = std.u64.saturating_add(left_freq, right_freq)
+        let idx = node_count
+        let order = 1000 + idx.to_u32()
+        node_left[idx] = left_idx
+        node_right[idx] = right_idx
+        node_leaf[idx] = false
+        node_count += 1
+        heap_push(
+            mut heap_freq, mut heap_order, mut heap_node, mut heap_len,
+            merged_freq, order, idx.to_u16(),
+        )
+    }
+
+    let (_, root) = heap_pop(mut heap_freq, mut heap_order, mut heap_node, mut heap_len)
+    let stack_node: [u16; 512] = [0; 512]
+    let stack_depth: [u8; 512] = [0; 512]
+    let sp: u64 = 1
+    stack_node[0] = root
+    stack_depth[0] = 0
+
+    while (sp > 0) {
+        sp -= 1
+        let idx = stack_node[sp].to_u64()
+        let depth = stack_depth[sp]
+        if node_leaf[idx] {
+            lengths[node_sym[idx].to_u64()] = depth
+        } else {
+            let next_depth = depth + 1
+            stack_node[sp] = node_left[idx]
+            stack_depth[sp] = next_depth
+            sp += 1
+            stack_node[sp] = node_right[idx]
+            stack_depth[sp] = next_depth
+            sp += 1
+        }
+    }
+    lengths
+}
+
+/// Ensure no canonical code is all ones in its length group (required by ITU-T T.81).
+///
+/// Lengthens the least frequent symbol (tie-broken by smaller symbol value) in
+/// the offending length group by 1 bit. Returns `false` if repair would need
+/// length 17 or exceeds 512 iterations.
+priv fn avoid_all_ones_code(mut lengths: [u8; 256], freq: [u64; 256]) -> bool {
+    for _ in 0..512 {
+        let counts: [u32; 17] = [0; 17]
+        for sym in 0..256 {
+            let len = lengths[sym].to_u64()
+            if len > 0 && len <= 16 {
+                counts[len] += 1
+            }
+        }
+        let code: u32 = 0
+        let offending: u8 = 0
+        let one: u32 = 1
+        for len in 1..=16 {
+            let count = counts[len]
+            if count > 0 && code + count - 1 >= (one << len.to_u32()) - 1 {
+                offending = len.to_u8()
+                break
+            }
+            code = (code + count) << 1
+        }
+        if offending == 0 {
+            return true
+        }
+        if offending >= 16 {
+            return false
+        }
+        let found = false
+        let best_sym: u64 = 0
+        let best_freq: u64 = 0
+        for sym in 0..256 {
+            if lengths[sym] == offending {
+                let f = freq[sym]
+                if !found || f < best_freq || (f == best_freq && sym < best_sym) {
+                    found = true
+                    best_sym = sym
+                    best_freq = f
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+        lengths[best_sym] += 1
+    }
+    false
+}
+
+/// Build an optimized Huffman table from symbol frequencies, falling back to
+/// `fallback` if empty, deeper than 16 bits, or irreparable for all-ones avoidance.
+priv fn optimized_table(freq: [u64; 256], fallback: HuffTable) -> HuffTable {
+    let owned = freq
+    let present: u64 = 0
+    for sym in 0..256 {
+        if owned[sym] > 0 {
+            present += 1
+        }
+    }
+    if present == 0 {
+        return clone_table(fallback)
+    }
+    if present == 1 {
+        // Insert a dummy symbol so the table forms a full prefix code.
+        for sym in 0..256 {
+            if owned[sym] == 0 {
+                owned[sym] = 1
+                break
+            }
+        }
+    }
+    let lengths = huffman_lengths(owned)
+    for sym in 0..256 {
+        if lengths[sym] > 16 {
+            return clone_table(fallback)
+        }
+    }
+    if !avoid_all_ones_code(mut lengths, owned) {
+        return clone_table(fallback)
+    }
+    table_from_lengths(lengths)
+}
