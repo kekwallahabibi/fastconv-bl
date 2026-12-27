@@ -612,31 +612,35 @@ test "tiny adam7 subbyte and 16bit trns decode pixel exact" {
     assert_bytes_eq(dec_g16.view_of(), g16_want.view_of())
 }
 
-test "limits enforce combined decode footprint across raw, scratch, compressed, and metadata" {
-    // 16x16 8-bit grayscale: raw_len = 272, prev_row = 16, curr_row = 16 -> fixed = 304.
+test "limits enforce combined decode footprint across raw, scratch, compressed, inflate, and metadata" {
+    // 16x16 8-bit grayscale: raw_len = 272, prev_row = 16, curr_row = 16 -> frame fixed = 304.
     let w: u32 = 16
     let h: u32 = 16
     let pixels = Vec.filled(256, 7u8)
     let bytes = test_encode(w, h, .Grayscale, .Eight, pixels.view_of())?
     let buf = Vec.filled(256, 0u8)
 
-    // Exact raw_len (272) leaves no room for row scratch -> rejected before allocating.
+    // Exact raw_len (272) leaves no room for row scratch or inflate workspace -> rejected & latched.
     let d1 = Decoder.new(bytes.view_of())
     Decoder.set_limits(mut d1, Limits { bytes: 272 })
     let r1 = Decoder.read_info(move d1)?
     let res1 = try { Reader.next_frame(mut r1, mut buf.view_of_mut())? }
     assert res1 is .Err(.LimitsExceeded)
+    let fin1 = try { Reader.finish(mut r1)? }
+    assert fin1 is .Err(.LimitsExceeded)
 
-    // Exact fixed_live (304) leaves zero room for compressed staging -> rejected.
+    // Enough for frame data + row scratch + compressed bytes, but not inflate workspace -> rejected.
     let d2 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d2, Limits { bytes: 304 })
+    Decoder.set_limits(mut d2, Limits { bytes: 304 + bytes.len() })
     let r2 = Decoder.read_info(move d2)?
     let res2 = try { Reader.next_frame(mut r2, mut buf.view_of_mut())? }
     assert res2 is .Err(.LimitsExceeded)
+    let fin2 = try { Reader.finish(mut r2)? }
+    assert fin2 is .Err(.LimitsExceeded)
 
-    // Generous combined limit succeeds and decodes pixel-exact.
+    // Combined frame + inflate workspace + compressed staging limit succeeds pixel-exact.
     let d3 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d3, Limits { bytes: 304 + bytes.len() })
+    Decoder.set_limits(mut d3, Limits { bytes: 304 + fc.deflate.INFLATE_SCRATCH_BYTES + bytes.len() })
     let r3 = Decoder.read_info(move d3)?
     let _f3 = Reader.next_frame(mut r3, mut buf.view_of_mut())?
     assert_bytes_eq(buf.view_of(), pixels.view_of())

@@ -524,6 +524,10 @@ priv fn plan_frame(
         .Some(v) => v,
         .None => fail .LimitsExceeded,
     }
+    fixed_live = match checked_add_u64(fixed_live, fc.deflate.INFLATE_SCRATCH_BYTES) {
+        .Some(v) => v,
+        .None => fail .LimitsExceeded,
+    }
     if fixed_live > limits.bytes {
         fail .LimitsExceeded
     }
@@ -1391,16 +1395,27 @@ pub fn Reader.next_frame(mut r: Reader, mut buffer: [u8]) -> FrameInfo fails { D
         fail .Parameter("interlaced APNG sub-frames are not supported")
     }
     // Phase 1: precompute layout, pass geometry, and checked combined footprint before allocating.
-    let fp = plan_frame(
-        r.plan,
-        r.info.color_type,
-        r.info.bit_depth,
-        frame_width,
-        frame_height,
-        metadata_bytes(r.info),
-        r.scratch,
-        r.limits,
-    )?
+    let fp_res = try {
+        plan_frame(
+            r.plan,
+            r.info.color_type,
+            r.info.bit_depth,
+            frame_width,
+            frame_height,
+            metadata_bytes(r.info),
+            r.scratch,
+            r.limits,
+        )?
+    }
+    let fp = match fp_res {
+        .Ok(plan_ok) => plan_ok,
+        .Err(err) => {
+            if is_permanent_error(err) {
+                fail latch_fatal(mut r, err)
+            }
+            fail err
+        },
+    }
     if buffer.len() < fp.out_len {
         fail .Parameter("output buffer is smaller than the frame")
     }

@@ -1,5 +1,17 @@
 namespace fc.deflate
 
+/// Upper-bound byte footprint of `InflateScratch` (RFC 1951 inflate workspace).
+///
+/// Breakdown:
+/// - `HuffBuildScratch`: `counts` (32) + `next_code` (32) + `prefix_max` (512)
+///   + `offsets` (2048) + `assigned_sym` (576) + `assigned_rev` (576) + `assigned_len` (288) = 4,064 B
+/// - Five `DecodeTable` primary tables (`5 * 512 * 4`) = 10,240 B
+/// - `code_lengths` (19) + `all_lengths` (318) = 337 B
+/// - Worst-case Kraft-complete dynamic secondary subtables (9-bit root, 15-bit max):
+///   `dyn_litlen` (340 * 4 = 1,360 B) + `dyn_dist` (80 * 4 = 320 B) = 1,680 B
+///   (`cl_table`, `fixed_litlen`, and `fixed_dist` have max code length <= 9, so 0 secondary B)
+pub const INFLATE_SCRATCH_BYTES: u64 = 16321
+
 /// Reusable scratch state for inflate so multi-block streams allocate decode tables at most once.
 priv struct InflateScratch {
     priv build: HuffBuildScratch
