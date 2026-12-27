@@ -1,0 +1,494 @@
+namespace fc.wav
+
+/// One exact little-endian header patch to apply when finalizing a WAV or RF64 stream.
+@derive(Copy, Eq)
+pub struct PatchOp {
+    /// Byte offset from the start of the stream where `bytes[0..len]` must be written.
+    pub offset: u64
+    /// Number of valid bytes in `bytes` (4 for RIFF `u32` fields, 8 for RF64 `u64` fields).
+    pub len: u8
+    /// Little-endian encoded field bytes.
+    pub bytes: [u8; 8]
+}
+
+/// Exact finalization plan returned by `WavWriter.finalize(move w)`.
+///
+/// For RIFF streams, `op_count` is `2` (`riff_size` at offset 4, `data_size` at
+/// offset 40 or 64). For RF64 streams, `op_count` is `3` (`ds64` `riff_size` at
+/// 20..28, `data_size` at 28..36, and `sample_count` at 36..44; `table_length`
+/// at 44..48 is already `0`).
+@derive(Eq)
+pub struct PatchPlan {
+    /// Container format emitted by the writer.
+    pub container: ContainerFormat
+    /// True when a single trailing `0x00` pad byte must follow the odd `data` chunk.
+    pub pad_byte: bool
+    /// Exact byte length of the `data` chunk payload (excluding any pad byte).
+    pub data_bytes: u64
+    /// Value written to the RIFF size field or RF64 `ds64.riff_size` field (`total_bytes - 8`).
+    pub riff_size: u64
+    /// Number of interleaved frames written (`data_bytes / block_align`).
+    pub sample_count: u64
+    /// Final stream byte count including header, `data` payload, and optional pad byte.
+    pub total_bytes: u64
+    /// Ordered patch operations (valid slice is `ops[0..op_count]`).
+    pub ops: [PatchOp; 3]
+    /// Number of valid patch operations in `ops`.
+    pub op_count: u8
+}
+
+/// Build a 4-byte little-endian `PatchOp`.
+priv fn patch_u32_le(offset: u64, value: u32) -> PatchOp {
+    let bytes: [u8; 8] = [0; 8]
+    write_u32_le(mut bytes, 0, value)
+    PatchOp { offset: offset, len: 4, bytes: bytes }
+}
+
+/// Build an 8-byte little-endian `PatchOp`.
+priv fn patch_u64_le(offset: u64, value: u64) -> PatchOp {
+    let bytes: [u8; 8] = [0; 8]
+    write_u64_le(mut bytes, 0, value)
+    PatchOp { offset: offset, len: 8, bytes: bytes }
+}
+
+/// Apply all patch operations in `plan` to an in-memory `Bytes` buffer.
+/// Bounds-checks every patch operation before writing.
+pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> () fails { Error } {
+    if target.len() < plan.total_bytes {
+        fail .UnexpectedEof
+    }
+    let count = plan.op_count.to_u64()
+    if count > 3 {
+        fail .InvalidChunk("invalid patch operation count")
+    }
+    let i: u64 = 0
+    while (i < count) {
+        let op = plan.ops[i]
+        if op.len != 4 && op.len != 8 {
+            fail .InvalidChunk("invalid patch operation length")
+        }
+        let n = op.len.to_u64()
+        let end = std.u64.checked_add(op.offset, n) catch {
+            std.Overflow => fail .TooLarge,
+        }
+        if end > target.len() {
+            fail .UnexpectedEof
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < count) {
+        let op = plan.ops[j]
+        let n = op.len.to_u64()
+        let k: u64 = 0
+        while (k < n) {
+            target.set(op.offset + k, op.bytes[k])
+            k += 1
+        }
+        j += 1
+    }
+}
+
+/// Linear streaming WAV/RF64 writer tracking exact byte counts and returning a `PatchPlan`.
+///
+/// Must be explicitly consumed via `finalize(move w)`, `finalize_into(move w, mut sink)`,
+/// or `abort(move w)`. On any write/flush error, the writer latches the first error in
+/// `poison` and rejects all subsequent writes and finalization with that root error.
+pub linear struct WavWriter {
+    priv spec: WavSpec
+    priv container: ContainerFormat
+    priv data_size_offset: u64
+    priv header_len: u64
+    priv data_bytes: u64
+    priv i16_scratch: std.bytes.Bytes
+    priv poison: Option<Error>
+}
+
+/// Create a new RIFF/WAVE writer for `spec`, returning the writer and initial header bytes.
+pub fn WavWriter.new(spec: WavSpec) -> (WavWriter, Vec<u8>) fails { Error } {
+    WavWriter.new_with_container(spec, .Riff)?
+}
+
+/// Create a new RF64/WAVE writer for `spec`, returning the writer and initial header bytes.
+pub fn WavWriter.new_rf64(spec: WavSpec) -> (WavWriter, Vec<u8>) fails { Error } {
+    WavWriter.new_with_container(spec, .Rf64)?
+}
+
+/// Create a new WAV writer for `spec` and `container`, returning the writer and initial header bytes.
+pub fn WavWriter.new_with_container(spec: WavSpec, container: ContainerFormat) -> (WavWriter, Vec<u8>) fails { Error } {
+    let (header, data_size_offset) = build_header(spec, container)?
+    let header_len = header.len()
+    let writer = WavWriter {
+        spec: spec,
+        container: container,
+        data_size_offset: data_size_offset,
+        header_len: header_len,
+        data_bytes: 0,
+        i16_scratch: std.bytes.Bytes.new(),
+        poison: .None,
+    }
+    (writer, header)
+}
+
+/// Return the writer's validated `WavSpec`.
+pub fn WavWriter.spec(w: WavWriter) -> WavSpec {
+    w.spec
+}
+
+/// Return the writer's container format (`Riff` or `Rf64`).
+pub fn WavWriter.container(w: WavWriter) -> ContainerFormat {
+    w.container
+}
+
+/// Return the number of sample payload bytes written so far (excluding header and pad).
+pub fn WavWriter.data_bytes(w: WavWriter) -> u64 {
+    w.data_bytes
+}
+
+/// Return the length in bytes of the emitted header (44, 68, 80, or 104).
+pub fn WavWriter.header_len(w: WavWriter) -> u64 {
+    w.header_len
+}
+
+/// Return the first latched error if the writer is poisoned.
+pub fn WavWriter.poison_error(w: WavWriter) -> Option<Error> {
+    match w.poison {
+        .Some(err) => .Some(clone_error(err)),
+        .None => .None,
+    }
+}
+
+/// Clone an `Error` value explicitly so poisoned errors can be surfaced without clearing them.
+priv fn clone_error(err: Error) -> Error {
+    match err {
+        .InvalidHeader(reason) => .InvalidHeader(reason.clone()),
+        .InvalidChunk(reason) => .InvalidChunk(reason.clone()),
+        .UnsupportedFormat(tag) => .UnsupportedFormat(tag),
+        .UnsupportedBits(bits) => .UnsupportedBits(bits),
+        .InvalidSampleFormat => .InvalidSampleFormat,
+        .TooWide => .TooWide,
+        .UnfinishedSample => .UnfinishedSample,
+        .TooLarge => .TooLarge,
+        .UnexpectedEof => .UnexpectedEof,
+        .BufferLimitExceeded => .BufferLimitExceeded,
+        .Poisoned => .Poisoned,
+    }
+}
+
+/// Fail with the latched poison error if present.
+priv fn check_not_poisoned(w: WavWriter) -> () fails { Error } {
+    match w.poison {
+        .Some(err) => fail clone_error(err),
+        .None => (),
+    }
+}
+
+/// Latch the first error on `w` and fail with it.
+priv fn latch_writer_error(mut w: WavWriter, move err: Error) -> () fails { Error } {
+    if w.poison is .None {
+        w.poison = .Some(clone_error(err))
+    }
+    fail err
+}
+
+/// Record `written` bytes onto `w.data_bytes` using checked arithmetic.
+priv fn record_data_bytes(mut w: WavWriter, written: u64) -> () fails { Error } {
+    let next = std.u64.checked_add(w.data_bytes, written) catch {
+        std.Overflow => {
+            latch_writer_error(mut w, .TooLarge)?
+            return
+        },
+    }
+    w.data_bytes = next
+}
+
+/// Write one raw unsigned 8-bit PCM byte (with 0x80 bias) into `sink`.
+pub fn WavWriter.write_sample_u8(mut w: WavWriter, sample: u8, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let tmp: [u8; 4] = [0; 4]
+    let n = encode_u8(sample, w.spec, mut tmp) catch {
+        err => {
+            latch_writer_error(mut w, err)?
+            return
+        },
+    }
+    record_data_bytes(mut w, n)?
+    sink.push_bytes(tmp[0..n])
+}
+
+/// Write one signed `i8` sample into `sink` (applies 0x80 bias for 8-bit PCM).
+pub fn WavWriter.write_sample_i8(mut w: WavWriter, sample: i8, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let tmp: [u8; 4] = [0; 4]
+    let n = encode_i8(sample, w.spec, mut tmp) catch {
+        err => {
+            latch_writer_error(mut w, err)?
+            return
+        },
+    }
+    record_data_bytes(mut w, n)?
+    sink.push_bytes(tmp[0..n])
+}
+
+/// Write one signed `i16` sample into `sink` (range-checked for 8-bit PCM).
+pub fn WavWriter.write_sample_i16(mut w: WavWriter, sample: i16, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let tmp: [u8; 4] = [0; 4]
+    let n = encode_i16(sample, w.spec, mut tmp) catch {
+        err => {
+            latch_writer_error(mut w, err)?
+            return
+        },
+    }
+    record_data_bytes(mut w, n)?
+    sink.push_bytes(tmp[0..n])
+}
+
+/// Write one signed `i32` sample into `sink` (range-checked for 8/16/24-bit PCM).
+pub fn WavWriter.write_sample_i32(mut w: WavWriter, sample: i32, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let tmp: [u8; 4] = [0; 4]
+    let n = encode_i32(sample, w.spec, mut tmp) catch {
+        err => {
+            latch_writer_error(mut w, err)?
+            return
+        },
+    }
+    record_data_bytes(mut w, n)?
+    sink.push_bytes(tmp[0..n])
+}
+
+/// Write one 32-bit IEEE 754 float sample bit-exactly into `sink`.
+pub fn WavWriter.write_sample_f32(mut w: WavWriter, sample: f32, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let tmp: [u8; 4] = [0; 4]
+    let n = encode_f32(sample, w.spec, mut tmp) catch {
+        err => {
+            latch_writer_error(mut w, err)?
+            return
+        },
+    }
+    record_data_bytes(mut w, n)?
+    sink.push_bytes(tmp[0..n])
+}
+
+/// Clamp an `i16` sample count hint into a bounded byte capacity (`<= MAX_I16_BUFFER`).
+pub fn clamp_i16_buffer_bytes(sample_count_hint: u32) -> u64 {
+    let wanted = sample_count_hint.to_u64() * 2
+    if wanted > MAX_I16_BUFFER { MAX_I16_BUFFER } else { wanted }
+}
+
+/// Compute the final `PatchPlan` for a writer state without altering any buffer.
+priv fn compute_patch_plan(
+    spec: WavSpec,
+    container: ContainerFormat,
+    header_len: u64,
+    data_size_offset: u64,
+    data_bytes: u64,
+) -> PatchPlan fails { Error } {
+    let bps = WavSpec.bytes_per_sample(spec).to_u64()
+    if bps == 0 || data_bytes % bps != 0 {
+        fail .UnfinishedSample
+    }
+    let frame_bytes = bps * spec.channels.to_u64()
+    if data_bytes % frame_bytes != 0 {
+        fail .UnfinishedSample
+    }
+    let pad_byte = (data_bytes % 2) == 1
+    let pad_len: u64 = if pad_byte { 1 } else { 0 }
+    let with_data = std.u64.checked_add(header_len, data_bytes) catch {
+        std.Overflow => fail .TooLarge,
+    }
+    let total_bytes = std.u64.checked_add(with_data, pad_len) catch {
+        std.Overflow => fail .TooLarge,
+    }
+    if total_bytes < 8 {
+        fail .TooLarge
+    }
+    let riff_size = total_bytes - 8
+    let sample_count = data_bytes / frame_bytes
+    let empty = PatchOp { offset: 0, len: 0, bytes: [0; 8] }
+
+    match container {
+        .Riff => {
+            if data_bytes > std.u32.MAX_U64 || riff_size > std.u32.MAX_U64 {
+                fail .TooLarge
+            }
+            let op0 = patch_u32_le(RIFF_SIZE_OFFSET, riff_size.to_u32())
+            let op1 = patch_u32_le(data_size_offset, data_bytes.to_u32())
+            PatchPlan {
+                container: .Riff,
+                pad_byte: pad_byte,
+                data_bytes: data_bytes,
+                riff_size: riff_size,
+                sample_count: sample_count,
+                total_bytes: total_bytes,
+                ops: [op0, op1, empty],
+                op_count: 2,
+            }
+        },
+        .Rf64 => {
+            let op0 = patch_u64_le(RF64_DS64_PAYLOAD_OFFSET, riff_size)
+            let op1 = patch_u64_le(RF64_DS64_PAYLOAD_OFFSET + 8, data_bytes)
+            let op2 = patch_u64_le(RF64_DS64_PAYLOAD_OFFSET + 16, sample_count)
+            PatchPlan {
+                container: .Rf64,
+                pad_byte: pad_byte,
+                data_bytes: data_bytes,
+                riff_size: riff_size,
+                sample_count: sample_count,
+                total_bytes: total_bytes,
+                ops: [op0, op1, op2],
+                op_count: 3,
+            }
+        },
+    }
+}
+
+/// Consume the linear writer, verify frame alignment and container size limits,
+/// and return the exact `PatchPlan` (plus whether a trailing pad byte is needed).
+/// Fails with the latched root error if the writer was poisoned.
+pub fn WavWriter.finalize(move w: WavWriter) -> PatchPlan fails { Error } {
+    let WavWriter { spec, container, data_size_offset, header_len, data_bytes, i16_scratch, poison } = w
+    let _ = i16_scratch
+    match poison {
+        .Some(err) => fail err,
+        .None => compute_patch_plan(spec, container, header_len, data_size_offset, data_bytes)?,
+    }
+}
+
+/// Consume the linear writer, append the word-alignment pad byte to `sink` if needed,
+/// and patch the RIFF/RF64 header in `sink` in place.
+pub fn WavWriter.finalize_into(move w: WavWriter, mut sink: std.bytes.Bytes) -> PatchPlan fails { Error } {
+    let plan = WavWriter.finalize(move w)?
+    let pad_len: u64 = if plan.pad_byte { 1 } else { 0 }
+    let final_len = std.u64.checked_add(sink.len(), pad_len) catch {
+        std.Overflow => fail .TooLarge,
+    }
+    if final_len < plan.total_bytes {
+        fail .UnexpectedEof
+    }
+    if plan.pad_byte {
+        sink.push_byte(0)
+    }
+    PatchPlan.apply_bytes(plan, mut sink)?
+    plan
+}
+
+/// Explicitly discard a linear `WavWriter` without finalizing or emitting patch bytes.
+pub fn WavWriter.abort(move w: WavWriter) {
+    let WavWriter { spec, container, data_size_offset, header_len, data_bytes, i16_scratch, poison } = w
+    let _ = spec
+    let _ = container
+    let _ = data_size_offset
+    let _ = header_len
+    let _ = data_bytes
+    let _ = i16_scratch
+    let _ = poison
+}
+
+/// Linear buffered writer for a batch of `i16` samples, recycling `WavWriter`'s scratch buffer.
+///
+/// The buffer capacity is clamped to `MAX_I16_BUFFER` (2 MiB) so a huge hint cannot
+/// trigger an unbounded allocation. Must be consumed via `flush_into(move iw, mut w, mut sink)`
+/// or `cancel(move iw, mut w)`.
+pub linear struct I16Writer {
+    priv bytes: std.bytes.Bytes
+}
+
+/// Check out `w`'s recycled scratch buffer sized to at most `MAX_I16_BUFFER` bytes.
+pub fn WavWriter.take_i16_writer(mut w: WavWriter, sample_count_hint: u32) -> I16Writer {
+    let wanted = clamp_i16_buffer_bytes(sample_count_hint)
+    let buf = std.mem.take(mut w.i16_scratch)
+    buf.clear()
+    let sized = if buf.cap() < wanted {
+        // Allocate exact `wanted` instead of `buf.reserve(...)`, whose `next_grow_cap`
+        // doubles `cur` and can overshoot `MAX_I16_BUFFER` (e.g. 1.5 MiB -> 3 MiB).
+        std.bytes.Bytes.with_capacity(wanted)
+    } else {
+        buf
+    }
+    I16Writer { bytes: sized }
+}
+
+/// Return the current allocated byte capacity of the scratch buffer.
+pub fn I16Writer.capacity(iw: I16Writer) -> u64 {
+    iw.bytes.cap()
+}
+
+/// Return the number of buffered bytes currently queued in `iw`.
+pub fn I16Writer.len(iw: I16Writer) -> u64 {
+    iw.bytes.len()
+}
+
+/// Buffer one `i16` sample into `iw`, failing with `.BufferLimitExceeded` past `MAX_I16_BUFFER`.
+pub fn I16Writer.write_sample(mut iw: I16Writer, sample: i16) -> () fails { Error } {
+    let next_len = std.u64.checked_add(iw.bytes.len(), 2) catch {
+        std.Overflow => fail .BufferLimitExceeded,
+    }
+    if next_len > MAX_I16_BUFFER {
+        fail .BufferLimitExceeded
+    }
+    let bits = sample.to_u16()
+    iw.bytes.push_u16_le(bits)
+}
+
+/// Flush all buffered samples into `sink`, recycle the scratch buffer back into `w`,
+/// and latch any error onto `w.poison`.
+pub fn I16Writer.flush_into(move iw: I16Writer, mut w: WavWriter, mut sink: std.bytes.Bytes) -> () fails { Error } {
+    let I16Writer { bytes } = iw
+    let len = bytes.len()
+    if len == 0 {
+        bytes.clear()
+        w.i16_scratch = bytes
+        check_not_poisoned(w)?
+        return
+    }
+    match w.poison {
+        .Some(err) => {
+            bytes.clear()
+            w.i16_scratch = bytes
+            fail clone_error(err)
+        },
+        .None => (),
+    }
+    if w.spec.sample_format == .Int && w.spec.bits_per_sample == 16 {
+        let next = std.u64.checked_add(w.data_bytes, len) catch {
+            std.Overflow => {
+                bytes.clear()
+                w.i16_scratch = bytes
+                latch_writer_error(mut w, .TooLarge)?
+                return
+            },
+        }
+        sink.push_bytes(bytes.view_of())
+        w.data_bytes = next
+        bytes.clear()
+        w.i16_scratch = bytes
+        return
+    }
+    // Non-16-bit layouts keep exact per-sample conversion and range checks.
+    let i: u64 = 0
+    while (i + 2 <= len) {
+        let sample = read_i16_le(bytes.byte(i), bytes.byte(i + 1))
+        let res = try { WavWriter.write_sample_i16(mut w, sample, mut sink)? }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                bytes.clear()
+                w.i16_scratch = bytes
+                fail err
+            },
+        }
+        i += 2
+    }
+    bytes.clear()
+    w.i16_scratch = bytes
+}
+
+/// Discard buffered samples and return the recycled scratch buffer back into `w`.
+pub fn I16Writer.cancel(move iw: I16Writer, mut w: WavWriter) {
+    let I16Writer { bytes } = iw
+    bytes.clear()
+    w.i16_scratch = bytes
+}

@@ -1,0 +1,45 @@
+namespace fc.wav
+
+/// Failure while parsing, decoding, or writing a RIFF/WAVE or RF64 stream.
+@derive(Eq)
+pub enum Error {
+    /// The stream is not a valid RIFF/WAVE or RF64 container header.
+    InvalidHeader(str),
+    /// A chunk header, ds64 table, or declared size is malformed or inconsistent.
+    InvalidChunk(str),
+    /// The WAVE format tag or WAVEFORMATEXTENSIBLE subformat GUID is unsupported.
+    UnsupportedFormat(u16),
+    /// The sample bit depth is unsupported for the declared sample format.
+    UnsupportedBits(u16),
+    /// The requested sample type does not match the stream's sample format.
+    InvalidSampleFormat,
+    /// The sample value or container width does not fit the target type or bit depth.
+    TooWide,
+    /// The written byte count is not a whole number of interleaved frames.
+    UnfinishedSample,
+    /// A size or byte offset overflows 32-bit RIFF fields or 64-bit arithmetic.
+    TooLarge,
+    /// The stream ended before all required header or sample bytes were received.
+    UnexpectedEof,
+    /// A buffer limit, ds64 entry cap, or destination slice capacity was exceeded.
+    BufferLimitExceeded,
+    /// The decoder or writer previously failed and is latched in a poisoned state.
+    Poisoned,
+}
+
+/// Format an informative human-readable diagnostic for a WAV error.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .InvalidHeader(reason) => "invalid WAV header: $reason",
+        .InvalidChunk(reason) => "invalid WAV chunk: $reason",
+        .UnsupportedFormat(tag) => "unsupported WAVE format tag $tag",
+        .UnsupportedBits(bits) => "unsupported sample width $bits bits",
+        .InvalidSampleFormat => "sample type does not match the WAV format",
+        .TooWide => "sample does not fit the WAV bit depth or target type",
+        .UnfinishedSample => "sample count is not a multiple of the channel count",
+        .TooLarge => "WAV stream exceeds size limits",
+        .UnexpectedEof => "unexpected end of WAV stream",
+        .BufferLimitExceeded => "WAV buffer or table limit exceeded",
+        .Poisoned => "WAV decoder or writer is poisoned after an earlier error",
+    }
+}
