@@ -2,10 +2,15 @@ namespace fc.resize
 
 /// One axis' flat fixed-point coefficient table.
 ///
-/// For output `i`, taps are contiguous source indices starting at
-/// `source_starts[i]` with weights `weights[starts[i]..starts[i + 1]]`.
-/// `starts` has length `out_size + 1` with trailing sentinel `weights.len()`.
+/// When `exact_box` is `false`, output `i` uses contiguous source indices starting at
+/// `source_starts[i]` with weights `weights[starts[i]..starts[i + 1]]`; `starts` has
+/// length `out_size + 1` with trailing sentinel `weights.len()`.
+///
+/// When `exact_box` is `true`, `weights` is empty and output `i` computes an exact
+/// unweighted integer box average over `starts[i]` contiguous source taps starting at
+/// `source_starts[i]` (used when any box window exceeds `QUANT` taps).
 priv struct CoefficientTable {
+    priv exact_box: bool
     priv starts: Vec<u32>
     priv source_starts: Vec<u32>
     priv weights: Vec<i32>
@@ -127,6 +132,85 @@ priv fn nearest_index(dst: u32, in_size: u32, out_size: u32) -> u64 {
     if q_lo < max_idx { q_lo } else { max_idx }
 }
 
+/// Computes `floor((a * b) / den)` using `std.u64.Wide` without intermediate overflow.
+priv fn wide_mul_div_u64(a: u64, b: u64, den: u64, width: u32, height: u32) -> u64 fails { Error } {
+    let num = std.u64.mul_wide(a, b)
+    let q_hi = num.hi / den
+    if q_hi > 0 {
+        fail .DimensionOverflow { width: width, height: height }
+    }
+    let r_hi = num.hi % den
+    let (q_lo, _rem) = std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: num.lo }, den) catch {
+        std.DivByZero => fail .DimensionOverflow { width: width, height: height },
+        std.Overflow => fail .DimensionOverflow { width: width, height: height },
+    }
+    q_lo
+}
+
+/// Exact half-open box window `(source_start, tap_count)` for a downscale (`in_size > out_size`).
+///
+/// Matches `box_weight` membership `-0.5 < ((2*s + 1)*out - (2*o + 1)*in) / (2*in) <= 0.5`
+/// using exact 128-bit integer arithmetic in O(1) per output index.
+priv fn box_window_range(output: u32, in_size: u32, out_size: u32) -> (u32, u32) fails { Error } {
+    let o = output.to_u64()
+    let in_u64 = in_size.to_u64()
+    let out_u64 = out_size.to_u64()
+    let lo_num = wide_mul_div_u64(2 * o, in_u64, out_u64, in_size, out_size)?
+    let s_min = (lo_num + 1) / 2
+    let hi_num = wide_mul_div_u64(2 * (o + 1), in_u64, out_u64, in_size, out_size)?
+    if hi_num == 0 || s_min >= in_u64 {
+        let fallback = nearest_index(output, in_size, out_size)
+        return (fallback.to_u32(), 1)
+    }
+    let s_max_raw = (hi_num - 1) / 2
+    let s_max = if s_max_raw < in_u64 { s_max_raw } else { in_u64 - 1 }
+    if s_min > s_max {
+        let fallback = nearest_index(output, in_size, out_size)
+        return (fallback.to_u32(), 1)
+    }
+    let count = s_max - s_min + 1
+    if count > std.u32.MAX.to_u64() {
+        fail .DimensionOverflow { width: in_size, height: out_size }
+    }
+    (s_min.to_u32(), count.to_u32())
+}
+
+/// Builds an exact unweighted box table if any window has more than `QUANT` taps.
+///
+/// Avoids quantizing equal weights below 1 quantum (which turns box averaging into
+/// selective sampling) and skips allocating dead `weights`/`scratch` vectors.
+priv fn try_build_exact_box_table(in_size: u32, out_size: u32) -> Option<CoefficientTable> fails { Error } {
+    if in_size <= out_size {
+        return .None
+    }
+    // Interval width is in_size / out_size, so max taps <= floor(in_size / out_size) + 1.
+    if in_size.to_u64() / out_size.to_u64() + 1 <= QUANT.to_u64() {
+        return .None
+    }
+    let out_u64 = out_size.to_u64()
+    let counts = Vec.with_capacity<u32>(out_u64)
+    let source_starts = Vec.with_capacity<u32>(out_u64)
+    let needs_exact = false
+    let q_u64 = QUANT.to_u64()
+    for output in 0..out_size {
+        let (start, count) = box_window_range(output, in_size, out_size)?
+        if count.to_u64() > q_u64 {
+            needs_exact = true
+        }
+        source_starts.push(start)
+        counts.push(count)
+    }
+    if !needs_exact {
+        return .None
+    }
+    .Some(CoefficientTable {
+        exact_box: true,
+        starts: counts,
+        source_starts: source_starts,
+        weights: [],
+    })
+}
+
 /// Identity table containing one full-weight tap (`QUANT`) per output index.
 priv fn identity_table(in_size: u32) -> CoefficientTable {
     let n = in_size.to_u64()
@@ -141,6 +225,7 @@ priv fn identity_table(in_size: u32) -> CoefficientTable {
     }
     starts.push(in_size)
     CoefficientTable {
+        exact_box: false,
         starts: starts,
         source_starts: source_starts,
         weights: weights,
@@ -260,6 +345,12 @@ priv fn build_coefficient_table(
     if max_total_taps > std.u32.MAX.to_u64() {
         fail .DimensionOverflow { width: in_size, height: out_size }
     }
+    if filter == .Box {
+        match try_build_exact_box_table(in_size, out_size)? {
+            .Some(tbl) => return tbl,
+            .None => (),
+        }
+    }
     let starts = Vec.with_capacity<u32>(out_u64 + 1)
     let source_starts = Vec.with_capacity<u32>(out_u64)
     let weights = Vec.with_capacity<i32>(max_total_taps)
@@ -367,6 +458,7 @@ priv fn build_coefficient_table(
     }
     starts.push(total.to_u32())
     CoefficientTable {
+        exact_box: false,
         starts: starts,
         source_starts: source_starts,
         weights: weights,

@@ -738,6 +738,103 @@ priv fn pass_h_u16_4(src: [u8], src_h: u64, src_stride: u64, mut dst: [u8], dst_
     }
 }
 
+/// Rounds (`+ count / 2`) and divides an exact-box 8-bit `u64` sum.
+priv fn finish_box_u8(sum: u64, count: u64) -> u8 {
+    let rounded = (sum + count / 2) / count
+    if rounded > 255 { 255 } else { rounded.to_u8() }
+}
+
+/// Rounds (`+ count / 2`) and divides an exact-box 16-bit `u64` sum.
+priv fn finish_box_u16(sum: u64, count: u64) -> u16 {
+    let rounded = (sum + count / 2) / count
+    if rounded > 65535 { 65535 } else { rounded.to_u16() }
+}
+
+/// Exact unweighted vertical box pass for windows exceeding `QUANT` taps.
+priv fn pass_v_exact_box(
+    pt: PixelType,
+    src: [u8],
+    src_w: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_h: u64,
+    dst_stride: u64,
+    table: CoefficientTable,
+) {
+    let ch = pt.channels()
+    let bpp = pt.size()
+    let is_u16 = bpp != ch
+    for dst_y in 0..dst_h {
+        let src_start = table.source_starts[dst_y].to_u64()
+        let count = table.starts[dst_y].to_u64()
+        let d_row = dst_y * dst_stride
+        for x in 0..src_w {
+            let x_off = x * bpp
+            if !is_u16 {
+                for c in 0..ch {
+                    let acc: u64 = 0
+                    for t in 0..count {
+                        acc += src[(src_start + t) * src_stride + x_off + c].to_u64()
+                    }
+                    dst[d_row + x_off + c] = finish_box_u8(acc, count)
+                }
+            } else {
+                for c in 0..ch {
+                    let c_off = c * 2
+                    let acc: u64 = 0
+                    for t in 0..count {
+                        acc += load_u16_le(src, (src_start + t) * src_stride + x_off + c_off).to_u64()
+                    }
+                    store_u16_le(mut dst, d_row + x_off + c_off, finish_box_u16(acc, count))
+                }
+            }
+        }
+    }
+}
+
+/// Exact unweighted horizontal box pass for windows exceeding `QUANT` taps.
+priv fn pass_h_exact_box(
+    pt: PixelType,
+    src: [u8],
+    src_h: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_w: u64,
+    dst_stride: u64,
+    table: CoefficientTable,
+) {
+    let ch = pt.channels()
+    let bpp = pt.size()
+    let is_u16 = bpp != ch
+    for y in 0..src_h {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        for dst_x in 0..dst_w {
+            let src_start = table.source_starts[dst_x].to_u64()
+            let count = table.starts[dst_x].to_u64()
+            let d_off = d_row + dst_x * bpp
+            if !is_u16 {
+                for c in 0..ch {
+                    let acc: u64 = 0
+                    for t in 0..count {
+                        acc += src[s_row + (src_start + t) * bpp + c].to_u64()
+                    }
+                    dst[d_off + c] = finish_box_u8(acc, count)
+                }
+            } else {
+                for c in 0..ch {
+                    let c_off = c * 2
+                    let acc: u64 = 0
+                    for t in 0..count {
+                        acc += load_u16_le(src, s_row + (src_start + t) * bpp + c_off).to_u64()
+                    }
+                    store_u16_le(mut dst, d_off + c_off, finish_box_u16(acc, count))
+                }
+            }
+        }
+    }
+}
+
 /// Dispatches the specialized vertical pass for `pt`.
 priv fn dispatch_vertical(
     pt: PixelType,
@@ -749,6 +846,10 @@ priv fn dispatch_vertical(
     dst_stride: u64,
     table: CoefficientTable,
 ) {
+    if table.exact_box {
+        pass_v_exact_box(pt, src, src_w, src_stride, mut dst, dst_h, dst_stride, table)
+        return
+    }
     match pt {
         .U8 => pass_v_u8_1(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
         .U8x2 => pass_v_u8_2(src, src_w, src_stride, mut dst, dst_h, dst_stride, table),
@@ -772,6 +873,10 @@ priv fn dispatch_horizontal(
     dst_stride: u64,
     table: CoefficientTable,
 ) {
+    if table.exact_box {
+        pass_h_exact_box(pt, src, src_h, src_stride, mut dst, dst_w, dst_stride, table)
+        return
+    }
     match pt {
         .U8 => pass_h_u8_1(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
         .U8x2 => pass_h_u8_2(src, src_h, src_stride, mut dst, dst_w, dst_stride, table),
@@ -1009,27 +1114,18 @@ priv fn check_yuv420p_preflight(
     let sw = sy_spec.width()
     let sh = sy_spec.height()
     let src_all = checked_add_u64(
-        checked_image_bytes(sw, sh, .U8)?,
-        checked_mul_u64(2, checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8)?, sw, sh)?,
+        sy_spec.required_bytes(),
+        checked_mul_u64(2, suv_spec.required_bytes(), sw, sh)?,
         sw,
         sh,
     )?
     let dst_all = checked_add_u64(
-        checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?,
-        checked_mul_u64(2, checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8)?, sw, sh)?,
+        dy_spec.required_bytes(),
+        checked_mul_u64(2, duv_spec.required_bytes(), sw, sh)?,
         sw,
         sh,
     )?
-    let y_io = checked_add_u64(checked_image_bytes(sw, sh, .U8)?, checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?, sw, sh)?
-    let uv_io = checked_add_u64(
-        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8)?,
-        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8)?,
-        sw,
-        sh,
-    )?
-    let y_tables = y_b.base_bytes - y_io
-    let uv_tables = uv_b.base_bytes - uv_io
-    let tables = if y_tables >= uv_tables { y_tables } else { uv_tables }
+    let tables = if y_b.table_bytes >= uv_b.table_bytes { y_b.table_bytes } else { uv_b.table_bytes }
     let max_conv = if y_b.conv_bytes >= uv_b.conv_bytes { y_b.conv_bytes } else { uv_b.conv_bytes }
     let base_all = checked_add_u64(checked_add_u64(src_all, dst_all, sw, sh)?, tables, sw, sh)?
     let total = checked_add_u64(base_all, max_conv, sw, sh)?
@@ -1129,28 +1225,9 @@ priv fn check_nv12_preflight(
     let uv_b = compute_peak_breakdown(suv_spec, duv_spec, chroma_opts)?
     let sw = sy_spec.width()
     let sh = sy_spec.height()
-    let src_all = checked_add_u64(
-        checked_image_bytes(sw, sh, .U8)?,
-        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8x2)?,
-        sw,
-        sh,
-    )?
-    let dst_all = checked_add_u64(
-        checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?,
-        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8x2)?,
-        sw,
-        sh,
-    )?
-    let y_io = checked_add_u64(checked_image_bytes(sw, sh, .U8)?, checked_image_bytes(dy_spec.width(), dy_spec.height(), .U8)?, sw, sh)?
-    let uv_io = checked_add_u64(
-        checked_image_bytes(suv_spec.width(), suv_spec.height(), .U8x2)?,
-        checked_image_bytes(duv_spec.width(), duv_spec.height(), .U8x2)?,
-        sw,
-        sh,
-    )?
-    let y_tables = y_b.base_bytes - y_io
-    let uv_tables = uv_b.base_bytes - uv_io
-    let tables = if y_tables >= uv_tables { y_tables } else { uv_tables }
+    let src_all = checked_add_u64(sy_spec.required_bytes(), suv_spec.required_bytes(), sw, sh)?
+    let dst_all = checked_add_u64(dy_spec.required_bytes(), duv_spec.required_bytes(), sw, sh)?
+    let tables = if y_b.table_bytes >= uv_b.table_bytes { y_b.table_bytes } else { uv_b.table_bytes }
     let max_conv = if y_b.conv_bytes >= uv_b.conv_bytes { y_b.conv_bytes } else { uv_b.conv_bytes }
     let base_all = checked_add_u64(checked_add_u64(src_all, dst_all, sw, sh)?, tables, sw, sh)?
     let total = checked_add_u64(base_all, max_conv, sw, sh)?

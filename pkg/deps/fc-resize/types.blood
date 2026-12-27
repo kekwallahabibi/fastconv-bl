@@ -465,12 +465,16 @@ priv fn is_nearest_alg(alg: Alg) -> bool {
 @derive(Copy)
 priv struct PeakBreakdown {
     priv base_bytes: u64
+    priv table_bytes: u64
     priv alpha_bytes: u64
     priv conv_bytes: u64
     priv total_bytes: u64
 }
 
 /// Computes the checked peak-byte breakdown for a single packed resize.
+///
+/// Source and destination I/O are charged by their validated strided footprints
+/// (`required_bytes()`); tightly packed internal scratch buffers use logical sizes.
 priv fn compute_peak_breakdown(src: ImageSpec, dst: ImageSpec, opts: Options) -> PeakBreakdown fails { Error } {
     if src.pixel_type() != dst.pixel_type() {
         fail .PixelTypeMismatch { source: src.pixel_type(), destination: dst.pixel_type() }
@@ -481,13 +485,13 @@ priv fn compute_peak_breakdown(src: ImageSpec, dst: ImageSpec, opts: Options) ->
     let dw = dst.width()
     let dh = dst.height()
     let src_logical = checked_image_bytes(sw, sh, pt)?
-    let dst_logical = checked_image_bytes(dw, dh, pt)?
-    let io_bytes = checked_add_u64(src_logical, dst_logical, sw, sh)?
+    let io_bytes = checked_add_u64(src.required_bytes(), dst.required_bytes(), sw, sh)?
     let identity = sw == dw && sh == dh
     let nearest = is_nearest_alg(opts.alg())
     if identity || nearest {
         return PeakBreakdown {
             base_bytes: io_bytes,
+            table_bytes: 0,
             alpha_bytes: 0,
             conv_bytes: 0,
             total_bytes: io_bytes,
@@ -509,6 +513,7 @@ priv fn compute_peak_breakdown(src: ImageSpec, dst: ImageSpec, opts: Options) ->
     let total_bytes = checked_add_u64(base_bytes, scratch, sw, dh)?
     PeakBreakdown {
         base_bytes: base_bytes,
+        table_bytes: table_bytes,
         alpha_bytes: alpha_bytes,
         conv_bytes: conv_bytes,
         total_bytes: total_bytes,
@@ -517,8 +522,8 @@ priv fn compute_peak_breakdown(src: ImageSpec, dst: ImageSpec, opts: Options) ->
 
 /// Computes and checks an upper bound on all simultaneously live bytes before allocating.
 ///
-/// Charges `src_logical + dst_logical + alpha_bytes + conv_bytes + table_bytes` against
-/// `options.max_bytes()` and fails `Error.MemoryLimitExceeded` if over budget.
+/// Charges `src.required_bytes() + dst.required_bytes() + alpha_bytes + conv_bytes + table_bytes`
+/// against `options.max_bytes()` and fails `Error.MemoryLimitExceeded` if over budget.
 pub fn preflight_peak_bytes(src: ImageSpec, dst: ImageSpec, options: Options) -> u64 fails { Error } {
     let b = compute_peak_breakdown(src, dst, options)?
     if b.total_bytes > options.max_bytes() {

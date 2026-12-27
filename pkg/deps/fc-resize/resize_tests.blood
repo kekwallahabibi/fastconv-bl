@@ -51,6 +51,12 @@ priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
     }
 }
 
+priv fn assert_all_eq(buf: [u8], sentinel: u8) {
+    for i in 0..buf.len {
+        assert buf[i] == sentinel
+    }
+}
+
 priv fn assert_padding_untouched(buf: [u8], row_bytes: u64, stride: u64, height: u32, sentinel: u8) {
     for y in 0..height.to_u64() {
         let base = y * stride
@@ -201,6 +207,24 @@ test "6 large box window averages both phases" {
     let want: Vec<u8> = [128]
     assert_bytes_eq(d_even.view_of(), want.view_of())
     assert_bytes_eq(d_odd.view_of(), want.view_of())
+
+    // Tap count exceeding QUANT (2 * QUANT = 2097152) uses exact integer box averaging.
+    let big_n: u64 = 2097152
+    let big_even = Vec.with_capacity<u8>(big_n)
+    let big_odd = Vec.with_capacity<u8>(big_n)
+    for i in 0..big_n {
+        if (i & 1) == 0 {
+            big_even.push(255)
+            big_odd.push(0)
+        } else {
+            big_even.push(0)
+            big_odd.push(255)
+        }
+    }
+    let big_d_even = resize_tight(big_even.view_of(), 2097152, 1, .U8, 1, 1, opts)?
+    let big_d_odd = resize_tight(big_odd.view_of(), 2097152, 1, .U8, 1, 1, opts)?
+    assert_bytes_eq(big_d_even.view_of(), want.view_of())
+    assert_bytes_eq(big_d_odd.view_of(), want.view_of())
 }
 
 test "7 box shared boundary exact integer membership" {
@@ -278,6 +302,16 @@ test "11 non uniform 2d gradient asymmetric and single axis paths" {
     assert both.len() == 33
     assert both[0] <= both[10]
     assert both[0] <= both[22]
+
+    // Exact non-constant two-axis Bilinear 3x3 -> 2x2 (weights 5/8 and 3/8 on both axes).
+    let exact_src: Vec<u8> = [
+        10, 40, 100,
+        70, 130, 190,
+        160, 220, 250,
+    ]
+    let exact_want: Vec<u8> = [48, 112, 149, 212]
+    let exact_got = resize_tight(exact_src.view_of(), 3, 3, .U8, 2, 2, opts)?
+    assert_bytes_eq(exact_got.view_of(), exact_want.view_of())
 
     // Reverse both axes (11x3 -> 7x5).
     let rev = resize_tight(both.view_of(), 11, 3, .U8, 7, 5, opts)?
@@ -491,9 +525,11 @@ test "15 yuv420p and nv12 resize chroma not premultiplied and odd rejected" {
         )?
     }
     assert e_yuv is .Err(.MemoryLimitExceeded { .. })
-    assert cap_dy[0] == 0x55 && cap_du[0] == 0x55 && cap_dv[0] == 0x55
+    assert_all_eq(cap_dy.view_of(), 0x55)
+    assert_all_eq(cap_du.view_of(), 0x55)
+    assert_all_eq(cap_dv.view_of(), 0x55)
 
-    // Short chroma dst fails atomically without modifying dst_y (YUV420p).
+    // Short chroma dst fails atomically without modifying dst_y or dst_v (YUV420p).
     let atomic_dy = Vec.filled<u8>(6 * 10, 0x55)
     let short_du = Vec.zeroed_u8(0)
     let atomic_dv = Vec.filled<u8>(3 * 7, 0x55)
@@ -504,7 +540,8 @@ test "15 yuv420p and nv12 resize chroma not premultiplied and odd rejected" {
         )?
     }
     assert e_short_u is .Err(.BufferTooSmall { .. })
-    assert atomic_dy[0] == 0x55
+    assert_all_eq(atomic_dy.view_of(), 0x55)
+    assert_all_eq(atomic_dv.view_of(), 0x55)
 
     // Short chroma dst fails atomically without modifying dst_y (NV12).
     let atomic_nv_dy = Vec.filled<u8>(4, 0x55)
@@ -516,7 +553,40 @@ test "15 yuv420p and nv12 resize chroma not premultiplied and odd rejected" {
         )?
     }
     assert e_short_uv is .Err(.BufferTooSmall { .. })
-    assert atomic_nv_dy[0] == 0x55
+    assert_all_eq(atomic_nv_dy.view_of(), 0x55)
+
+    // Strided YUV420p and NV12 footprints are charged to max_bytes.
+    let s420_pad = Yuv420Spec.strided(2, 2, 1024, 512, .Yuv420p)?
+    let y420_cap = opts.with_max_bytes(1024)?
+    let py = Vec.zeroed_u8(s420_pad.y_bytes())
+    let pu = Vec.zeroed_u8(s420_pad.chroma_bytes())
+    let pv = Vec.zeroed_u8(s420_pad.chroma_bytes())
+    let pdy = Vec.filled<u8>(s420_pad.y_bytes(), 0x55)
+    let pdu = Vec.filled<u8>(s420_pad.chroma_bytes(), 0x55)
+    let pdv = Vec.filled<u8>(s420_pad.chroma_bytes(), 0x55)
+    let e_pad420 = try {
+        r.resize_yuv420p(
+            py.view_of(), pu.view_of(), pv.view_of(), s420_pad,
+            mut pdy.view_of_mut(), mut pdu.view_of_mut(), mut pdv.view_of_mut(), s420_pad, y420_cap,
+        )?
+    }
+    assert e_pad420 is .Err(.MemoryLimitExceeded { .. })
+    assert_all_eq(pdy.view_of(), 0x55)
+    assert_all_eq(pdu.view_of(), 0x55)
+    assert_all_eq(pdv.view_of(), 0x55)
+
+    let snv_pad = Yuv420Spec.strided(2, 2, 1024, 512, .Nv12)?
+    let puv = Vec.zeroed_u8(snv_pad.chroma_bytes())
+    let pduv = Vec.filled<u8>(snv_pad.chroma_bytes(), 0x55)
+    let e_pad_nv = try {
+        r.resize_nv12(
+            py.view_of(), puv.view_of(), snv_pad,
+            mut pdy.view_of_mut(), mut pduv.view_of_mut(), snv_pad, y420_cap,
+        )?
+    }
+    assert e_pad_nv is .Err(.MemoryLimitExceeded { .. })
+    assert_all_eq(pdy.view_of(), 0x55)
+    assert_all_eq(pduv.view_of(), 0x55)
 
     // YUV420p charges max(y_tables, uv_tables) so 100000x2 -> 99998x2 fits under 6 MiB.
     let s_wide = Yuv420Spec.tight(100000, 2, .Yuv420p)?
@@ -582,6 +652,14 @@ test "16 512 mib cap rejections and scratch stays empty" {
     assert b0 is .Err(.InvalidBudget { limit: 0 })
     let b_hi = try { default_opts.with_max_bytes(std.i64.MAX.to_u64() + 1)? }
     assert b_hi is .Err(.InvalidBudget { .. })
+
+    // Strided buffer footprints are charged to max_bytes (tight 1x2 would be 4 bytes).
+    let strided_spec = ImageSpec.strided(1, 2, 1048576, .U8)?
+    let strided_cap = default_opts.with_max_bytes(4)?
+    let e_strided = try { preflight_peak_bytes(strided_spec, strided_spec, strided_cap)? }
+    assert e_strided is .Err(.MemoryLimitExceeded { required: 2097154, limit: 4 })
+    let exact_strided = preflight_peak_bytes(strided_spec, strided_spec, default_opts.with_max_bytes(2097154)?)?
+    assert exact_strided == 2097154
 }
 
 test "17 bounds validation errors and pixel type metadata" {
