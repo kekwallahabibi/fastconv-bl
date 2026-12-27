@@ -1,0 +1,362 @@
+namespace fc.jpeg_dec
+
+// Axis B entropy decoding:
+// - 8-bit fast-path Huffman lookup LUT (`[u16; 256]`) packed `(symbol << 8) | code_len`
+//   (`0` = miss -> fallback to canonical 9..=16-bit `mincode`/`maxcode`/`valptr`).
+// - 64-bit MSB-aligned buffered `BitReader` with byte-stuffing (`0xFF 0x00`),
+//   fill-byte (`0xFF 0xFF`) skipping, and exact unread-byte rollback via an
+//   8-slot raw-byte-start ring so `finish_pos()` and `restart()` always leave
+//   the outer marker parser aligned on the exact next marker byte.
+
+priv const LUT_BITS: u32 = 8
+priv const LUT_SIZE: u64 = 256
+
+priv struct HuffmanTable {
+    /// Fast-path lookup for 1..=8-bit codes: `(symbol << 8) | len`, `0` = miss.
+    priv lut: [u16; 256]
+    priv mincode: [i32; 17]
+    priv maxcode: [i32; 17]
+    priv valptr: [i32; 17]
+    priv symbols: Vec<u8>
+}
+
+priv fn build_huffman_table(counts: [u8; 16], move symbols: Vec<u8>) -> HuffmanTable fails { Error } {
+    let lut: [u16; 256] = [0; 256]
+    let mincode: [i32; 17] = [0; 17]
+    let maxcode: [i32; 17] = [-1; 17]
+    let valptr: [i32; 17] = [0; 17]
+    let code: i32 = 0
+    let index: i32 = 0
+    for len in 1..=16 {
+        let count = counts[len - 1].to_i32()
+        let limit: i32 = 1 << len.to_i32()
+        if count > 0 && (count > limit || code > limit - count) {
+            fail .Format("oversubscribed Huffman table")
+        }
+        valptr[len] = index
+        mincode[len] = code
+        if count > 0 {
+            if len <= 8 {
+                let shift = 8 - len
+                let span: u64 = 1 << shift
+                for j in 0..count {
+                    let sym_idx = (index + j).to_u64()
+                    if sym_idx >= symbols.len() {
+                        fail .Format("Huffman symbol count mismatch")
+                    }
+                    let sym = symbols[sym_idx]
+                    let entry = (sym.to_u16() << 8) | len.to_u16()
+                    let base = (code + j).to_u64() << shift
+                    for off in 0..span {
+                        lut[base + off] = entry
+                    }
+                }
+            }
+            code += count
+            maxcode[len] = code - 1
+        } else {
+            maxcode[len] = -1
+        }
+        index += count
+        code = code << 1
+    }
+    if index.to_u64() != symbols.len() {
+        fail .Format("Huffman symbol count mismatch")
+    }
+    HuffmanTable {
+        lut,
+        mincode,
+        maxcode,
+        valptr,
+        symbols,
+    }
+}
+
+priv struct BitReader {
+    priv pos: u64
+    priv buf: u64
+    priv bits_left: u32
+    priv hit_end: bool
+    priv strict: bool
+    /// Circular queue of raw byte offsets in `data` for real bytes currently
+    /// contributing at least one unread bit to `buf`.
+    /// Invariant: `ring_count == (bits_left + 7) / 8`.
+    priv byte_starts: [u64; 8]
+    priv ring_head: u64
+    priv ring_count: u64
+}
+
+priv fn new_bit_reader(pos: u64, strict: bool) -> BitReader {
+    BitReader {
+        pos,
+        buf: 0,
+        bits_left: 0,
+        hit_end: false,
+        strict,
+        byte_starts: [0; 8],
+        ring_head: 0,
+        ring_count: 0,
+    }
+}
+
+/// Fill `buf` from `data` while at least 8 bits of headroom remain and no
+/// real marker or EOF has been reached.
+/// Never consumes a real marker or EOF byte; leaves `pos` right at it.
+priv fn br_refill(mut r: BitReader, data: [u8]) {
+    let data_len = data.len()
+    while (r.bits_left <= 56 && !r.hit_end) {
+        if r.pos >= data_len {
+            r.hit_end = true
+            break
+        }
+        let byte = data[r.pos]
+        if byte != 0xFF {
+            let slot = (r.ring_head + r.ring_count) & 7
+            r.byte_starts[slot] = r.pos
+            r.ring_count += 1
+            r.pos += 1
+            r.buf |= byte.to_u64() << (56 - r.bits_left.to_u64())
+            r.bits_left += 8
+            continue
+        }
+        if r.pos + 1 >= data_len {
+            // Trailing lone 0xFF at end of stream: treat as scan end without consuming.
+            r.hit_end = true
+            break
+        }
+        let next = data[r.pos + 1]
+        if next == 0x00 {
+            // Byte-stuffed 0xFF data byte occupying 2 raw bytes.
+            let slot = (r.ring_head + r.ring_count) & 7
+            r.byte_starts[slot] = r.pos
+            r.ring_count += 1
+            r.pos += 2
+            let ff: u64 = 0xFF
+            r.buf |= ff << (56 - r.bits_left.to_u64())
+            r.bits_left += 8
+            continue
+        }
+        if next == 0xFF {
+            // Fill byte before another 0xFF; skip one 0xFF and re-examine.
+            r.pos += 1
+            continue
+        }
+        // Real marker: stop refilling and keep `pos` aimed at the marker's 0xFF.
+        r.hit_end = true
+        break
+    }
+}
+
+/// Discard `count` bits from the top of `buf` (caller ensures `count <= bits_left`).
+priv fn br_consume_real(mut r: BitReader, count: u32) {
+    let old_count = (r.bits_left + 7) / 8
+    r.bits_left -= count
+    if count >= 64 {
+        r.buf = 0
+    } else {
+        r.buf = r.buf << count.to_u64()
+    }
+    let new_count = (r.bits_left + 7) / 8
+    let popped = old_count - new_count
+    r.ring_head = (r.ring_head + popped.to_u64()) & 7
+    r.ring_count -= popped.to_u64()
+}
+
+/// Return `buf` with all positions past `bits_left` padded with `1`-bits
+/// (used in lenient mode after reaching a marker or EOF).
+priv fn br_padded_buf(r: BitReader) -> u64 {
+    if r.bits_left >= 64 {
+        r.buf
+    } else {
+        r.buf | (std.u64.MAX >> r.bits_left.to_u64())
+    }
+}
+
+priv fn br_get_bit(mut r: BitReader, data: [u8]) -> bool fails { Error } {
+    if r.bits_left == 0 {
+        br_refill(mut r, data)
+        if r.bits_left == 0 {
+            if r.strict {
+                fail .Format("truncated entropy data")
+            }
+            return true
+        }
+    }
+    let bit = (r.buf >> 63) == 1
+    br_consume_real(mut r, 1)
+    bit
+}
+
+priv fn br_get_bits(mut r: BitReader, data: [u8], count: u32) -> u32 fails { Error } {
+    if count == 0 {
+        return 0
+    }
+    if count > 32 {
+        fail .Format("bit read count out of range")
+    }
+    if r.bits_left < count {
+        br_refill(mut r, data)
+    }
+    if r.bits_left >= count {
+        let value = (r.buf >> (64 - count.to_u64())).to_u32()
+        br_consume_real(mut r, count)
+        return value
+    }
+    if r.strict {
+        fail .Format("truncated entropy data")
+    }
+    let value = (br_padded_buf(r) >> (64 - count.to_u64())).to_u32()
+    br_consume_real(mut r, r.bits_left)
+    value
+}
+
+priv fn huff_decode(table: HuffmanTable, mut reader: BitReader, data: [u8]) -> u8 fails { Error } {
+    if reader.bits_left < 16 && !reader.hit_end {
+        br_refill(mut reader, data)
+    }
+    let avail = reader.bits_left
+    // Strict mode checks the 8-bit fast LUT only when enough real bits exist;
+    // lenient mode pads missing tail bits with 1-bits to match T.81/libjpeg.
+    let peek8 = if avail >= LUT_BITS {
+        reader.buf >> 56
+    } else if reader.strict {
+        reader.buf >> 56
+    } else {
+        br_padded_buf(reader) >> 56
+    }
+    let entry = table.lut[peek8]
+    if entry != 0 {
+        let code_len = (entry & 0xFF).to_u32()
+        if code_len <= avail {
+            br_consume_real(mut reader, code_len)
+            return (entry >> 8).to_u8()
+        }
+        if reader.strict {
+            fail .Format("truncated entropy data")
+        }
+        br_consume_real(mut reader, avail)
+        return (entry >> 8).to_u8()
+    }
+    // Slow path: canonical 9..=16-bit code search using peeked 16 bits.
+    let peek16 = if avail >= 16 {
+        (reader.buf >> 48).to_i32()
+    } else if reader.strict {
+        if avail < 9 {
+            fail .Format("truncated entropy data")
+        }
+        (reader.buf >> 48).to_i32()
+    } else {
+        (br_padded_buf(reader) >> 48).to_i32()
+    }
+    for len in 9..=16 {
+        let max_c = table.maxcode[len]
+        if max_c < 0 {
+            continue
+        }
+        let code = peek16 >> (16 - len.to_i32())
+        if code <= max_c {
+            if len.to_u32() > avail {
+                if reader.strict {
+                    fail .Format("truncated entropy data")
+                }
+                br_consume_real(mut reader, avail)
+            } else {
+                br_consume_real(mut reader, len.to_u32())
+            }
+            let offset = code - table.mincode[len] + table.valptr[len]
+            if offset < 0 || offset.to_u64() >= table.symbols.len() {
+                if reader.strict {
+                    fail .Format("invalid Huffman code")
+                }
+                return 0
+            }
+            return table.symbols[offset.to_u64()]
+        }
+    }
+    // No 1..=16-bit code matched.
+    // In strict mode, if fewer than 16 real bits remain, distinguish truncated vs invalid.
+    if reader.strict {
+        if avail < 16 {
+            fail .Format("truncated entropy data")
+        }
+        fail .Format("invalid Huffman code")
+    }
+    if avail >= 16 {
+        br_consume_real(mut reader, 16)
+    } else {
+        br_consume_real(mut reader, avail)
+    }
+    0
+}
+
+/// Compute the exact raw byte offset in `data` after discarding any partial
+/// bits in the current byte and rolling back all completely unread real bytes.
+priv fn br_aligned_pos(r: BitReader) -> u64 {
+    let full_unread = (r.bits_left / 8).to_u64()
+    if full_unread == 0 {
+        r.pos
+    } else {
+        let idx = r.ring_count - full_unread
+        let slot = (r.ring_head + idx) & 7
+        r.byte_starts[slot]
+    }
+}
+
+/// Discard buffered bits and roll `pos` back to the exact next unread byte.
+priv fn br_align(mut r: BitReader) {
+    r.pos = br_aligned_pos(r)
+    r.buf = 0
+    r.bits_left = 0
+    r.ring_head = 0
+    r.ring_count = 0
+    r.hit_end = false
+}
+
+/// Consume the expected restart marker (`RST0..RST7`) after aligning.
+priv fn br_restart(mut r: BitReader, data: [u8], expected: u8) fails { Error } {
+    br_align(mut r)
+    let data_len = data.len()
+    let idx = r.pos
+    while (idx < data_len && data[idx] == 0xFF) {
+        idx += 1
+    }
+    if idx >= data_len {
+        if r.strict {
+            fail .Format("missing restart marker")
+        }
+        return
+    }
+    let marker = data[idx]
+    if r.pos == idx || marker < 0xD0 || marker > 0xD7 {
+        if r.strict {
+            fail .Format("missing restart marker")
+        }
+        return
+    }
+    if marker != 0xD0 + expected {
+        fail .Format("restart marker out of sequence")
+    }
+    r.pos = idx + 1
+}
+
+/// Final byte position for the outer marker parser after ending a scan.
+priv fn br_finish_pos(mut r: BitReader) -> u64 {
+    br_align(mut r)
+    r.pos
+}
+
+/// Sign-extension of a received magnitude (T.81 `EXTEND`).
+priv fn extend(value: u32, bits: u32) -> i32 {
+    if bits == 0 {
+        return 0
+    }
+    let one: i32 = 1
+    let shift = bits.to_i32()
+    let threshold = one << (shift - 1)
+    let raw = value.to_i32()
+    if raw < threshold {
+        raw - ((one << shift) - 1)
+    } else {
+        raw
+    }
+}

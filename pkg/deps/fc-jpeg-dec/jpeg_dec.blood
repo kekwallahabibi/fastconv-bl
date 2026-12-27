@@ -1,0 +1,109 @@
+namespace fc.jpeg_dec
+
+/// In-tree pure Blood JPEG (ITU-T T.81) baseline and progressive decoder.
+///
+/// Supports SOF0/SOF1 sequential and SOF2 progressive streams with 8-bit sample
+/// precision, 8-bit quantization tables, Huffman coding (8-bit fast LUT with
+/// 9..=16-bit canonical fallback), restart intervals (`RST0..RST7`), Adobe
+/// APP14 colour transforms, and direct `fc.yuv` reuse for standard YCbCr
+/// 4:4:4/4:2:2/4:2:0 and Luma (4:0:0) output to RGB/RGBA.
+pub struct JpegDecoder {
+    priv data: Vec<u8>
+    priv options: DecoderOptions
+    priv header: Option<HeaderSnapshot>
+}
+
+/// Create a decoder over an owned JPEG byte buffer with default options.
+pub fn JpegDecoder.new(move data: Vec<u8>) -> JpegDecoder {
+    JpegDecoder.new_with_options(move data, DecoderOptions.default())
+}
+
+/// Create a decoder over an owned JPEG byte buffer with explicit options.
+pub fn JpegDecoder.new_with_options(move data: Vec<u8>, options: DecoderOptions) -> JpegDecoder {
+    JpegDecoder {
+        data,
+        options,
+        header: .None,
+    }
+}
+
+/// Create a decoder by copying a borrowed byte slice after checking `MAX_INPUT_BYTES`.
+pub fn JpegDecoder.from_bytes(data: [u8]) -> JpegDecoder fails { Error } {
+    JpegDecoder.from_bytes_with_options(data, DecoderOptions.default())?
+}
+
+/// Create a decoder with explicit options by copying a borrowed slice after
+/// checking `MAX_INPUT_BYTES`.
+pub fn JpegDecoder.from_bytes_with_options(
+    data: [u8],
+    options: DecoderOptions,
+) -> JpegDecoder fails { Error } {
+    if data.len() > MAX_INPUT_BYTES {
+        fail .Limit("buffered JPEG input exceeds the decoder limit")
+    }
+    let copied = Vec.with_capacity<u8>(data.len())
+    for b in data {
+        copied.push(b)
+    }
+    JpegDecoder.new_with_options(move copied, options)
+}
+
+/// Parse markers up to the first scan header, populating `info()` and
+/// `input_colorspace()`. Scan entropy data is not decoded.
+pub fn JpegDecoder.decode_headers(mut d: JpegDecoder) fails { Error } {
+    let snapshot = parse_headers(d.data.view_of(), d.options)?
+    d.header = .Some(snapshot)
+}
+
+/// Frame dimensions, once headers have been parsed.
+pub fn JpegDecoder.info(d: JpegDecoder) -> Option<JpegInfo> {
+    match d.header {
+        .Some(snapshot) => .Some(snapshot.info),
+        .None => .None,
+    }
+}
+
+/// Detected input colour space, once headers have been parsed.
+pub fn JpegDecoder.input_colorspace(d: JpegDecoder) -> Option<ColorSpace> {
+    match d.header {
+        .Some(snapshot) => .Some(snapshot.input_colorspace),
+        .None => .None,
+    }
+}
+
+/// Bytes required for `decode_into` / `decode`, or `.None` before headers are
+/// parsed, on overflow, or when the requested output colour space is unsupported.
+pub fn JpegDecoder.output_buffer_size(d: JpegDecoder) -> Option<u64> {
+    let .Some(snapshot) = d.header else {
+        return .None
+    }
+    let output = effective_output(d.options)
+    if !is_supported_output(output) {
+        return .None
+    }
+    let w = snapshot.info.width.to_u64()
+    let h = snapshot.info.height.to_u64()
+    let ch = channels(output)
+    if h != 0 && w > MAX_SIGNED_LEN / h {
+        return .None
+    }
+    let pixels = w * h
+    if ch != 0 && pixels > MAX_SIGNED_LEN / ch {
+        return .None
+    }
+    .Some(pixels * ch)
+}
+
+/// Decode the full image into a freshly allocated pixel buffer.
+pub fn JpegDecoder.decode(mut d: JpegDecoder) -> Vec<u8> fails { Error } {
+    let (pixels, info, input) = decode_all_owned(d.data.view_of(), d.options)?
+    d.header = .Some(HeaderSnapshot { info, input_colorspace: input })
+    pixels
+}
+
+/// Decode the full image into caller-provided `dst` without corrupting header
+/// state if `dst` is too small or the requested output colour space is invalid.
+pub fn JpegDecoder.decode_into(mut d: JpegDecoder, mut dst: [u8]) fails { Error } {
+    let (info, input) = decode_all_into(d.data.view_of(), d.options, mut dst)?
+    d.header = .Some(HeaderSnapshot { info, input_colorspace: input })
+}

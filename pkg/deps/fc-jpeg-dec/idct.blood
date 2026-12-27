@@ -1,0 +1,115 @@
+namespace fc.jpeg_dec
+
+// Separable fixed-point inverse DCT (ITU-T T.81 clause 8 / Annex A).
+//
+// Each 1-D pass applies `a_k * cos((2n+1)k*pi/16)` scaled to Q14 fixed point
+// (`a_0 = 1/(2*sqrt(2))`, `a_k = 1/2` for `k > 0`). The row pass preserves 4
+// fractional bits (`Q14 -> Q4` with `(value + 512) >> 10`); the column pass
+// computes `Q4 * Q14 = Q18`, rounds `(value + 131072) >> 18`, adds the `+128`
+// level shift, and clamps to `0..=255`.
+//
+// Zero coefficients are skipped in both passes. All scratch arrays live on
+// the stack so `idct_block` performs zero heap allocations.
+
+priv const COEFF_Q14: [[i32; 8]; 8] = [
+    [5793, 5793, 5793, 5793, 5793, 5793, 5793, 5793],
+    [8035, 6811, 4551, 1598, -1598, -4551, -6811, -8035],
+    [7568, 3135, -3135, -7568, -7568, -3135, 3135, 7568],
+    [6811, -1598, -8035, -4551, 4551, 8035, 1598, -6811],
+    [5793, -5793, -5793, 5793, 5793, -5793, -5793, 5793],
+    [4551, -8035, 1598, 6811, -6811, -1598, 8035, -4551],
+    [3135, -7568, 7568, -3135, -3135, 7568, -7568, 3135],
+    [1598, -4551, 6811, -8035, 8035, -6811, 4551, -1598],
+]
+
+priv fn i64_to_i32_or_zero(value: i64) -> i32 {
+    if value < -2147483648 || value > 2147483647 {
+        0
+    } else {
+        value.to_i32()
+    }
+}
+
+/// Inverse-DCT one 8x8 block of dequantized raster-order coefficients into
+/// level-shifted (`+128`), clamped `0..=255` pixel samples.
+priv fn idct_block(input: [i32; 64], mut output: [u8; 64]) {
+    let temp: [i32; 64] = [0; 64]
+    for row in 0..8 {
+        let base = row * 8
+        let a0: i64 = 0
+        let a1: i64 = 0
+        let a2: i64 = 0
+        let a3: i64 = 0
+        let a4: i64 = 0
+        let a5: i64 = 0
+        let a6: i64 = 0
+        let a7: i64 = 0
+        for k in 0..8 {
+            let value = input[base + k].to_i64()
+            if value == 0 {
+                continue
+            }
+            let c = COEFF_Q14[k]
+            a0 += value * c[0].to_i64()
+            a1 += value * c[1].to_i64()
+            a2 += value * c[2].to_i64()
+            a3 += value * c[3].to_i64()
+            a4 += value * c[4].to_i64()
+            a5 += value * c[5].to_i64()
+            a6 += value * c[6].to_i64()
+            a7 += value * c[7].to_i64()
+        }
+        temp[base] = i64_to_i32_or_zero((a0 + 512) >> 10)
+        temp[base + 1] = i64_to_i32_or_zero((a1 + 512) >> 10)
+        temp[base + 2] = i64_to_i32_or_zero((a2 + 512) >> 10)
+        temp[base + 3] = i64_to_i32_or_zero((a3 + 512) >> 10)
+        temp[base + 4] = i64_to_i32_or_zero((a4 + 512) >> 10)
+        temp[base + 5] = i64_to_i32_or_zero((a5 + 512) >> 10)
+        temp[base + 6] = i64_to_i32_or_zero((a6 + 512) >> 10)
+        temp[base + 7] = i64_to_i32_or_zero((a7 + 512) >> 10)
+    }
+    for col in 0..8 {
+        let a0: i64 = 0
+        let a1: i64 = 0
+        let a2: i64 = 0
+        let a3: i64 = 0
+        let a4: i64 = 0
+        let a5: i64 = 0
+        let a6: i64 = 0
+        let a7: i64 = 0
+        for k in 0..8 {
+            let value = temp[k * 8 + col].to_i64()
+            if value == 0 {
+                continue
+            }
+            let c = COEFF_Q14[k]
+            a0 += value * c[0].to_i64()
+            a1 += value * c[1].to_i64()
+            a2 += value * c[2].to_i64()
+            a3 += value * c[3].to_i64()
+            a4 += value * c[4].to_i64()
+            a5 += value * c[5].to_i64()
+            a6 += value * c[6].to_i64()
+            a7 += value * c[7].to_i64()
+        }
+        output[col] = clamp_i64_sample((a0 + 131072) >> 18)
+        output[8 + col] = clamp_i64_sample((a1 + 131072) >> 18)
+        output[16 + col] = clamp_i64_sample((a2 + 131072) >> 18)
+        output[24 + col] = clamp_i64_sample((a3 + 131072) >> 18)
+        output[32 + col] = clamp_i64_sample((a4 + 131072) >> 18)
+        output[40 + col] = clamp_i64_sample((a5 + 131072) >> 18)
+        output[48 + col] = clamp_i64_sample((a6 + 131072) >> 18)
+        output[56 + col] = clamp_i64_sample((a7 + 131072) >> 18)
+    }
+}
+
+priv fn clamp_i64_sample(shifted: i64) -> u8 {
+    let val = shifted + 128
+    if val < 0 {
+        0
+    } else if val > 255 {
+        255
+    } else {
+        val.to_u8()
+    }
+}

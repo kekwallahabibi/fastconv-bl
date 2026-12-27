@@ -1,0 +1,262 @@
+namespace fc.jpeg_dec
+
+// Colour conversion: direct `fc.yuv` reuse for standard YCbCr 4:4:4 / 4:2:2 /
+// 4:2:0 and Luma (4:0:0) -> RGB/RGBA; direct fallback loop for non-standard
+// subsampling, RGB, CMYK, YCCK, and YCbCr -> Luma.
+
+priv fn luma_from_rgb(r: u8, g: u8, b: u8) -> u8 {
+    clamp_u8_i32((77 * r.to_i32() + 150 * g.to_i32() + 29 * b.to_i32() + 128) >> 8)
+}
+
+priv fn mul255(a: u8, b: u8) -> u8 {
+    clamp_u8_i32((a.to_i32() * b.to_i32() + 127) / 255)
+}
+
+/// JFIF BT.601 full-range YCbCr -> RGB matching `fc.yuv`'s exact Q16 coefficients.
+priv fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let yi = y.to_i32()
+    let cbi = cb.to_i32()
+    let cri = cr.to_i32()
+    let r = (65536 * yi + 91881 * cri + -11760768 + 32768) >> 16
+    let g = (65536 * yi + -22553 * cbi + -46802 * cri + 8877440 + 32768) >> 16
+    let b = (65536 * yi + 116130 * cbi + -14864640 + 32768) >> 16
+    (clamp_u8_i32(r), clamp_u8_i32(g), clamp_u8_i32(b))
+}
+
+priv fn try_fc_yuv_fastpath(
+    frame: Frame,
+    input: ColorSpace,
+    output: ColorSpace,
+    mut dst: [u8],
+) -> bool fails { Error } {
+    if output != .RGB && output != .RGBA {
+        return false
+    }
+    let width = frame.width.to_u32()
+    let height = frame.height.to_u32()
+    let bpp = channels(output).to_u32()
+    let dst_stride = width * bpp
+    if input == .Luma && frame.components.len() == 1 {
+        let y_comp = frame.components.get_view(0)
+        let .Some(yc) = y_comp else {
+            return false
+        }
+        if yc.width_samples != frame.width || yc.height_samples != frame.height {
+            return false
+        }
+        let y_stride = yc.width_samples.to_u32()
+        if output == .RGB {
+            fc.yuv.yuv400_to_rgb(
+                yc.plane.view_of(), y_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        } else {
+            fc.yuv.yuv400_to_rgba(
+                yc.plane.view_of(), y_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        }
+        return true
+    }
+    if input != .YCbCr || frame.components.len() != 3 {
+        return false
+    }
+    let .Some(c0) = frame.components.get_view(0) else { return false }
+    let .Some(c1) = frame.components.get_view(1) else { return false }
+    let .Some(c2) = frame.components.get_view(2) else { return false }
+    if c0.width_samples != frame.width || c0.height_samples != frame.height {
+        return false
+    }
+    let h0 = c0.def.h_factor
+    let v0 = c0.def.v_factor
+    let h1 = c1.def.h_factor
+    let v1 = c1.def.v_factor
+    let h2 = c2.def.h_factor
+    let v2 = c2.def.v_factor
+    let cw2 = ceil_div(frame.width, 2)
+    let ch2 = ceil_div(frame.height, 2)
+    let y_stride = c0.width_samples.to_u32()
+    let u_stride = c1.width_samples.to_u32()
+    let v_stride = c2.width_samples.to_u32()
+    if h0 == h1 && h1 == h2 && v0 == v1 && v1 == v2 &&
+        c1.width_samples == frame.width && c1.height_samples == frame.height &&
+        c2.width_samples == frame.width && c2.height_samples == frame.height
+    {
+        if output == .RGB {
+            fc.yuv.yuv444_to_rgb(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        } else {
+            fc.yuv.yuv444_to_rgba(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        }
+        return true
+    }
+    if frame.h_max == 2 && frame.v_max == 1 && h0 == 2 && v0 == 1 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 &&
+        c1.width_samples == cw2 && c1.height_samples == frame.height &&
+        c2.width_samples == cw2 && c2.height_samples == frame.height
+    {
+        if output == .RGB {
+            fc.yuv.yuv422_to_rgb(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        } else {
+            fc.yuv.yuv422_to_rgba(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        }
+        return true
+    }
+    if frame.h_max == 2 && frame.v_max == 2 && h0 == 2 && v0 == 2 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 &&
+        c1.width_samples == cw2 && c1.height_samples == ch2 &&
+        c2.width_samples == cw2 && c2.height_samples == ch2
+    {
+        if output == .RGB {
+            fc.yuv.yuv420_to_rgb(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        } else {
+            fc.yuv.yuv420_to_rgba(
+                c0.plane.view_of(), y_stride,
+                c1.plane.view_of(), u_stride,
+                c2.plane.view_of(), v_stride,
+                mut dst, dst_stride, width, height, .Full, .Bt601,
+            ) catch { e => fail .Yuv(e) }
+        }
+        return true
+    }
+    false
+}
+
+priv fn convert_pixels(
+    frame: Frame,
+    input: ColorSpace,
+    output: ColorSpace,
+    adobe_transform: Option<u8>,
+    mut dst: [u8],
+) fails { Error } {
+    if output == .YCbCr || output == .CMYK || output == .YCCK {
+        fail .Unsupported("unsupported JPEG output colour space")
+    }
+    let out_ch = channels(output)
+    let pixels = checked_mul_u64(frame.width, frame.height, "decoded JPEG buffer size overflows")?
+    let required = checked_mul_u64(pixels, out_ch, "decoded JPEG buffer size overflows")?
+    if dst.len() < required {
+        fail .Limit("output buffer too small for decoded JPEG")
+    }
+    if try_fc_yuv_fastpath(frame, input, output, mut dst)? {
+        return
+    }
+    let adobe_inverted = match (input, adobe_transform) {
+        (.CMYK, .Some(0)) | (.CMYK, .Some(2)) | (.YCCK, .Some(0)) | (.YCCK, .Some(2)) => true,
+        _ => false,
+    }
+    let comp_count = frame.components.len()
+    let samples: [u8; 4] = [0; 4]
+    let h_max = frame.h_max
+    let v_max = frame.v_max
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            for idx in 0..comp_count {
+                let .Some(comp) = frame.components.get_view(idx) else { continue }
+                let max_sx = if comp.width_samples > 0 { comp.width_samples - 1 } else { 0 }
+                let max_sy = if comp.height_samples > 0 { comp.height_samples - 1 } else { 0 }
+                let raw_sx = (x * comp.def.h_factor) / h_max
+                let raw_sy = (y * comp.def.v_factor) / v_max
+                let sx = if raw_sx < max_sx { raw_sx } else { max_sx }
+                let sy = if raw_sy < max_sy { raw_sy } else { max_sy }
+                let p_idx = sy * comp.width_samples + sx
+                if p_idx < comp.plane.len() {
+                    samples[idx] = comp.plane[p_idx]
+                } else {
+                    samples[idx] = 0
+                }
+            }
+            let (r, g, b, luma) = pixel_rgb(samples, comp_count, input, adobe_inverted)
+            let base = (y * frame.width + x) * out_ch
+            match output {
+                .Luma => dst[base] = luma,
+                .RGB => {
+                    dst[base] = r
+                    dst[base + 1] = g
+                    dst[base + 2] = b
+                },
+                .RGBA => {
+                    dst[base] = r
+                    dst[base + 1] = g
+                    dst[base + 2] = b
+                    dst[base + 3] = 255
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn maybe_invert(value: u8, adobe_inverted: bool) -> u8 {
+    if adobe_inverted { 255 - value } else { value }
+}
+
+priv fn pixel_rgb(
+    samples: [u8; 4],
+    comp_count: u64,
+    input: ColorSpace,
+    adobe_inverted: bool,
+) -> (u8, u8, u8, u8) {
+    match input {
+        .Luma => {
+            let y = if comp_count >= 1 { samples[0] } else { 0 }
+            (y, y, y, y)
+        },
+        .YCbCr => {
+            let y = if comp_count >= 1 { samples[0] } else { 0 }
+            let cb = if comp_count >= 2 { samples[1] } else { 128 }
+            let cr = if comp_count >= 3 { samples[2] } else { 128 }
+            let (r, g, b) = ycbcr_to_rgb(y, cb, cr)
+            (r, g, b, y)
+        },
+        .RGB | .RGBA => {
+            let r = if comp_count >= 1 { samples[0] } else { 0 }
+            let g = if comp_count >= 2 { samples[1] } else { 0 }
+            let b = if comp_count >= 3 { samples[2] } else { 0 }
+            (r, g, b, luma_from_rgb(r, g, b))
+        },
+        .CMYK => {
+            let c = maybe_invert(if comp_count >= 1 { samples[0] } else { 0 }, adobe_inverted)
+            let m = maybe_invert(if comp_count >= 2 { samples[1] } else { 0 }, adobe_inverted)
+            let yy = maybe_invert(if comp_count >= 3 { samples[2] } else { 0 }, adobe_inverted)
+            let kk = maybe_invert(if comp_count >= 4 { samples[3] } else { 0 }, adobe_inverted)
+            let r = mul255(255 - c, 255 - kk)
+            let g = mul255(255 - m, 255 - kk)
+            let b = mul255(255 - yy, 255 - kk)
+            (r, g, b, luma_from_rgb(r, g, b))
+        },
+        .YCCK => {
+            let y = if comp_count >= 1 { samples[0] } else { 0 }
+            let cb = if comp_count >= 2 { samples[1] } else { 128 }
+            let cr = if comp_count >= 3 { samples[2] } else { 128 }
+            let kk = maybe_invert(if comp_count >= 4 { samples[3] } else { 0 }, adobe_inverted)
+            let (ry, gy, by) = ycbcr_to_rgb(y, cb, cr)
+            let r = mul255(maybe_invert(ry, adobe_inverted), 255 - kk)
+            let g = mul255(maybe_invert(gy, adobe_inverted), 255 - kk)
+            let b = mul255(maybe_invert(by, adobe_inverted), 255 - kk)
+            (r, g, b, luma_from_rgb(r, g, b))
+        },
+    }
+}

@@ -1,0 +1,1517 @@
+namespace fc.jpeg_dec
+
+// Pure unit, spec-parity, limit, adversarial, and seeded-fuzz tests (`caps: []`).
+
+@overflow(wrap)
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for b in bytes {
+        h = (h ^ b.to_u64()) * prime
+    }
+    h
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn assert_close_rgb(actual: [u8], base: u64, er: u8, eg: u8, eb: u8, tol: u8) {
+    assert abs_diff_u8(actual[base], er) <= tol
+    assert abs_diff_u8(actual[base + 1], eg) <= tol
+    assert abs_diff_u8(actual[base + 2], eb) <= tol
+}
+
+priv fn contains_bytes(data: [u8], b0: u8, b1: u8) -> bool {
+    if data.len() < 2 {
+        return false
+    }
+    for i in 0..(data.len() - 1) {
+        if data[i] == b0 && data[i + 1] == b1 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_marker(data: [u8], marker: u8) -> Option<u64> {
+    if data.len() < 2 {
+        return .None
+    }
+    for i in 0..(data.len() - 1) {
+        if data[i] == 0xFF && data[i + 1] == marker {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal bit writer & baseline JPEG builder for pure in-test fixtures.
+// Uses canonical DC table (codes len 1..=12 for sizes 0..=11) and minimal AC
+// table (code 0 = EOB 0x00, 10 = ZRL 0xF0, 11 = unused).
+// ---------------------------------------------------------------------------
+
+priv struct TestBitWriter {
+    priv out: Vec<u8>
+    priv acc: u32
+    priv bits: u32
+}
+
+priv fn tbw_new() -> TestBitWriter {
+    TestBitWriter { out: [], acc: 0, bits: 0 }
+}
+
+priv fn tbw_push_raw(mut w: TestBitWriter, b: u8) {
+    w.out.push(b)
+    if b == 0xFF {
+        w.out.push(0x00)
+    }
+}
+
+priv fn tbw_write_bits(mut w: TestBitWriter, val: u32, count: u32) {
+    for i in 0..count {
+        let shift = count - 1 - i
+        let bit = (val >> shift) & 1
+        w.acc = (w.acc << 1) | bit
+        w.bits += 1
+        if w.bits == 8 {
+            tbw_push_raw(mut w, (w.acc & 0xFF).to_u8())
+            w.acc = 0
+            w.bits = 0
+        }
+    }
+}
+
+priv fn tbw_flush(mut w: TestBitWriter) {
+    if w.bits > 0 {
+        let rem = 8 - w.bits
+        let padded = (w.acc << rem) | ((1 << rem) - 1)
+        tbw_push_raw(mut w, (padded & 0xFF).to_u8())
+        w.acc = 0
+        w.bits = 0
+    }
+}
+
+// Canonical DC Huffman code for size category `s` (0..=11):
+// Counts: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+// Code for size s (0..=11): `s` leading 1-bits followed by a 0-bit (len = s + 1).
+priv fn write_dc_value(mut w: TestBitWriter, diff: i32) {
+    let adiff = if diff < 0 { -diff } else { diff }
+    let size: u32 = 0
+    let tmp = adiff
+    while (tmp > 0) {
+        size += 1
+        tmp = tmp >> 1
+    }
+    assert size <= 11
+    // Write `size` ones then one zero (code length `size + 1`).
+    for _ in 0..size {
+        tbw_write_bits(mut w, 1, 1)
+    }
+    tbw_write_bits(mut w, 0, 1)
+    if size > 0 {
+        let encoded: u32 = if diff > 0 {
+            diff.to_u32()
+        } else {
+            let one: i32 = 1
+            (diff + ((one << size.to_i32()) - 1)).to_u32()
+        }
+        tbw_write_bits(mut w, encoded, size)
+    }
+}
+
+// Minimal AC Huffman table: EOB (0x00) -> 0 (len 1), ZRL (0xF0) -> 10 (len 2).
+priv fn write_eob(mut w: TestBitWriter) {
+    tbw_write_bits(mut w, 0, 1)
+}
+
+priv fn push_u16_be(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+priv fn push_dqt_ones(mut buf: Vec<u8>, table_id: u8, bits16: bool) {
+    buf.push(0xFF)
+    buf.push(0xDB)
+    let len: u16 = if bits16 { 131 } else { 67 }
+    push_u16_be(mut buf, len)
+    buf.push((if bits16 { 0x10 } else { 0x00 }) | table_id)
+    for _ in 0..64 {
+        if bits16 {
+            buf.push(0x00)
+        }
+        buf.push(0x01)
+    }
+}
+
+priv fn push_test_dht(mut buf: Vec<u8>) {
+    // DC table 0: 1 symbol of each length 1..=12 for sizes 0..=11.
+    buf.push(0xFF)
+    buf.push(0xC4)
+    push_u16_be(mut buf, 2 + 1 + 16 + 12)
+    buf.push(0x00)
+    for _ in 0..12 {
+        buf.push(1)
+    }
+    for _ in 12..16 {
+        buf.push(0)
+    }
+    for s in 0..12 {
+        buf.push(s.to_u8())
+    }
+    // AC table 0: len1=1 (0x00 EOB), len2=1 (0xF0 ZRL).
+    buf.push(0xFF)
+    buf.push(0xC4)
+    push_u16_be(mut buf, 2 + 1 + 16 + 2)
+    buf.push(0x10)
+    buf.push(1)
+    buf.push(1)
+    for _ in 2..16 {
+        buf.push(0)
+    }
+    buf.push(0x00)
+    buf.push(0xF0)
+}
+
+priv fn push_adobe_app14(mut buf: Vec<u8>, transform: u8) {
+    buf.push(0xFF)
+    buf.push(0xEE)
+    push_u16_be(mut buf, 14)
+    buf.push('A')
+    buf.push('d')
+    buf.push('o')
+    buf.push('b')
+    buf.push('e')
+    buf.push(0x00)
+    buf.push(0x64)
+    buf.push(0x00)
+    buf.push(0x00)
+    buf.push(0x00)
+    buf.push(0x00)
+    buf.push(transform)
+}
+
+priv fn push_sof(
+    mut buf: Vec<u8>,
+    marker: u8,
+    precision: u8,
+    width: u16,
+    height: u16,
+    ids: [u8],
+    samplings: [u8],
+    qtables: [u8],
+) {
+    let n = ids.len()
+    buf.push(0xFF)
+    buf.push(marker)
+    push_u16_be(mut buf, (8 + n * 3).to_u16())
+    buf.push(precision)
+    push_u16_be(mut buf, height)
+    push_u16_be(mut buf, width)
+    buf.push(n.to_u8())
+    for i in 0..n {
+        buf.push(ids[i])
+        buf.push(samplings[i])
+        buf.push(qtables[i])
+    }
+}
+
+priv fn push_sos(mut buf: Vec<u8>, ids: [u8], ss: u8, se: u8, ah_al: u8) {
+    let n = ids.len()
+    buf.push(0xFF)
+    buf.push(0xDA)
+    push_u16_be(mut buf, (6 + n * 2).to_u16())
+    buf.push(n.to_u8())
+    for id in ids {
+        buf.push(id)
+        buf.push(0x00)
+    }
+    buf.push(ss)
+    buf.push(se)
+    buf.push(ah_al)
+}
+
+priv fn push_dri(mut buf: Vec<u8>, interval: u16) {
+    buf.push(0xFF)
+    buf.push(0xDD)
+    push_u16_be(mut buf, 4)
+    push_u16_be(mut buf, interval)
+}
+
+// Encode a baseline DC-only JPEG where each block of component `c` gets
+// the exact sample value `vals[c]` (so `dc_coeff = 8 * (vals[c] - 128)`).
+// Supports arbitrary sampling factors, optional Adobe APP14, and optional DRI.
+priv fn build_dc_baseline_jpeg(
+    width: u16,
+    height: u16,
+    ids: [u8],
+    samplings: [u8],
+    sample_vals: [u8],
+    adobe: Option<u8>,
+    restart_interval: u16,
+    include_eoi: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0xFF)
+    out.push(0xD8)
+    if adobe is .Some(t) {
+        push_adobe_app14(mut out, t)
+    }
+    push_dqt_ones(mut out, 0, false)
+    push_test_dht(mut out)
+    let qtabs = Vec.filled<u8>(ids.len(), 0)
+    push_sof(mut out, 0xC0, 8, width, height, ids, samplings, qtabs.view_of())
+    if restart_interval > 0 {
+        push_dri(mut out, restart_interval)
+    }
+    push_sos(mut out, ids, 0, 63, 0)
+
+    let h_max: u64 = 1
+    let v_max: u64 = 1
+    for s in samplings {
+        let hf = (s >> 4).to_u64()
+        let vf = (s & 0x0F).to_u64()
+        if hf > h_max { h_max = hf }
+        if vf > v_max { v_max = vf }
+    }
+    let mcus_x = ceil_div(width.to_u64(), 8 * h_max)
+    let mcus_y = ceil_div(height.to_u64(), 8 * v_max)
+    let total_mcus = mcus_x * mcus_y
+    let bw = tbw_new()
+    let preds = Vec.filled<i32>(ids.len(), 0)
+    let since_rst: u64 = 0
+    let next_rst: u8 = 0
+    for mcu in 0..total_mcus {
+        if restart_interval > 0 && since_rst == restart_interval.to_u64() {
+            tbw_flush(mut bw)
+            bw.out.push(0xFF)
+            bw.out.push(0xD0 + next_rst)
+            next_rst = (next_rst + 1) & 7
+            since_rst = 0
+            for ci in 0..preds.len() {
+                preds[ci] = 0
+            }
+        }
+        for ci in 0..ids.len() {
+            let hf = (samplings[ci] >> 4).to_u64()
+            let vf = (samplings[ci] & 0x0F).to_u64()
+            let target_dc = (sample_vals[ci].to_i32() - 128) * 8
+            for _ in 0..(hf * vf) {
+                let diff = target_dc - preds[ci]
+                preds[ci] = target_dc
+                write_dc_value(mut bw, diff)
+                write_eob(mut bw)
+            }
+        }
+        since_rst += 1
+        let _ = mcu
+    }
+    tbw_flush(mut bw)
+    for b in bw.out {
+        out.push(b)
+    }
+    if include_eoi {
+        out.push(0xFF)
+        out.push(0xD9)
+    }
+    out
+}
+
+// Verbatim embedded fixture: `/home/booderso/fastconv/crates/deps/fc-jpeg-dec/tests/data/progressive_restart.jpg`
+// Size: 1,565 bytes, sha256: bea9030210209fde9bcf788a45beceb18fa48075a73ba5cf9bc31c402a7bd3be
+priv fn progressive_restart_bytes() -> Vec<u8> {
+    [
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
+        0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02, 0x02, 0x05, 0x04,
+        0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06, 0x07, 0x09, 0x08, 0x06,
+        0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0b, 0x08, 0x09, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x06, 0x08,
+        0x0b, 0x0c, 0x0b, 0x0a, 0x0c, 0x09, 0x0a, 0x0a, 0x0a, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x02, 0x02,
+        0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0a, 0x07, 0x06, 0x07, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff, 0xc2,
+        0x00, 0x11, 0x08, 0x00, 0x18, 0x00, 0x20, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+        0x01, 0xff, 0xc4, 0x00, 0x17, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0x08, 0xff, 0xc4, 0x00, 0x19, 0x01, 0x01,
+        0x01, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0x05, 0x07, 0x00, 0x01, 0x03, 0xff, 0xdd, 0x00, 0x04, 0x00, 0x01, 0xff, 0xda, 0x00, 0x0c, 0x03,
+        0x01, 0x00, 0x02, 0x10, 0x03, 0x10, 0x00, 0x00, 0x01, 0xcb, 0x48, 0x67, 0xff, 0x00, 0xff, 0xd0,
+        0x8c, 0x2b, 0xab, 0xff, 0xd1, 0x55, 0x6c, 0xe7, 0xff, 0xd2, 0x27, 0xa0, 0x6b, 0xbf, 0xff, 0xd3,
+        0x59, 0xf6, 0xcd, 0xff, 0x00, 0xff, 0xd4, 0x2f, 0x44, 0xdf, 0xff, 0xd5, 0xaa, 0xdb, 0xe7, 0xff,
+        0xd6, 0xd0, 0xd4, 0xae, 0xff, 0x00, 0xff, 0xd7, 0x78, 0xeb, 0x17, 0xff, 0xd0, 0x7d, 0x53, 0x0f,
+        0xff, 0xd1, 0xa0, 0xb8, 0x63, 0xff, 0xd2, 0x54, 0x12, 0xcf, 0xff, 0xc4, 0x00, 0x1b, 0x10, 0x00,
+        0x02, 0x02, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+        0x06, 0x00, 0x04, 0x01, 0x03, 0x07, 0x02, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x05,
+        0x02, 0x1c, 0xb7, 0x3f, 0xff, 0xd0, 0x1c, 0xb7, 0x3f, 0xff, 0xd1, 0x1c, 0xb7, 0x3f, 0xff, 0xd2,
+        0x1c, 0xb7, 0x3f, 0xff, 0xd3, 0x1c, 0xb7, 0x3f, 0xff, 0xd4, 0x1c, 0xb7, 0x3f, 0xff, 0xd5, 0x1c,
+        0xb7, 0x3f, 0xff, 0xd6, 0xc0, 0xad, 0x03, 0x29, 0x7f, 0xff, 0xd7, 0xcd, 0x85, 0x80, 0xfe, 0xbf,
+        0xff, 0xd0, 0xc7, 0x47, 0x42, 0xa7, 0xa7, 0xff, 0xd1, 0xcf, 0x68, 0x1f, 0x53, 0x67, 0xff, 0xd2,
+        0xe8, 0xdd, 0xa9, 0xf8, 0x85, 0x1f, 0xff, 0xc4, 0x00, 0x29, 0x11, 0x00, 0x01, 0x03, 0x03, 0x03,
+        0x02, 0x05, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x04, 0x05, 0x00,
+        0x03, 0x11, 0x06, 0x21, 0x31, 0x12, 0x32, 0x07, 0x13, 0x22, 0x41, 0x61, 0x51, 0x71, 0x81, 0xa1,
+        0xb2, 0xff, 0xda, 0x00, 0x08, 0x01, 0x03, 0x01, 0x01, 0x3f, 0x01, 0x6b, 0x21, 0x5f, 0xff, 0xd0,
+        0x6b, 0x21, 0x5f, 0xff, 0xd1, 0x6b, 0x21, 0x5f, 0xff, 0xd2, 0x6b, 0x21, 0x5f, 0xff, 0xd3, 0x6b,
+        0x21, 0x5f, 0xff, 0xd4, 0x6b, 0x21, 0x5f, 0xff, 0xd5, 0x6b, 0x21, 0x5f, 0xff, 0xd6, 0x59, 0x91,
+        0x64, 0xca, 0xeb, 0x92, 0xca, 0x8d, 0xb1, 0x23, 0x5c, 0x73, 0x81, 0x4c, 0xad, 0x7f, 0xff, 0xd7,
+        0x88, 0x8f, 0x9c, 0x91, 0x10, 0x26, 0xcd, 0xcc, 0x84, 0xb6, 0x45, 0x41, 0x5e, 0x9e, 0x71, 0xdd,
+        0xdb, 0xcf, 0x2b, 0x9c, 0x27, 0xbd, 0x7f, 0xff, 0xd0, 0x8a, 0xd0, 0x7a, 0xb1, 0xcd, 0xce, 0x9b,
+        0x80, 0x36, 0xd3, 0xea, 0x46, 0x98, 0xfb, 0x7a, 0x3a, 0x97, 0xf5, 0x8f, 0x9a, 0xff, 0xd1, 0x88,
+        0xf0, 0xad, 0xdb, 0x80, 0x14, 0xba, 0xf1, 0x10, 0xfd, 0xd1, 0x01, 0x49, 0x13, 0xf2, 0xa4, 0x3f,
+        0xcf, 0xc5, 0x7f, 0xff, 0xd2, 0xf1, 0x2f, 0x4a, 0xe9, 0x68, 0x48, 0xdb, 0x51, 0x62, 0xa5, 0x73,
+        0xce, 0xdc, 0xd0, 0x8d, 0x3b, 0x45, 0x51, 0x47, 0x61, 0x11, 0x2d, 0xcb, 0x85, 0xea, 0xc7, 0xa1,
+        0x53, 0x7d, 0xf1, 0xff, 0xc4, 0x00, 0x28, 0x11, 0x00, 0x02, 0x00, 0x05, 0x03, 0x03, 0x03, 0x05,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x03, 0x04, 0x05, 0x11, 0x06,
+        0x12, 0x31, 0x21, 0x22, 0x41, 0x14, 0x51, 0x71, 0x32, 0x61, 0x91, 0xa1, 0xb1, 0xff, 0xda, 0x00,
+        0x08, 0x01, 0x02, 0x01, 0x01, 0x3f, 0x01, 0x49, 0xf1, 0xff, 0xd0, 0x49, 0xf1, 0xff, 0xd1, 0x49,
+        0xf1, 0xff, 0xd2, 0x49, 0xf1, 0xff, 0xd3, 0x49, 0xf1, 0xff, 0xd4, 0x49, 0xf1, 0xff, 0xd5, 0x49,
+        0xf1, 0xff, 0xd6, 0xba, 0x6a, 0x0b, 0x7d, 0x8e, 0x8f, 0xd4, 0xd6, 0x3e, 0x17, 0x20, 0x0f, 0x76,
+        0x63, 0xc2, 0x81, 0xe4, 0x9f, 0xe6, 0x49, 0xc0, 0x04, 0xc7, 0xff, 0xd7, 0xa2, 0xb7, 0x5d, 0xab,
+        0x42, 0xb4, 0x89, 0x0c, 0xc1, 0xb8, 0x38, 0x38, 0xf6, 0xe7, 0x8f, 0x9e, 0xbd, 0x23, 0xff, 0xd0,
+        0xa4, 0xd1, 0x5a, 0x8e, 0x7b, 0xed, 0x74, 0x09, 0xf7, 0x66, 0x1f, 0x8e, 0xdd, 0xc7, 0xf5, 0x1f,
+        0xff, 0xd1, 0xb9, 0xe9, 0x8a, 0x4d, 0x3d, 0x68, 0x35, 0xd7, 0x3a, 0xc0, 0x98, 0xf0, 0xab, 0xbb,
+        0x27, 0xc2, 0xae, 0x59, 0x72, 0x4f, 0xc0, 0xc7, 0x52, 0x7b, 0x41, 0x31, 0xff, 0xd2, 0x4b, 0x3d,
+        0x06, 0xaa, 0xbe, 0x3d, 0xca, 0xbb, 0x7b, 0x22, 0x0d, 0xb2, 0xe5, 0x96, 0xed, 0x4c, 0xfb, 0x15,
+        0x0b, 0x96, 0xc7, 0xd4, 0x4f, 0x39, 0xe0, 0x00, 0xa0, 0x7f, 0xff, 0xc4, 0x00, 0x27, 0x10, 0x00,
+        0x01, 0x03, 0x03, 0x02, 0x04, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x02, 0x03, 0x04, 0x00, 0x12, 0x22, 0x11, 0x32, 0x05, 0x21, 0x31, 0x41, 0x06, 0x13, 0x14, 0x61,
+        0x62, 0x82, 0xb1, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x06, 0x3f, 0x02, 0x18, 0x57, 0xff,
+        0xd0, 0x18, 0x57, 0xff, 0xd1, 0xd9, 0x5f, 0xff, 0xd2, 0x18, 0x57, 0xff, 0xd3, 0xd9, 0x5f, 0xff,
+        0xd4, 0x18, 0x57, 0xff, 0xd5, 0x18, 0x57, 0xff, 0xd6, 0x72, 0x7c, 0x94, 0x1b, 0x1a, 0x41, 0x51,
+        0x09, 0x1c, 0xce, 0x95, 0xff, 0xd7, 0x71, 0xae, 0x27, 0xc7, 0x22, 0x32, 0xe3, 0x29, 0xb9, 0xc6,
+        0x54, 0xf8, 0xbc, 0x72, 0xd7, 0x6f, 0x5a, 0xff, 0xd0, 0x4b, 0xb1, 0xe5, 0x3f, 0x2c, 0xdd, 0xa7,
+        0x97, 0x1e, 0x2a, 0x81, 0x1e, 0xf9, 0xda, 0x2b, 0xff, 0xd1, 0x52, 0xa2, 0x78, 0x55, 0xc7, 0x19,
+        0x1b, 0x16, 0xec, 0x90, 0x85, 0x1f, 0xa8, 0x49, 0xfd, 0xaf, 0xff, 0xd2, 0x67, 0x85, 0x45, 0xf4,
+        0x51, 0x0b, 0x8b, 0xbd, 0x6a, 0x8e, 0xc6, 0xaa, 0xb0, 0x76, 0xd1, 0x77, 0x75, 0x3d, 0xfe, 0x35,
+        0xff, 0xc4, 0x00, 0x1c, 0x10, 0x00, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x21, 0x31, 0xf1, 0x61, 0xc1, 0x41, 0xff, 0xda,
+        0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x21, 0xe4, 0xcf, 0xff, 0xd0, 0xe4, 0xcf, 0xff, 0xd1,
+        0xcb, 0xe6, 0x7f, 0xff, 0xd2, 0xe4, 0xcf, 0xff, 0xd3, 0xcb, 0xe6, 0x7f, 0xff, 0xd4, 0xe4, 0xcf,
+        0xff, 0xd5, 0xe4, 0xcf, 0xff, 0xd6, 0xb4, 0x09, 0xb0, 0x83, 0x43, 0xda, 0x9f, 0xff, 0xd7, 0xa5,
+        0x84, 0x55, 0xbd, 0x2e, 0x48, 0x44, 0x00, 0x19, 0x61, 0x6c, 0xff, 0xd0, 0x34, 0x32, 0x04, 0x01,
+        0x23, 0x65, 0x45, 0x2d, 0x76, 0x2b, 0x67, 0xff, 0xd1, 0x43, 0x1a, 0x66, 0xea, 0xc2, 0x11, 0x6f,
+        0xf5, 0x41, 0xd6, 0x0f, 0xff, 0xd2, 0xcd, 0x07, 0x8a, 0xc4, 0xca, 0x08, 0x80, 0xa0, 0x05, 0xab,
+        0x4c, 0x4f, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10,
+        0xbf, 0xff, 0xd0, 0x5f, 0xff, 0xd1, 0x1f, 0xff, 0xd2, 0xdf, 0xff, 0xd3, 0x7f, 0xff, 0xd4, 0xbf,
+        0xff, 0xd5, 0x7f, 0xff, 0xd6, 0x5f, 0xff, 0xd7, 0x1f, 0xff, 0xd0, 0x1f, 0xff, 0xd1, 0xdf, 0xff,
+        0xd2, 0x3f, 0xff, 0xc4, 0x00, 0x19, 0x11, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x21, 0x00, 0x31, 0x51, 0xff, 0xda, 0x00,
+        0x08, 0x01, 0x03, 0x01, 0x01, 0x3f, 0x10, 0xf2, 0xde, 0xff, 0xd0, 0xf2, 0xde, 0xff, 0xd1, 0xf2,
+        0xde, 0xff, 0xd2, 0xf2, 0xde, 0xff, 0xd3, 0xf0, 0xde, 0xff, 0xd4, 0xf0, 0xde, 0xff, 0xd5, 0xf2,
+        0xde, 0xff, 0xd6, 0x28, 0xc1, 0x98, 0x6a, 0xca, 0xa1, 0x60, 0xca, 0x82, 0xc2, 0x97, 0xbf, 0xff,
+        0xd7, 0x64, 0xbb, 0xa4, 0x9f, 0xa0, 0x80, 0x08, 0x82, 0x0d, 0x11, 0xef, 0xff, 0xd0, 0x72, 0x54,
+        0x5a, 0xa9, 0xa1, 0x15, 0x66, 0xdd, 0x10, 0x34, 0x30, 0x7f, 0xff, 0xd1, 0x6a, 0x5a, 0xc2, 0x2a,
+        0xc4, 0x65, 0x24, 0x5a, 0x22, 0xc5, 0xc5, 0xff, 0xd2, 0x73, 0xfd, 0x90, 0xa5, 0x50, 0x41, 0xbc,
+        0xde, 0x15, 0xae, 0x7f, 0xff, 0xc4, 0x00, 0x1a, 0x11, 0x01, 0x01, 0x00, 0x03, 0x01, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x21, 0x61, 0x31, 0x51,
+        0xff, 0xda, 0x00, 0x08, 0x01, 0x02, 0x01, 0x01, 0x3f, 0x10, 0xeb, 0x9f, 0xff, 0xd0, 0xeb, 0x9f,
+        0xff, 0xd1, 0xeb, 0x9f, 0xff, 0xd2, 0xeb, 0x9f, 0xff, 0xd3, 0xeb, 0x9f, 0xff, 0xd4, 0xeb, 0x9f,
+        0xff, 0xd5, 0xeb, 0x9f, 0xff, 0xd6, 0x66, 0x49, 0x17, 0xba, 0x0e, 0x92, 0xd7, 0x80, 0x50, 0x8f,
+        0xff, 0xd7, 0x77, 0x15, 0x06, 0xd6, 0xfc, 0x64, 0x1a, 0x24, 0x10, 0xd4, 0x8e, 0x7f, 0xff, 0xd0,
+        0x62, 0x0c, 0x2d, 0x01, 0x69, 0xa5, 0xd1, 0xb7, 0x60, 0x83, 0xbb, 0x07, 0xff, 0xd1, 0x21, 0xc6,
+        0xb6, 0xa7, 0xbb, 0xa4, 0xe5, 0x88, 0x6c, 0x01, 0x7f, 0xff, 0xd2, 0xb0, 0x04, 0x51, 0x26, 0x55,
+        0x2c, 0xd2, 0xad, 0x6e, 0x0d, 0xff, 0xc4, 0x00, 0x1a, 0x10, 0x01, 0x01, 0x01, 0x00, 0x03, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x21, 0x51, 0x61,
+        0x31, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x10, 0x89, 0xdb, 0x33, 0xff, 0xd0,
+        0xe5, 0x1e, 0x73, 0xff, 0xd1, 0xa2, 0xfc, 0xe7, 0xff, 0xd2, 0x81, 0xdb, 0x33, 0xff, 0xd3, 0xa2,
+        0xfc, 0xe7, 0xff, 0xd4, 0x81, 0xdb, 0x33, 0xff, 0xd5, 0xf8, 0xbc, 0xe7, 0xff, 0xd6, 0x4a, 0x10,
+        0x48, 0x35, 0x66, 0xa0, 0xa1, 0x41, 0x43, 0xb4, 0x2a, 0x7f, 0xff, 0xd7, 0xf9, 0x42, 0xd0, 0xfe,
+        0x40, 0x25, 0xa8, 0xbc, 0x21, 0x8b, 0xff, 0xd0, 0x7c, 0x03, 0x50, 0x28, 0xb4, 0x0a, 0x10, 0x3a,
+        0x92, 0x28, 0xff, 0xd1, 0x9d, 0x7c, 0xb6, 0x22, 0xa2, 0x21, 0x22, 0x58, 0x17, 0x27, 0x1f, 0xff,
+        0xd2, 0x10, 0x20, 0x85, 0xf0, 0x19, 0xf6, 0x99, 0xc1, 0x4c, 0x7f, 0xff, 0xd9,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static table & IDCT invariants (including zero-heap-alloc `@budget`).
+// ---------------------------------------------------------------------------
+
+test "zigzag tables are exact 64-entry bijections" {
+    let seen: [bool; 64] = [false; 64]
+    for pos in 0..64 {
+        let raster = ZIGZAG[pos]
+        assert raster < 64
+        assert !seen[raster]
+        seen[raster] = true
+        assert INV_ZIGZAG[raster] == pos
+    }
+    for hit in seen {
+        assert hit
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idct_zero_alloc(input: [i32; 64], mut output: [u8; 64]) {
+    idct_block(input, mut output)
+}
+
+test "idct constant gradient extreme and zero heap allocs" {
+    // Constant DC = 256 -> 128 + 32 = 160 (+/- 1).
+    let dc_in: [i32; 64] = [0; 64]
+    dc_in[0] = 256
+    let dc_out: [u8; 64] = [0; 64]
+    run_idct_zero_alloc(dc_in, mut dc_out)
+    for v in dc_out {
+        assert abs_diff_u8(v, 160) <= 1
+    }
+
+    // Cosine gradient across row, constant down columns.
+    let grad_in: [i32; 64] = [0; 64]
+    grad_in[1] = 128
+    let grad_out: [u8; 64] = [0; 64]
+    run_idct_zero_alloc(grad_in, mut grad_out)
+    for row in 0..8 {
+        assert grad_out[row * 8] == grad_out[7 * 8]
+    }
+    assert grad_out[0] > 128
+    assert grad_out[7] < 128
+
+    // Extreme values must never trap under @overflow(trap).
+    let hi_in: [i32; 64] = [std.i32.MAX; 64]
+    let hi_out: [u8; 64] = [0; 64]
+    run_idct_zero_alloc(hi_in, mut hi_out)
+    let lo_in: [i32; 64] = [std.i32.MIN; 64]
+    let lo_out: [u8; 64] = [0; 64]
+    run_idct_zero_alloc(lo_in, mut lo_out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Axis B: 8-bit LUT + 9..=16-bit canonical fallback + exact BitReader rollback.
+// ---------------------------------------------------------------------------
+
+test "huffman 8bit lut and 16bit canonical fallback with stuffing and exact rollback" {
+    // Counts: 1-bit (0 -> 0x0A), 2-bit (10 -> 0x0B), 9-bit (110000000 -> 0x0C),
+    //         12-bit (110000001000 -> 0x0D), 16-bit (1100000010010000 -> 0x0E).
+    let counts: [u8; 16] = [1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1]
+    let syms: Vec<u8> = [0x0A, 0x0B, 0x0C, 0x0D, 0x0E]
+    let table = build_huffman_table(counts, move syms)?
+
+    // Construct bit stream:
+    // 0 (0x0A) | 10 (0x0B) | 110000000 (0x0C) | 110000001000 (0x0D) | 1100000010010000 (0x0E)
+    // Total bits = 1 + 2 + 9 + 12 + 16 = 40 bits (5 bytes):
+    // 0_10_11000 = 0x58
+    // 0000_1100  = 0x0C
+    // 00001000   = 0x08
+    // 11000000   = 0xC0
+    // 10010000   = 0x90
+    // Then 0xFF 0x00 (stuffed unread byte!), then 0xFF 0xD9 (EOI marker).
+    let stream: Vec<u8> = [0x58, 0x0C, 0x08, 0xC0, 0x90, 0xFF, 0x00, 0xFF, 0xD9]
+    let reader = new_bit_reader(0, true)
+    assert huff_decode(table, mut reader, stream.view_of())? == 0x0A
+    assert huff_decode(table, mut reader, stream.view_of())? == 0x0B
+    assert huff_decode(table, mut reader, stream.view_of())? == 0x0C
+    assert huff_decode(table, mut reader, stream.view_of())? == 0x0D
+    assert huff_decode(table, mut reader, stream.view_of())? == 0x0E
+    // Unread stuffed byte at offset 5 must be rolled back accurately.
+    assert br_finish_pos(mut reader) == 5
+
+    // Now test exact alignment right before marker with 0xFF 0xFF fill bytes.
+    // 1-bit symbol 0x0A followed by 7 spare bits in byte 0, then 0xFF 0xFF 0xD9.
+    let fill_stream: Vec<u8> = [0x00, 0xFF, 0xFF, 0xD9]
+    let r2 = new_bit_reader(0, true)
+    assert huff_decode(table, mut r2, fill_stream.view_of())? == 0x0A
+    // Even though 7 bits remain in byte 0, marker follows right after byte 0!
+    assert br_finish_pos(mut r2) == 2
+    let mr = MarkerReader { pos: 2 }
+    assert mr_next_marker(mut mr, fill_stream.view_of())? == 0xD9
+
+    // Strict mode succeeds on a 2-bit code when only 3 real bits remain before EOI!
+    // One stuffed byte = 0xFF 0x00 -> bits 10 (wait, 0x80 = 10_000000).
+    let tail_stream: Vec<u8> = [0x80, 0xFF, 0xD9]
+    let r3 = new_bit_reader(0, true)
+    assert br_get_bits(mut r3, tail_stream.view_of(), 5)? == 0x10
+    assert br_get_bit(mut r3, tail_stream.view_of())? == false
+    // 2 real bits left (0, 0): decoding 1-bit symbol 0x0A works in strict mode.
+    assert huff_decode(table, mut r3, tail_stream.view_of())? == 0x0A
+    assert huff_decode(table, mut r3, tail_stream.view_of())? == 0x0A
+    // Next decode hits marker -> strict rejects truncated.
+    let trunc_failed = false
+    let _ = huff_decode(table, mut r3, tail_stream.view_of()) catch { e => {
+        assert e == .Format("truncated entropy data")
+        trunc_failed = true
+        0u8
+    } }
+    assert trunc_failed
+
+    // Strict rejects invalid all-ones 16-bit code when >=16 real bits exist; lenient returns 0.
+    let bad_stream: Vec<u8> = [0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xD9]
+    let r_strict = new_bit_reader(0, true)
+    let bad_failed = false
+    let _ = huff_decode(table, mut r_strict, bad_stream.view_of()) catch { e => {
+        assert e == .Format("invalid Huffman code")
+        bad_failed = true
+        0u8
+    } }
+    assert bad_failed
+    let r_lenient = new_bit_reader(0, false)
+    assert huff_decode(table, mut r_lenient, bad_stream.view_of())? == 0
+}
+
+// ---------------------------------------------------------------------------
+// 3. Progressive SOF2 + restart interval fixture roundtrip (strict mode).
+// ---------------------------------------------------------------------------
+
+test "progressive restart fixture hash and strict rgb roundtrip" {
+    let data = progressive_restart_bytes()
+    assert data.len() == 1565
+    assert fnv1a_64(data.view_of()) == 5608243265887207216
+    assert contains_bytes(data.view_of(), 0xFF, 0xC2)
+
+    let width: u64 = 32
+    let height: u64 = 24
+    let source: Vec<u8> = Vec.with_capacity<u8>(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            source.push(((x * 7 + y * 3) % 256).to_u8())
+            source.push(((x * 2 + y * 11) % 256).to_u8())
+            source.push(((x * 5 + y * 5 + 40) % 256).to_u8())
+        }
+    }
+
+    let options = DecoderOptions.default()
+        .set_strict_mode(true)
+        .set_out_colorspace(.RGB)
+    let dec = JpegDecoder.new_with_options(move data, options)
+    dec.decode_headers()?
+    assert dec.info() == .Some(JpegInfo { width: 32, height: 24 })
+    assert dec.input_colorspace() == .Some(.YCbCr)
+    assert dec.output_buffer_size() == .Some(32 * 24 * 3)
+    let pixels = dec.decode()?
+    assert pixels.len() == source.len()
+    let diff_sum: u64 = 0
+    for i in 0..pixels.len() {
+        diff_sum += abs_diff_u8(pixels[i], source[i]).to_u64()
+    }
+    // Mean absolute diff must be < 4.0.
+    assert diff_sum < pixels.len() * 4
+}
+
+test "progressive restart rejects wrong rst marker in strict mode" {
+    let data = progressive_restart_bytes()
+    let .Some(idx) = find_marker(data.view_of(), 0xD0) else {
+        assert false
+        return
+    }
+    // Flip RST0 -> RST1.
+    data[idx + 1] = 0xD1
+    let options = DecoderOptions.default()
+        .set_strict_mode(true)
+        .set_out_colorspace(.RGB)
+    let dec = JpegDecoder.new_with_options(move data, options)
+    let failed = false
+    let empty_px: Vec<u8> = []
+    let _ = dec.decode() catch { e => {
+        assert e == .Format("restart marker out of sequence")
+        failed = true
+        empty_px
+    } }
+    assert failed
+}
+
+// ---------------------------------------------------------------------------
+// 4. Baseline colour spaces, fc.yuv fastpaths (odd dims), fallback, & restart.
+// ---------------------------------------------------------------------------
+
+test "ycbcr 444 422 420 odd dims and adobe transform 1" {
+    let ids: Vec<u8> = [1, 2, 3]
+    // YCbCr for near-red (R=255, G=0, B=0) -> Y=76, Cb=85, Cr=255.
+    let vals: Vec<u8> = [76, 85, 255]
+
+    // 4:4:4 even 16x16
+    let s444: Vec<u8> = [0x11, 0x11, 0x11]
+    let j444 = build_dc_baseline_jpeg(16, 16, ids.view_of(), s444.view_of(), vals.view_of(), .None, 0, true)
+    let d444 = JpegDecoder.new_with_options(move j444, DecoderOptions.default().set_strict_mode(true))
+    d444.decode_headers()?
+    assert d444.input_colorspace() == .Some(.YCbCr)
+    let p444 = d444.decode()?
+    assert p444.len() == 16 * 16 * 3
+    assert_close_rgb(p444.view_of(), 0, 255, 0, 0, 4)
+
+    // #496: Adobe APP14 transform 1 preserves YCbCr decoding identically.
+    let j444_a1 = build_dc_baseline_jpeg(16, 16, ids.view_of(), s444.view_of(), vals.view_of(), .Some(1), 0, true)
+    let d444_a1 = JpegDecoder.new_with_options(move j444_a1, DecoderOptions.default().set_strict_mode(true))
+    d444_a1.decode_headers()?
+    assert d444_a1.input_colorspace() == .Some(.YCbCr)
+    let p444_a1 = d444_a1.decode()?
+    assert p444_a1 == p444
+
+    // 4:2:2 odd 15x13 via fc.yuv
+    let s422: Vec<u8> = [0x21, 0x11, 0x11]
+    let j422 = build_dc_baseline_jpeg(15, 13, ids.view_of(), s422.view_of(), vals.view_of(), .None, 0, true)
+    let d422 = JpegDecoder.new_with_options(move j422, DecoderOptions.default().set_strict_mode(true))
+    let p422 = d422.decode()?
+    assert p422.len() == 15 * 13 * 3
+    assert_close_rgb(p422.view_of(), (12 * 15 + 14) * 3, 255, 0, 0, 4)
+
+    // 4:2:0 odd 9x7 via fc.yuv -> RGBA (alpha == 255)
+    let s420: Vec<u8> = [0x22, 0x11, 0x11]
+    let j420 = build_dc_baseline_jpeg(9, 7, ids.view_of(), s420.view_of(), vals.view_of(), .None, 0, true)
+    let opts_rgba = DecoderOptions.default().set_strict_mode(true).set_out_colorspace(.RGBA)
+    let d420 = JpegDecoder.new_with_options(move j420, opts_rgba)
+    let p420 = d420.decode()?
+    assert p420.len() == 9 * 7 * 4
+    assert_close_rgb(p420.view_of(), (6 * 9 + 8) * 4, 255, 0, 0, 4)
+    for px in 0u64..(9 * 7) {
+        assert p420[px * 4 + 3] == 255
+    }
+
+    // 4:4:0 non-standard subsampling falls through cleanly from fc.yuv fastpath.
+    let s440: Vec<u8> = [0x12, 0x11, 0x11]
+    let j440 = build_dc_baseline_jpeg(11, 9, ids.view_of(), s440.view_of(), vals.view_of(), .None, 0, true)
+    let d440 = JpegDecoder.new_with_options(move j440, DecoderOptions.default().set_strict_mode(true))
+    let p440 = d440.decode()?
+    assert p440.len() == 11 * 9 * 3
+    assert_close_rgb(p440.view_of(), (8 * 11 + 10) * 3, 255, 0, 0, 4)
+
+    // YCbCr -> Luma output returns Y plane directly.
+    let j_luma = build_dc_baseline_jpeg(8, 8, ids.view_of(), s444.view_of(), vals.view_of(), .None, 0, true)
+    let d_luma = JpegDecoder.new_with_options(
+        move j_luma,
+        DecoderOptions.default().set_strict_mode(true).set_out_colorspace(.Luma),
+    )
+    let p_luma = d_luma.decode()?
+    assert p_luma.len() == 64
+    assert p_luma[0] == 76
+}
+
+test "grayscale rgb cmyk and ycck colour paths" {
+    // Grayscale 4:0:0 default RGB replication, explicit Luma, and RGBA.
+    let g_ids: Vec<u8> = [1]
+    let g_samp: Vec<u8> = [0x11]
+    let g_vals: Vec<u8> = [160]
+    let jg = build_dc_baseline_jpeg(8, 8, g_ids.view_of(), g_samp.view_of(), g_vals.view_of(), .None, 0, true)
+    let dg = JpegDecoder.new(jg.clone())
+    dg.decode_headers()?
+    assert dg.input_colorspace() == .Some(.Luma)
+    assert dg.output_buffer_size() == .Some(8 * 8 * 3)
+    let pg_rgb = dg.decode()?
+    assert pg_rgb[0] == 160 && pg_rgb[1] == 160 && pg_rgb[2] == 160
+
+    let dg_l = JpegDecoder.new_with_options(jg.clone(), DecoderOptions.default().set_out_colorspace(.Luma))
+    let pg_l = dg_l.decode()?
+    assert pg_l.len() == 64 && pg_l[0] == 160
+
+    let dg_a = JpegDecoder.new_with_options(move jg, DecoderOptions.default().set_out_colorspace(.RGBA))
+    let pg_a = dg_a.decode()?
+    assert pg_a.len() == 8 * 8 * 4 && pg_a[0] == 160 && pg_a[3] == 255
+
+    // #496: RGB component ids + Adobe transform 0 -> unconverted raw RGB passthrough.
+    let rgb_ids: Vec<u8> = ['R', 'G', 'B']
+    let rgb_samp: Vec<u8> = [0x11, 0x11, 0x11]
+    let rgb_vals: Vec<u8> = [76, 85, 255]
+    let jrgb = build_dc_baseline_jpeg(8, 8, rgb_ids.view_of(), rgb_samp.view_of(), rgb_vals.view_of(), .Some(0), 0, true)
+    let drgb = JpegDecoder.new_with_options(move jrgb, DecoderOptions.default().set_strict_mode(true))
+    drgb.decode_headers()?
+    assert drgb.input_colorspace() == .Some(.RGB)
+    let prgb = drgb.decode()?
+    assert_close_rgb(prgb.view_of(), 0, 76, 85, 255, 0)
+
+    // 4-component CMYK without APP14 (non-inverted): C=0, M=255, Y=255, K=0 -> pure red (255,0,0).
+    let cmyk_ids: Vec<u8> = [1, 2, 3, 4]
+    let cmyk_samp: Vec<u8> = [0x11, 0x11, 0x11, 0x11]
+    let cmyk_plain: Vec<u8> = [0, 255, 255, 0]
+    let jcmyk = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), cmyk_plain.view_of(), .None, 0, true)
+    let dcmyk = JpegDecoder.new(move jcmyk)
+    dcmyk.decode_headers()?
+    assert dcmyk.input_colorspace() == .Some(.CMYK)
+    let pcmyk = dcmyk.decode()?
+    assert_close_rgb(pcmyk.view_of(), 0, 255, 0, 0, 0)
+
+    // 4-component CMYK with APP14 transform 0 (Adobe-inverted): store 255-C, 255-M, 255-Y, 255-K.
+    let cmyk_inv: Vec<u8> = [255, 0, 0, 255]
+    let jcmyk_a = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), cmyk_inv.view_of(), .Some(0), 0, true)
+    let dcmyk_a = JpegDecoder.new(move jcmyk_a)
+    dcmyk_a.decode_headers()?
+    assert dcmyk_a.input_colorspace() == .Some(.CMYK)
+    let pcmyk_a = dcmyk_a.decode()?
+    assert_close_rgb(pcmyk_a.view_of(), 0, 255, 0, 0, 0)
+
+    // 4-component YCCK with APP14 transform 2 (Adobe-inverted): invert Y=76, Cb=85, Cr=255, K=0 -> (255,0,0).
+    let ycck_inv: Vec<u8> = [255 - 76, 255 - 85, 0, 255]
+    let jycck = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), ycck_inv.view_of(), .Some(2), 0, true)
+    let dycck = JpegDecoder.new(move jycck)
+    dycck.decode_headers()?
+    assert dycck.input_colorspace() == .Some(.YCCK)
+    let pycck = dycck.decode()?
+    assert_close_rgb(pycck.view_of(), 0, 255, 0, 0, 4)
+
+    // Neutral YCCK APP14 transform 2 [128,128,128,255] converts raw YCbCr before inversion -> (127,127,127).
+    let ycck_neutral: Vec<u8> = [128, 128, 128, 255]
+    let jycck_n = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), ycck_neutral.view_of(), .Some(2), 0, true)
+    let dycck_n = JpegDecoder.new(jycck_n.clone())
+    let pycck_n = dycck_n.decode()?
+    assert pycck_n[0] == 127 && pycck_n[1] == 127 && pycck_n[2] == 127
+
+    // YCCK .Luma includes K channel (derived from resulting RGB, not raw Y).
+    let dycck_nl = JpegDecoder.new_with_options(move jycck_n, DecoderOptions.default().set_out_colorspace(.Luma))
+    let pycck_nl = dycck_nl.decode()?
+    assert pycck_nl[0] == 127
+    let ycck_black: Vec<u8> = [128, 128, 128, 0]
+    let jycck_k0 = build_dc_baseline_jpeg(8, 8, cmyk_ids.view_of(), cmyk_samp.view_of(), ycck_black.view_of(), .Some(2), 0, true)
+    let dycck_k0 = JpegDecoder.new(jycck_k0.clone())
+    let pycck_k0 = dycck_k0.decode()?
+    assert pycck_k0[0] == 0 && pycck_k0[1] == 0 && pycck_k0[2] == 0
+    let dycck_k0l = JpegDecoder.new_with_options(move jycck_k0, DecoderOptions.default().set_out_colorspace(.Luma))
+    let pycck_k0l = dycck_k0l.decode()?
+    assert pycck_k0l[0] == 0
+
+    // Explicit Y,C,C,K component ids have duplicate 'C', so SOF validation rejects them cleanly.
+    let ycck_ids: Vec<u8> = ['Y', 'C', 'C', 'K']
+    let ycck_plain: Vec<u8> = [76, 85, 255, 0]
+    let jycck_ids = build_dc_baseline_jpeg(8, 8, ycck_ids.view_of(), cmyk_samp.view_of(), ycck_plain.view_of(), .None, 0, true)
+    let dycck_ids = JpegDecoder.new(move jycck_ids)
+    let dup_ycck = false
+    dycck_ids.decode_headers() catch { e => {
+        assert e == .Format("duplicate component id in SOF")
+        dup_ycck = true
+    } }
+    assert dup_ycck
+}
+
+test "baseline restart markers wrap past rst7 and strict validates them" {
+    // 80x8 = 10 blocks -> RST0..RST7 + RST0!
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let vals: Vec<u8> = [144]
+    let valid = build_dc_baseline_jpeg(80, 8, ids.view_of(), samp.view_of(), vals.view_of(), .None, 1, true)
+    let dv = JpegDecoder.new_with_options(valid.clone(), DecoderOptions.default().set_strict_mode(true))
+    let pv = dv.decode()?
+    assert pv.len() == 80 * 8 * 3
+    assert pv[0] == 144
+
+    // Corrupt RST0 -> RST3: strict rejects.
+    let bad_seq = valid.clone()
+    let .Some(rst_pos) = find_marker(bad_seq.view_of(), 0xD0) else {
+        assert false
+        return
+    }
+    bad_seq[rst_pos + 1] = 0xD3
+    let d_bad = JpegDecoder.new_with_options(move bad_seq, DecoderOptions.default().set_strict_mode(true))
+    let bad_hit = false
+    let empty_px: Vec<u8> = []
+    let _ = d_bad.decode() catch { e => {
+        assert e == .Format("restart marker out of sequence")
+        bad_hit = true
+        empty_px
+    } }
+    assert bad_hit
+
+    // Remove RST0: strict rejects missing restart marker.
+    let missing_rst: Vec<u8> = []
+    for i in 0..valid.len() {
+        if i == rst_pos || i == rst_pos + 1 {
+            continue
+        }
+        missing_rst.push(valid[i])
+    }
+    let d_miss = JpegDecoder.new_with_options(move missing_rst, DecoderOptions.default().set_strict_mode(true))
+    let miss_hit = false
+    let empty_px2: Vec<u8> = []
+    let _ = d_miss.decode() catch { e => {
+        assert e == .Format("missing restart marker")
+        miss_hit = true
+        empty_px2
+    } }
+    assert miss_hit
+}
+
+// ---------------------------------------------------------------------------
+// 5. Limits, malformed headers, unsupported features, strict/lenient, & latch.
+// ---------------------------------------------------------------------------
+
+test "limits caps and unsupported output colorspaces" {
+    assert MAX_PIXELS == 128 * 1024 * 1024
+    assert MAX_INPUT_BYTES == 512 * 1024 * 1024
+    assert MAX_COEFF_ELEMENTS == 1 << 28
+
+    let ids: Vec<u8> = [1, 2, 3]
+    let samp: Vec<u8> = [0x11, 0x11, 0x11]
+    let vals: Vec<u8> = [128, 128, 128]
+    let base = build_dc_baseline_jpeg(16, 16, ids.view_of(), samp.view_of(), vals.view_of(), .None, 0, true)
+
+    // 40000x40000 exceeds MAX_PIXELS -> .Limit.
+    let huge = base.clone()
+    let .Some(sof) = find_marker(huge.view_of(), 0xC0) else {
+        assert false
+        return
+    }
+    let d40k: u32 = 40000
+    huge[sof + 5] = (d40k >> 8).to_u8()
+    huge[sof + 6] = (d40k & 0xFF).to_u8()
+    huge[sof + 7] = (d40k >> 8).to_u8()
+    huge[sof + 8] = (d40k & 0xFF).to_u8()
+    let d_huge = JpegDecoder.new(move huge)
+    let huge_err = false
+    d_huge.decode_headers() catch { e => {
+        assert e == .Limit("JPEG pixel count exceeds the decoder limit")
+        huge_err = true
+    } }
+    assert huge_err
+
+    // 10000x10000 (100M pixels <= MAX_PIXELS) with 3x 4:4:4 = 300M coeffs > MAX_COEFF_ELEMENTS -> .Limit!
+    let coeff_bomb = base.clone()
+    let d10k: u32 = 10000
+    coeff_bomb[sof + 5] = (d10k >> 8).to_u8()
+    coeff_bomb[sof + 6] = (d10k & 0xFF).to_u8()
+    coeff_bomb[sof + 7] = (d10k >> 8).to_u8()
+    coeff_bomb[sof + 8] = (d10k & 0xFF).to_u8()
+    let d_bomb = JpegDecoder.new(move coeff_bomb)
+    let bomb_err = false
+    d_bomb.decode_headers() catch { e => {
+        assert e == .Limit("JPEG coefficient buffer exceeds the decoder limit")
+        bomb_err = true
+    } }
+    assert bomb_err
+
+    // max_width / max_height caps -> .Limit.
+    let d_mw = JpegDecoder.new_with_options(base.clone(), DecoderOptions.default().set_max_width(8))
+    let mw_err = false
+    d_mw.decode_headers() catch { e => {
+        assert e == .Limit("JPEG dimensions exceed the configured maximum")
+        mw_err = true
+    } }
+    assert mw_err
+
+    let d_mh = JpegDecoder.new_with_options(base.clone(), DecoderOptions.default().set_max_height(8))
+    let mh_err = false
+    d_mh.decode_headers() catch { e => {
+        assert e == .Limit("JPEG dimensions exceed the configured maximum")
+        mh_err = true
+    } }
+    assert mh_err
+
+    // CMYK, YCCK, and YCbCr outputs succeed headers, return None buffer size, fail Unsupported on decode.
+    let bad_outs: Vec<ColorSpace> = [.CMYK, .YCCK, .YCbCr]
+    for cs in bad_outs {
+        let d_out = JpegDecoder.new_with_options(base.clone(), DecoderOptions.default().set_out_colorspace(cs))
+        d_out.decode_headers()?
+        assert d_out.output_buffer_size() == .None
+        let unsup = false
+        let empty_u: Vec<u8> = []
+        let _ = d_out.decode() catch { e => {
+            assert e == .Unsupported("unsupported JPEG output colour space")
+            unsup = true
+            empty_u
+        } }
+        assert unsup
+    }
+
+    // Short dst in decode_into fails without corrupting header info; retry with full buffer succeeds!
+    let d_into = JpegDecoder.new(move base)
+    d_into.decode_headers()?
+    let short_dst = Vec.filled<u8>(16 * 16 * 3 - 1, 0)
+    let short_err = false
+    d_into.decode_into(mut short_dst) catch { e => {
+        assert e == .Limit("output buffer too small for decoded JPEG")
+        short_err = true
+    } }
+    assert short_err
+    assert d_into.info() == .Some(JpegInfo { width: 16, height: 16 })
+    assert d_into.input_colorspace() == .Some(.YCbCr)
+    assert d_into.output_buffer_size() == .Some(16 * 16 * 3)
+    let full_dst = Vec.filled<u8>(16 * 16 * 3, 0)
+    d_into.decode_into(mut full_dst)?
+    assert_close_rgb(full_dst.view_of(), 0, 128, 128, 128, 2)
+}
+
+test "malformed headers and unsupported markers fail cleanly" {
+    // Empty input, non-SOI, duplicate SOI, EOI before scan, SOS before SOF.
+    let cases: Vec<(Vec<u8>, Error)> = [
+        ([], .Format("unexpected end of JPEG stream")),
+        ([0x00, 0x01], .Format("expected JPEG marker")),
+        ([0xFF, 0xD8, 0xFF, 0xD8], .Format("duplicate SOI marker")),
+        ([0xFF, 0xD8, 0xFF, 0xD9], .Format("JPEG ended before any scan")),
+        ([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00], .Format("SOS before SOF")),
+        // Bad DRI length
+        ([0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x03, 0x00], .Format("bad DRI segment length")),
+        // Oversubscribed DHT (2 codes of length 1 is ok; 3 codes of length 1 is invalid)
+        ([0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x16, 0x00, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], .Format("oversubscribed Huffman table")),
+        // Invalid DHT class (Tc = 2)
+        ([0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x14, 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .Format("Huffman table class out of range")),
+        // Bad DQT length (truncated)
+        ([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x10, 0x00, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], .Format("quantization segment truncated")),
+        // Invalid DQT precision (Pq = 2)
+        ([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x03, 0x20], .Format("quantization table precision out of range")),
+        // Width == 0
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 0, 1, 1, 0x11, 0], .Format("JPEG frame has a zero dimension")),
+        // Invalid h_factor = 5
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x51, 0], .Format("invalid sampling factor in SOF")),
+        // Quant table id 4
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 4], .Format("quantization table id out of range")),
+        // Duplicate component id (3 components so it doesn't hit the 2-component Unsupported gate)
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 1, 0x11, 0], .Format("duplicate component id in SOF")),
+    ]
+    for (case_bytes, expected) in move cases {
+        let d = JpegDecoder.new(move case_bytes)
+        let failed = false
+        d.decode_headers() catch { e => {
+            assert e == expected
+            failed = true
+        } }
+        assert failed
+    }
+
+    // Unsupported SOF3, SOF9, SOF10, 12-bit precision, 2-component, multiple frames.
+    let unsup_frames: Vec<(Vec<u8>, Error)> = [
+        ([0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xC9, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xCA, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("unsupported JPEG frame type")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 12, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("only 8-bit sample precision is supported")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0, 8, 0, 8, 2, 1, 0x11, 0, 2, 0x11, 0], .Unsupported("two-component JPEG is not supported")),
+        ([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0], .Unsupported("multiple frames in one JPEG stream")),
+    ]
+    for (case_bytes, expected) in move unsup_frames {
+        let d = JpegDecoder.new(move case_bytes)
+        let got_unsup = false
+        d.decode_headers() catch { e => {
+            assert e == expected
+            got_unsup = true
+        } }
+        assert got_unsup
+    }
+
+    // 16-bit DQT referenced at decode time -> .Unsupported.
+    let q16: Vec<u8> = []
+    q16.push(0xFF)
+    q16.push(0xD8)
+    push_dqt_ones(mut q16, 0, true)
+    push_test_dht(mut q16)
+    let g_ids: Vec<u8> = [1]
+    let g_samp: Vec<u8> = [0x11]
+    let g_qt: Vec<u8> = [0]
+    push_sof(mut q16, 0xC0, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut q16, g_ids.view_of(), 0, 63, 0)
+    q16.push(0x00)
+    q16.push(0xFF)
+    q16.push(0xD9)
+    let dq16 = JpegDecoder.new(move q16)
+    let q16_unsup = false
+    let empty_q: Vec<u8> = []
+    let _ = dq16.decode() catch { e => {
+        assert e == .Unsupported("16-bit quantization tables are not supported")
+        q16_unsup = true
+        empty_q
+    } }
+    assert q16_unsup
+
+    // Bad SOS Ss/Se/Ah/Al for sequential scan.
+    let bad_sos: Vec<u8> = []
+    bad_sos.push(0xFF)
+    bad_sos.push(0xD8)
+    push_dqt_ones(mut bad_sos, 0, false)
+    push_test_dht(mut bad_sos)
+    push_sof(mut bad_sos, 0xC0, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut bad_sos, g_ids.view_of(), 1, 63, 0)
+    bad_sos.push(0x00)
+    bad_sos.push(0xFF)
+    bad_sos.push(0xD9)
+    let d_bsos = JpegDecoder.new(move bad_sos)
+    let bsos_err = false
+    let empty_b: Vec<u8> = []
+    let _ = d_bsos.decode() catch { e => {
+        assert e == .Format("sequential scan header must be Ss=0 Se=63 Ah=Al=0")
+        bsos_err = true
+        empty_b
+    } }
+    assert bsos_err
+
+    // Missing quant table and missing Huffman table fail Format.
+    let no_qt: Vec<u8> = []
+    no_qt.push(0xFF)
+    no_qt.push(0xD8)
+    push_test_dht(mut no_qt)
+    push_sof(mut no_qt, 0xC0, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut no_qt, g_ids.view_of(), 0, 63, 0)
+    no_qt.push(0x00)
+    no_qt.push(0xFF)
+    no_qt.push(0xD9)
+    let d_noqt = JpegDecoder.new(move no_qt)
+    let noqt_err = false
+    let empty_n: Vec<u8> = []
+    let _ = d_noqt.decode() catch { e => {
+        assert e == .Format("missing quantization table")
+        noqt_err = true
+        empty_n
+    } }
+    assert noqt_err
+}
+
+test "strict rejects missing eoi missing component scan and truncated entropy while lenient recovers" {
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let vals: Vec<u8> = [128]
+    let no_eoi = build_dc_baseline_jpeg(8, 8, ids.view_of(), samp.view_of(), vals.view_of(), .None, 0, false)
+
+    let ds = JpegDecoder.new_with_options(no_eoi.clone(), DecoderOptions.default().set_strict_mode(true))
+    let strict_err = false
+    let empty_s: Vec<u8> = []
+    let _ = ds.decode() catch { e => {
+        assert e == .Format("unexpected end of JPEG stream")
+        strict_err = true
+        empty_s
+    } }
+    assert strict_err
+    let dl = JpegDecoder.new(move no_eoi)
+    assert dl.decode()?.len() == 8 * 8 * 3
+
+    // Missing component scan: 3-component SOF0 whose SOS only codes component 1.
+    let miss_comp: Vec<u8> = []
+    miss_comp.push(0xFF)
+    miss_comp.push(0xD8)
+    push_dqt_ones(mut miss_comp, 0, false)
+    push_test_dht(mut miss_comp)
+    let c3: Vec<u8> = [1, 2, 3]
+    let s3: Vec<u8> = [0x11, 0x11, 0x11]
+    let q3: Vec<u8> = [0, 0, 0]
+    push_sof(mut miss_comp, 0xC0, 8, 8, 8, c3.view_of(), s3.view_of(), q3.view_of())
+    let c1: Vec<u8> = [1]
+    push_sos(mut miss_comp, c1.view_of(), 0, 63, 0)
+    miss_comp.push(0x00)
+    miss_comp.push(0xFF)
+    miss_comp.push(0xD9)
+
+    let dm_strict = JpegDecoder.new_with_options(miss_comp.clone(), DecoderOptions.default().set_strict_mode(true))
+    let m_err = false
+    let empty_m: Vec<u8> = []
+    let _ = dm_strict.decode() catch { e => {
+        assert e == .Format("JPEG is missing scan data for a component")
+        m_err = true
+        empty_m
+    } }
+    assert m_err
+    let dm_lenient = JpegDecoder.new(move miss_comp)
+    assert dm_lenient.decode()?.len() == 8 * 8 * 3
+
+    // Truncated progressive fixture: strict fails, lenient recovers.
+    let prog = progressive_restart_bytes()
+    let cut: Vec<u8> = []
+    for i in 0..(prog.len() - 40) {
+        cut.push(prog[i])
+    }
+    let dp_strict = JpegDecoder.new_with_options(cut.clone(), DecoderOptions.default().set_strict_mode(true))
+    let p_err = false
+    let empty_p: Vec<u8> = []
+    let _ = dp_strict.decode() catch { e => {
+        assert e == .Format("truncated entropy data")
+        p_err = true
+        empty_p
+    } }
+    assert p_err
+    let dp_lenient = JpegDecoder.new(move cut)
+    assert dp_lenient.decode()?.len() == 32 * 24 * 3
+}
+
+test "error message formatting and coeffs released after idct" {
+    assert error_message(.Format("bad")).contains("invalid JPEG: bad")
+    assert error_message(.Limit("big")).contains("JPEG exceeds decoder limit: big")
+    assert error_message(.Unsupported("12-bit")).contains("unsupported JPEG: 12-bit")
+    assert error_message(.Yuv(.ZeroDimension)).contains("YUV conversion error:")
+
+    // Ensure idct_components releases comp.coeffs immediately.
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let vals: Vec<u8> = [100]
+    let jpeg = build_dc_baseline_jpeg(8, 8, ids.view_of(), samp.view_of(), vals.view_of(), .None, 0, true)
+    let tables = default_tables()
+    let qt_vals: [u16; 64] = [1; 64]
+    tables.quant[0] = .Some(QuantTable { values: qt_vals, bits16: false })
+    let opts = DecoderOptions.default()
+    let .Some(sof) = find_marker(jpeg.view_of(), 0xC0) else {
+        assert false
+        return
+    }
+    let mr = MarkerReader { pos: sof + 2 }
+    let (start, len) = mr_segment(mut mr, jpeg.view_of())?
+    let frame = parse_frame(jpeg.view_of(), start, len, .Baseline, opts)?
+    allocate_coefficients(mut frame)?
+    assert frame.components[0].coeffs.len() == 64
+    idct_components(mut frame, tables)?
+    assert frame.components[0].coeffs.is_empty()
+    assert frame.components[0].plane.len() == 64
+}
+
+@overflow(wrap)
+priv fn xorshift64(s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+test "deterministic seeded mutation fuzz never traps" {
+    let seed_data = progressive_restart_bytes()
+    let state: u64 = 0x9E3779B97F4A7C15
+    let ok_count: u64 = 0
+    let err_count: u64 = 0
+    for _ in 0..256 {
+        state = xorshift64(state)
+        let mode = state & 3
+        let mut_buf = seed_data.clone()
+        if mode == 0 {
+            let cut = state % (mut_buf.len() + 1)
+            let trimmed: Vec<u8> = []
+            for i in 0..cut {
+                trimmed.push(mut_buf[i])
+            }
+            mut_buf = move trimmed
+        } else if mode == 1 {
+            let pos = (state >> 8) % mut_buf.len()
+            mut_buf[pos] = ((state >> 24) & 0xFF).to_u8()
+        } else if mode == 2 {
+            let p1 = (state >> 8) % mut_buf.len()
+            let p2 = (state >> 20) % mut_buf.len()
+            mut_buf[p1] = 0xFF
+            mut_buf[p2] = ((state >> 32) & 0xFF).to_u8()
+        } else {
+            let pos = (state >> 10) % mut_buf.len()
+            mut_buf[pos] = mut_buf[pos] ^ 0x55
+        }
+        let strict = (state & 4) != 0
+        let opts = DecoderOptions.default()
+            .set_strict_mode(strict)
+            .set_max_width(64)
+            .set_max_height(64)
+        let dec = JpegDecoder.new_with_options(move mut_buf, opts)
+        let empty_f: Vec<u8> = []
+        let failed = false
+        let out = dec.decode() catch { e => {
+            assert !error_message(e).is_empty()
+            failed = true
+            empty_f
+        } }
+        if failed {
+            err_count += 1
+        } else {
+            assert out.len() == 32 * 24 * 3
+            ok_count += 1
+        }
+    }
+    assert ok_count + err_count == 256
+    assert err_count > 0
+}
+
+test "huffman build rejects symbol count mismatch for codes longer than 8 bits" {
+    // 1 symbol at 9 bits, but 0 symbols supplied (and 2 symbols supplied).
+    let counts: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    let too_few: Vec<u8> = []
+    let few_failed = false
+    let _ = build_huffman_table(counts, move too_few) catch { e => {
+        assert e == .Format("Huffman symbol count mismatch")
+        few_failed = true
+        HuffmanTable {
+            lut: [0; 256],
+            mincode: [0; 17],
+            maxcode: [-1; 17],
+            valptr: [0; 17],
+            symbols: [],
+        }
+    } }
+    assert few_failed
+
+    let too_many: Vec<u8> = [0x01, 0x02]
+    let many_failed = false
+    let _ = build_huffman_table(counts, move too_many) catch { e => {
+        assert e == .Format("Huffman symbol count mismatch")
+        many_failed = true
+        HuffmanTable {
+            lut: [0; 256],
+            mincode: [0; 17],
+            maxcode: [-1; 17],
+            valptr: [0; 17],
+            symbols: [],
+        }
+    } }
+    assert many_failed
+}
+
+test "decode_headers rejects invalid sos ss se ah al for baseline and progressive" {
+    let g_ids: Vec<u8> = [1]
+    let g_samp: Vec<u8> = [0x11]
+    let g_qt: Vec<u8> = [0]
+
+    // Baseline SOF0 with Ss=1, Se=63, Ah=0, Al=0 must fail decode_headers().
+    let bad_base: Vec<u8> = []
+    bad_base.push(0xFF)
+    bad_base.push(0xD8)
+    push_dqt_ones(mut bad_base, 0, false)
+    push_test_dht(mut bad_base)
+    push_sof(mut bad_base, 0xC0, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut bad_base, g_ids.view_of(), 1, 63, 0)
+    bad_base.push(0x00)
+    bad_base.push(0xFF)
+    bad_base.push(0xD9)
+    let d_base = JpegDecoder.new(move bad_base)
+    let base_failed = false
+    d_base.decode_headers() catch { e => {
+        assert e == .Format("sequential scan header must be Ss=0 Se=63 Ah=Al=0")
+        base_failed = true
+    } }
+    assert base_failed
+
+    // Progressive SOF2 with Ss=0, Se=5, Ah=0, Al=0 must fail decode_headers().
+    let bad_prog_se: Vec<u8> = []
+    bad_prog_se.push(0xFF)
+    bad_prog_se.push(0xD8)
+    push_dqt_ones(mut bad_prog_se, 0, false)
+    push_test_dht(mut bad_prog_se)
+    push_sof(mut bad_prog_se, 0xC2, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut bad_prog_se, g_ids.view_of(), 0, 5, 0)
+    bad_prog_se.push(0x00)
+    bad_prog_se.push(0xFF)
+    bad_prog_se.push(0xD9)
+    let d_prog_se = JpegDecoder.new(move bad_prog_se)
+    let prog_se_failed = false
+    d_prog_se.decode_headers() catch { e => {
+        assert e == .Format("progressive DC scan band must be 0..=0")
+        prog_se_failed = true
+    } }
+    assert prog_se_failed
+
+    // Progressive SOF2 with out-of-order Ah=1, Al=2 must fail decode_headers().
+    let bad_prog_ah: Vec<u8> = []
+    bad_prog_ah.push(0xFF)
+    bad_prog_ah.push(0xD8)
+    push_dqt_ones(mut bad_prog_ah, 0, false)
+    push_test_dht(mut bad_prog_ah)
+    push_sof(mut bad_prog_ah, 0xC2, 8, 8, 8, g_ids.view_of(), g_samp.view_of(), g_qt.view_of())
+    push_sos(mut bad_prog_ah, g_ids.view_of(), 0, 0, 0x12)
+    bad_prog_ah.push(0x00)
+    bad_prog_ah.push(0xFF)
+    bad_prog_ah.push(0xD9)
+    let d_prog_ah = JpegDecoder.new(move bad_prog_ah)
+    let prog_ah_failed = false
+    d_prog_ah.decode_headers() catch { e => {
+        assert e == .Format("successive approximation points out of order")
+        prog_ah_failed = true
+    } }
+    assert prog_ah_failed
+}
+
+test "non-standard 4:4:0 odd-height fallback matches vertical edge replication" {
+    // Y=(1,2), Cb=(1,1), Cr=(1,1) -> h_max=1, v_max=2, 9x13 odd image.
+    let ids: Vec<u8> = [1, 2, 3]
+    let samplings: Vec<u8> = [0x12, 0x11, 0x11]
+    // Y blocks row-major (2x2): (0,0)=76, (1,0)=29, (0,1)=150, (1,1)=128.
+    // Cb (2x1): 85, 255. Cr (2x1): 255, 107.
+    let out: Vec<u8> = []
+    out.push(0xFF)
+    out.push(0xD8)
+    push_dqt_ones(mut out, 0, false)
+    push_test_dht(mut out)
+    let qtabs: Vec<u8> = [0, 0, 0]
+    push_sof(mut out, 0xC0, 8, 9, 13, ids.view_of(), samplings.view_of(), qtabs.view_of())
+    push_sos(mut out, ids.view_of(), 0, 63, 0)
+    let bw = tbw_new()
+    let preds: [i32; 3] = [0; 3]
+    let y_vals: [u8; 4] = [76, 29, 150, 128]
+    let cb_vals: [u8; 2] = [85, 255]
+    let cr_vals: [u8; 2] = [255, 107]
+    for mx in 0..2 {
+        for vy in 0..2 {
+            let dc = (y_vals[vy * 2 + mx].to_i32() - 128) * 8
+            write_dc_value(mut bw, dc - preds[0])
+            preds[0] = dc
+            write_eob(mut bw)
+        }
+        let cbdc = (cb_vals[mx].to_i32() - 128) * 8
+        write_dc_value(mut bw, cbdc - preds[1])
+        preds[1] = cbdc
+        write_eob(mut bw)
+        let crdc = (cr_vals[mx].to_i32() - 128) * 8
+        write_dc_value(mut bw, crdc - preds[2])
+        preds[2] = crdc
+        write_eob(mut bw)
+    }
+    tbw_flush(mut bw)
+    for b in bw.out {
+        out.push(b)
+    }
+    out.push(0xFF)
+    out.push(0xD9)
+
+    let dec = JpegDecoder.new_with_options(move out, DecoderOptions.default().set_strict_mode(true))
+    let px = dec.decode()?
+    assert px.len() == 9 * 13 * 3
+    assert_close_rgb(px.view_of(), 0, 255, 0, 0, 8)
+    assert_close_rgb(px.view_of(), 8 * 3, 0, 0, 255, 8)
+    let exp_y1: Vec<u8> = [150]
+    let exp_u1: Vec<u8> = [85]
+    let exp_v1: Vec<u8> = [255]
+    let exp_rgb1: Vec<u8> = [0, 0, 0]
+    fc.yuv.yuv444_to_rgb(exp_y1.view_of(), 1, exp_u1.view_of(), 1, exp_v1.view_of(), 1, mut exp_rgb1, 3, 1, 1, .Full, .Bt601)?
+    assert_close_rgb(px.view_of(), (12 * 9) * 3, exp_rgb1[0], exp_rgb1[1], exp_rgb1[2], 3)
+    let exp_y2: Vec<u8> = [128]
+    let exp_u2: Vec<u8> = [255]
+    let exp_v2: Vec<u8> = [107]
+    let exp_rgb2: Vec<u8> = [0, 0, 0]
+    fc.yuv.yuv444_to_rgb(exp_y2.view_of(), 1, exp_u2.view_of(), 1, exp_v2.view_of(), 1, mut exp_rgb2, 3, 1, 1, .Full, .Bt601)?
+    assert_close_rgb(px.view_of(), (12 * 9 + 8) * 3, exp_rgb2[0], exp_rgb2[1], exp_rgb2[2], 3)
+}
+
+test "progressive scan bound admits 65 scans and caps at 1024 per component" {
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let qtabs: Vec<u8> = [0]
+
+    // 1-component progressive stream: DC first + 63 AC first + 1 AC refinement = 65 scans.
+    let s65: Vec<u8> = []
+    s65.push(0xFF)
+    s65.push(0xD8)
+    push_dqt_ones(mut s65, 0, false)
+    push_test_dht(mut s65)
+    push_sof(mut s65, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+    push_sos(mut s65, ids.view_of(), 0, 0, 0x01)
+    s65.push(0x00)
+    for k in 1..64 {
+        push_sos(mut s65, ids.view_of(), k.to_u8(), k.to_u8(), 0x01)
+        s65.push(0x00)
+    }
+    push_sos(mut s65, ids.view_of(), 1, 1, 0x10)
+    s65.push(0x00)
+    s65.push(0xFF)
+    s65.push(0xD9)
+
+    let d65 = JpegDecoder.new_with_options(move s65, DecoderOptions.default().set_strict_mode(true))
+    let px65 = d65.decode()?
+    assert px65.len() == 8 * 8 * 3
+
+    // 1-component progressive stream exceeding 1024 valid scans (64 bands * 16 levels) fails with .Limit.
+    let s1025: Vec<u8> = []
+    s1025.push(0xFF)
+    s1025.push(0xD8)
+    push_dqt_ones(mut s1025, 0, false)
+    push_test_dht(mut s1025)
+    push_sof(mut s1025, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+    for k in 0..64 {
+        push_sos(mut s1025, ids.view_of(), k.to_u8(), k.to_u8(), 0x0F)
+        s1025.push(0x00)
+        for step in 0..15 {
+            let ah = (15 - step).to_u8()
+            let al = (14 - step).to_u8()
+            push_sos(mut s1025, ids.view_of(), k.to_u8(), k.to_u8(), (ah << 4) | al)
+            s1025.push(0x00)
+        }
+    }
+    push_sos(mut s1025, ids.view_of(), 0, 0, 0x00)
+    s1025.push(0x00)
+    s1025.push(0xFF)
+    s1025.push(0xD9)
+
+    let d1025 = JpegDecoder.new(move s1025)
+    let hit_limit = false
+    let empty_l: Vec<u8> = []
+    let _ = d1025.decode() catch { e => {
+        assert e == .Limit("too many JPEG scans")
+        hit_limit = true
+        empty_l
+    } }
+    assert hit_limit
+}
+
+test "progressive approximation history rejects invalid scan sequences" {
+    let ids: Vec<u8> = [1]
+    let samp: Vec<u8> = [0x11]
+    let qtabs: Vec<u8> = [0]
+
+    // Cases: (scans [(ss, se, ahal)], expected Error)
+    let header_base: Vec<u8> = []
+    header_base.push(0xFF)
+    header_base.push(0xD8)
+    push_dqt_ones(mut header_base, 0, false)
+    push_test_dht(mut header_base)
+    push_sof(mut header_base, 0xC2, 8, 8, 8, ids.view_of(), samp.view_of(), qtabs.view_of())
+
+    // 1. Ah=2, Al=0 (skips a bit plane; must be Al = Ah - 1).
+    let skip_dc = header_base.clone()
+    push_sos(mut skip_dc, ids.view_of(), 0, 0, 0x02)
+    skip_dc.push(0x00)
+    push_sos(mut skip_dc, ids.view_of(), 0, 0, 0x20)
+    skip_dc.push(0x00)
+    skip_dc.push(0xFF)
+    skip_dc.push(0xD9)
+    let d_skip_dc = JpegDecoder.new_with_options(move skip_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_skip_dc = false
+    let empty1: Vec<u8> = []
+    let _ = d_skip_dc.decode() catch { e => {
+        assert e == .Format("successive approximation points out of order")
+        got_skip_dc = true
+        empty1
+    } }
+    assert got_skip_dc
+
+    // 2. Refinement before first scan (DC).
+    let refine_first_dc = header_base.clone()
+    push_sos(mut refine_first_dc, ids.view_of(), 0, 0, 0x10)
+    refine_first_dc.push(0x00)
+    refine_first_dc.push(0xFF)
+    refine_first_dc.push(0xD9)
+    let d_rf_dc = JpegDecoder.new_with_options(move refine_first_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_rf_dc = false
+    let empty2: Vec<u8> = []
+    let _ = d_rf_dc.decode() catch { e => {
+        assert e == .Format("progressive refinement does not match previous approximation level")
+        got_rf_dc = true
+        empty2
+    } }
+    assert got_rf_dc
+
+    // 3. Repeated first scan (DC).
+    let repeat_dc = header_base.clone()
+    push_sos(mut repeat_dc, ids.view_of(), 0, 0, 0x01)
+    repeat_dc.push(0x00)
+    push_sos(mut repeat_dc, ids.view_of(), 0, 0, 0x00)
+    repeat_dc.push(0x00)
+    repeat_dc.push(0xFF)
+    repeat_dc.push(0xD9)
+    let d_rep_dc = JpegDecoder.new_with_options(move repeat_dc, DecoderOptions.default().set_strict_mode(true))
+    let got_rep_dc = false
+    let empty3: Vec<u8> = []
+    let _ = d_rep_dc.decode() catch { e => {
+        assert e == .Format("progressive first scan repeats an initialized coefficient")
+        got_rep_dc = true
+        empty3
+    } }
+    assert got_rep_dc
+
+    // 4. Refinement Ah differs from prior Al (AC: first Al=2, refine Ah=1 Al=0).
+    let mismatch_ac = header_base.clone()
+    push_sos(mut mismatch_ac, ids.view_of(), 0, 0, 0x00)
+    mismatch_ac.push(0x00)
+    push_sos(mut mismatch_ac, ids.view_of(), 1, 5, 0x02)
+    mismatch_ac.push(0x00)
+    push_sos(mut mismatch_ac, ids.view_of(), 1, 5, 0x10)
+    mismatch_ac.push(0x00)
+    mismatch_ac.push(0xFF)
+    mismatch_ac.push(0xD9)
+    let d_mis_ac = JpegDecoder.new_with_options(move mismatch_ac, DecoderOptions.default().set_strict_mode(true))
+    let got_mis_ac = false
+    let empty4: Vec<u8> = []
+    let _ = d_mis_ac.decode() catch { e => {
+        assert e == .Format("progressive refinement does not match previous approximation level")
+        got_mis_ac = true
+        empty4
+    } }
+    assert got_mis_ac
+
+    // 5. Overlapping AC first scan (1..=5 then 5..=10).
+    let overlap_ac = move header_base
+    push_sos(mut overlap_ac, ids.view_of(), 0, 0, 0x00)
+    overlap_ac.push(0x00)
+    push_sos(mut overlap_ac, ids.view_of(), 1, 5, 0x00)
+    overlap_ac.push(0x00)
+    push_sos(mut overlap_ac, ids.view_of(), 5, 10, 0x00)
+    overlap_ac.push(0x00)
+    overlap_ac.push(0xFF)
+    overlap_ac.push(0xD9)
+    let d_ov_ac = JpegDecoder.new_with_options(move overlap_ac, DecoderOptions.default().set_strict_mode(true))
+    let got_ov_ac = false
+    let empty5: Vec<u8> = []
+    let _ = d_ov_ac.decode() catch { e => {
+        assert e == .Format("progressive first scan repeats an initialized coefficient")
+        got_ov_ac = true
+        empty5
+    } }
+    assert got_ov_ac
+}

@@ -5,6 +5,7 @@ Workspace {
         "pkg/cli",
         "pkg/deps/fc-wav",
         "pkg/deps/fc-yuv",
+        "pkg/deps/fc-jpeg-dec",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

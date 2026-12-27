@@ -1,0 +1,281 @@
+namespace fc.jpeg_dec
+
+/// Hard pixel cap for one decoded frame (128 Mi pixels).
+pub const MAX_PIXELS: u64 = 128 * 1024 * 1024
+
+/// Hard cap on input JPEG byte length (512 MiB).
+pub const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024
+
+/// Hard cap on summed coefficient buffer length across all components (`i16` elements).
+pub const MAX_COEFF_ELEMENTS: u64 = 1 << 28
+
+/// Unified peak decode memory budget covering simultaneously live coefficient,
+/// decoded component plane, and output pixel buffers.
+/// Bounded to keep 4:4:4 128 Mi-pixel / 4-component frames within safe RAM.
+priv const MAX_DECODE_BYTES: u64 = MAX_COEFF_ELEMENTS * 2 + MAX_PIXELS * 4 + MAX_PIXELS * 4
+
+/// Signed byte-index limit matching `fc.yuv` bounds safety (`i64.MAX`).
+priv const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+/// JPEG colour spaces reported by the decoder.
+@derive(Copy, Eq, Hash)
+pub enum ColorSpace {
+    /// Single-component luma.
+    Luma,
+    /// JFIF BT.601 full-range YCbCr.
+    YCbCr,
+    /// Raw RGB samples.
+    RGB,
+    /// Four-component CMYK.
+    CMYK,
+    /// YCbCr plus a K channel.
+    YCCK,
+    /// RGB with an opaque (`255`) alpha channel (output only).
+    RGBA,
+}
+
+/// Number of interleaved sample channels for a colour space.
+pub fn channels(cs: ColorSpace) -> u64 {
+    match cs {
+        .Luma => 1,
+        .YCbCr | .RGB => 3,
+        .CMYK | .YCCK | .RGBA => 4,
+    }
+}
+
+/// Decoder configuration using immutable builder-style helpers (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct DecoderOptions {
+    priv out_colorspace: Option<ColorSpace>
+    priv max_width: Option<u64>
+    priv max_height: Option<u64>
+    priv strict: bool
+}
+
+/// Return default decoder options (lenient mode, unset output defaults to RGB).
+pub fn DecoderOptions.default() -> DecoderOptions {
+    DecoderOptions {
+        out_colorspace: .None,
+        max_width: .None,
+        max_height: .None,
+        strict: false,
+    }
+}
+
+/// Request an output colour space (`CMYK`, `YCCK`, and `YCbCr` fail `Unsupported` at decode time).
+pub fn DecoderOptions.set_out_colorspace(options: DecoderOptions, cs: ColorSpace) -> DecoderOptions {
+    DecoderOptions { out_colorspace: .Some(cs), ..options }
+}
+
+/// Reject frames wider than `width` pixels with `Error.Limit`.
+pub fn DecoderOptions.set_max_width(options: DecoderOptions, width: u64) -> DecoderOptions {
+    DecoderOptions { max_width: .Some(width), ..options }
+}
+
+/// Reject frames taller than `height` pixels with `Error.Limit`.
+pub fn DecoderOptions.set_max_height(options: DecoderOptions, height: u64) -> DecoderOptions {
+    DecoderOptions { max_height: .Some(height), ..options }
+}
+
+/// Enable strict mode: truncated entropy data, missing/bad restart markers,
+/// invalid Huffman codes, missing EOI, and missing component scans fail.
+pub fn DecoderOptions.set_strict_mode(options: DecoderOptions, strict: bool) -> DecoderOptions {
+    DecoderOptions { strict, ..options }
+}
+
+/// Frame dimensions reported after parsing JPEG headers.
+@derive(Copy, Eq)
+pub struct JpegInfo {
+    /// Frame width in pixels.
+    pub width: u16
+    /// Frame height in pixels.
+    pub height: u16
+}
+
+/// Errors produced while parsing or decoding JPEG streams.
+@derive(Eq)
+pub enum Error {
+    /// The stream is structurally invalid JPEG.
+    Format(str),
+    /// The stream or caller buffer exceeds or violates a decoder resource limit.
+    Limit(str),
+    /// The stream or requested output uses an unimplemented JPEG feature.
+    Unsupported(str),
+    /// A `fc.yuv` colour conversion step rejected plane geometry or buffers.
+    Yuv(fc.yuv.Error),
+}
+
+/// Format an `Error` into a human-readable diagnostic string.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .Format(reason) => "invalid JPEG: $reason",
+        .Limit(reason) => "JPEG exceeds decoder limit: $reason",
+        .Unsupported(reason) => "unsupported JPEG: $reason",
+        .Yuv(yuv_err) => {
+            let detail = fc.yuv.format(yuv_err)
+            "YUV conversion error: $detail"
+        },
+    }
+}
+
+/// Zigzag scan order: `ZIGZAG[k]` is the raster index of the k-th zigzag coefficient.
+priv const ZIGZAG: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Inverse of `ZIGZAG`: `INV_ZIGZAG[raster]` is the zigzag position.
+priv const INV_ZIGZAG: [u64; 64] = [
+    0, 1, 5, 6, 14, 15, 27, 28,
+    2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43,
+    9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54,
+    20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61,
+    35, 36, 48, 49, 57, 58, 62, 63,
+]
+
+priv fn ceil_div(value: u64, divisor: u64) -> u64 {
+    if value == 0 {
+        0
+    } else {
+        (value - 1) / divisor + 1
+    }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, reason: str) -> u64 fails { Error } {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        fail .Limit(reason.clone())
+    }
+    a * b
+}
+
+priv fn checked_add_u64(a: u64, b: u64, reason: str) -> u64 fails { Error } {
+    if a > MAX_SIGNED_LEN - b {
+        fail .Limit(reason.clone())
+    }
+    a + b
+}
+
+priv fn check_i16_range(value: i64, reason: str) -> i16 fails { Error } {
+    if value < -32768 || value > 32767 {
+        fail .Format(reason.clone())
+    }
+    value.to_i16()
+}
+
+priv fn clamp_u8_i32(value: i32) -> u8 {
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value.to_u8()
+    }
+}
+
+@derive(Copy)
+priv struct HeaderSnapshot {
+    priv info: JpegInfo
+    priv input_colorspace: ColorSpace
+}
+
+@derive(Copy)
+priv struct ComponentDef {
+    priv id: u8
+    priv h_factor: u64
+    priv v_factor: u64
+    priv quant_table: u64
+}
+
+priv struct Component {
+    priv def: ComponentDef
+    priv width_samples: u64
+    priv height_samples: u64
+    priv blocks_x: u64
+    priv blocks_y: u64
+    priv image_blocks_x: u64
+    priv image_blocks_y: u64
+    priv coeffs: Vec<i16>
+    priv plane: Vec<u8>
+}
+
+priv struct Frame {
+    priv width: u64
+    priv height: u64
+    priv components: Vec<Component>
+    priv h_max: u64
+    priv v_max: u64
+    priv progressive: bool
+    priv total_coeff_elems: u64
+    priv total_plane_bytes: u64
+}
+
+priv struct QuantTable {
+    priv values: [u16; 64]
+    priv bits16: bool
+}
+
+priv struct Tables {
+    priv quant: [Option<QuantTable>; 4]
+    priv dc: [Option<HuffmanTable>; 4]
+    priv ac: [Option<HuffmanTable>; 4]
+}
+
+priv fn default_tables() -> Tables {
+    Tables {
+        quant: [.None, .None, .None, .None],
+        dc: [.None, .None, .None, .None],
+        ac: [.None, .None, .None, .None],
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SofKind {
+    Baseline,
+    ExtendedSequential,
+    Progressive,
+}
+
+@derive(Copy)
+priv struct ScanComponent {
+    priv component_index: u64
+    priv dc_table: u64
+    priv ac_table: u64
+}
+
+@derive(Copy)
+priv enum ScanKind {
+    Baseline,
+    DcFirst { point: u32 },
+    DcRefine { point: u32 },
+    AcFirst { ss: u64, se: u64, point: u32 },
+    AcRefine { ss: u64, se: u64, point: u32 },
+}
+
+priv struct Scan {
+    priv components: Vec<ScanComponent>
+    priv kind: ScanKind
+}
+
+priv struct ScanState {
+    priv scan_count: u64
+    priv component_seen: Vec<bool>
+    /// Per-component, per-coefficient last progressive `Al` value (`-1` = uninitialized).
+    priv coeff_al: Vec<i8>
+}
+
+priv fn default_scan_state() -> ScanState {
+    ScanState {
+        scan_count: 0,
+        component_seen: [],
+        coeff_al: [],
+    }
+}
