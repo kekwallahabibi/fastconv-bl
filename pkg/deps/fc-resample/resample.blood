@@ -1,0 +1,714 @@
+namespace fc.resample
+
+/// Maximum channel count accepted by resampler and buffer constructors.
+pub const MAX_CHANNELS: u64 = 8
+
+/// Upper bound on the output frames one input chunk may produce (1 << 18).
+pub const MAX_OUTPUT_FRAMES_PER_CHUNK: u64 = 262_144
+
+/// Hard cap on the sinc kernel radius in input frames.
+pub const MAX_KERNEL_RADIUS: f64 = 16_384.0
+
+/// Largest FFT segment length selected by `choose_sizes`.
+pub const MAX_SEGMENT: u64 = 32_768
+
+/// Dead-prefix threshold in elements before retained history is compacted.
+priv const COMPACT_AFTER_ELEMENTS: u64 = 65_536
+
+/// Closed error type returned by resampler construction and buffer processing.
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidSampleRate,
+    InvalidChannelCount,
+    AllocationFailed,
+    InvalidChunkSize,
+    InvalidRatio,
+    InvalidMaxRatio,
+    InvalidSincLength,
+    InvalidCutoff,
+    UnsupportedFftLength,
+    KernelTooWide,
+    OutputTooLarge,
+    BufferLengthMismatch,
+    ChannelMismatch,
+}
+
+/// Human-readable diagnostic message for an `Error`.
+pub fn error_message(err: Error) -> str {
+    match err {
+        .InvalidSampleRate => "sample rates must be non-zero",
+        .InvalidChannelCount => "channel count must be in 1..=8",
+        .AllocationFailed => "allocation failed while growing resampler buffers",
+        .InvalidChunkSize => "chunk size must be non-zero",
+        .InvalidRatio => "resample ratio must be finite and positive",
+        .InvalidMaxRatio => "maximum relative ratio must be finite and positive",
+        .InvalidSincLength => "sinc length must be at least 2",
+        .InvalidCutoff => "relative cutoff must be in (0, 1]",
+        .UnsupportedFftLength => "FFT segment length has an unsupported prime factor",
+        .KernelTooWide => "resampling kernel exceeds the supported width",
+        .OutputTooLarge => "resampler output block exceeds the supported size",
+        .BufferLengthMismatch => "buffer length does not match channels * frames",
+        .ChannelMismatch => "buffer channel count differs from the resampler's",
+    }
+}
+
+/// Synchronous chunking mode for `Fft`: both input and output sizes are fixed.
+@derive(Copy, Eq)
+pub enum FixedSync {
+    Both,
+}
+
+/// Asynchronous chunking mode for `Async`: input size is fixed, output varies.
+@derive(Copy, Eq)
+pub enum FixedAsync {
+    Input,
+}
+
+/// Frame window and output offset applied during `process_into_buffer`.
+///
+/// When `partial_len` is `.Some(n)`, only `n` frames starting at `input_offset`
+/// are treated as real samples; all other input frames are treated as zeros
+/// while the stream position advances by the returned consumed frame count
+/// (the full buffer frame count when not backpressured).
+@derive(Copy, Eq)
+pub struct Indexing {
+    pub input_offset: u64
+    pub output_offset: u64
+    pub partial_len: Option<u64>
+}
+
+/// Construct default indexing with zero offsets and no partial block.
+pub fn Indexing.new() -> Indexing {
+    Indexing {
+        input_offset: 0,
+        output_offset: 0,
+        partial_len: .None,
+    }
+}
+
+/// Return a copy skipping `offset` leading frames of the input buffer.
+pub fn Indexing.with_input_offset(idx: Indexing, offset: u64) -> Indexing {
+    Indexing {
+        input_offset: offset,
+        output_offset: idx.output_offset,
+        partial_len: idx.partial_len,
+    }
+}
+
+/// Return a copy skipping `offset` leading frames of the output buffer.
+pub fn Indexing.with_output_offset(idx: Indexing, offset: u64) -> Indexing {
+    Indexing {
+        input_offset: idx.input_offset,
+        output_offset: offset,
+        partial_len: idx.partial_len,
+    }
+}
+
+/// Return a copy marking only `len` frames starting at `input_offset` as real.
+pub fn Indexing.with_partial_len(idx: Indexing, len: u64) -> Indexing {
+    Indexing {
+        input_offset: idx.input_offset,
+        output_offset: idx.output_offset,
+        partial_len: .Some(len),
+    }
+}
+
+/// Parameters for the windowed-sinc engine used by `Async.new_sinc`.
+@derive(Copy)
+pub struct SincInterpolationParameters {
+    pub sinc_len: u64
+    pub f_cutoff: Option<f32>
+}
+
+/// Default sinc parameters: 256 total taps (128 per side), automatic cutoff.
+pub fn SincInterpolationParameters.default() -> SincInterpolationParameters {
+    SincInterpolationParameters {
+        sinc_len: 256,
+        f_cutoff: .None,
+    }
+}
+
+/// Owned interleaved `f32` PCM buffer exchanged with the resamplers.
+///
+/// Invariant: `channels` is in `1..=MAX_CHANNELS` and `data.len() == channels * frames`.
+pub struct InterleavedOwned {
+    priv data: Vec<f32>
+    priv channels: u64
+    priv frames: u64
+}
+
+/// Construct an owned interleaved buffer validating channels and length.
+pub fn InterleavedOwned.new_from(
+    move data: Vec<f32>,
+    channels: u64,
+    frames: u64,
+) -> InterleavedOwned fails { Error } {
+    if channels == 0 || channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    let expected = std.u64.checked_mul(channels, frames) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    if data.len() != expected {
+        fail .BufferLengthMismatch
+    }
+    InterleavedOwned {
+        data: data,
+        channels: channels,
+        frames: frames,
+    }
+}
+
+/// Allocate a zero-filled interleaved buffer after validating channels and overflow.
+pub fn InterleavedOwned.zeros(channels: u64, frames: u64) -> InterleavedOwned fails { Error } {
+    if channels == 0 || channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    let expected = std.u64.checked_mul(channels, frames) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    let byte_count = std.u64.checked_mul(expected, std.mem.size_of<f32>()) catch {
+        std.Overflow => fail .AllocationFailed,
+    }
+    if byte_count > std.i64.MAX.to_u64() {
+        fail .AllocationFailed
+    }
+    InterleavedOwned {
+        data: Vec.filled(expected, 0.0),
+        channels: channels,
+        frames: frames,
+    }
+}
+
+/// Consume the wrapper and return its backing interleaved sample vector.
+pub fn InterleavedOwned.take_data(move b: InterleavedOwned) -> Vec<f32> {
+    b.data
+}
+
+/// Channel count of the buffer (`1..=MAX_CHANNELS`).
+pub fn InterleavedOwned.channels(b: InterleavedOwned) -> u64 {
+    b.channels
+}
+
+/// Frame count of the buffer.
+pub fn InterleavedOwned.frames(b: InterleavedOwned) -> u64 {
+    b.frames
+}
+
+/// Total sample count (`channels * frames`).
+pub fn InterleavedOwned.len(b: InterleavedOwned) -> u64 {
+    b.data.len()
+}
+
+/// Borrow the interleaved sample data as an immutable slice.
+pub fn InterleavedOwned.as_view(b: InterleavedOwned) -> [f32] {
+    b.data.view_of()
+}
+
+/// Borrow the interleaved sample data as a mutable slice.
+pub fn InterleavedOwned.as_mut_slice(mut b: InterleavedOwned) -> [f32] {
+    b.data.view_of_mut()
+}
+
+priv enum FftEngine {
+    Wola { engine: WolaEngine },
+    Sinc { engine: SincEngine },
+}
+
+/// Synchronous FFT resampler with fixed input and output chunk sizes.
+///
+/// Uses a Kaiser-windowed overlap-add FFT (WOLA) engine when a 31-smooth segment
+/// pair exists in `[8, MAX_SEGMENT]`; otherwise transparently uses the
+/// windowed-sinc engine with equivalent absolute-position semantics (delay 0).
+pub struct Fft {
+    priv engine: FftEngine
+    priv chunk_in: u64
+    priv chunk_out_next: u64
+    priv out_max: u64
+    priv delay: u64
+}
+
+/// Construct a synchronous FFT resampler for `sample_rate_input` -> `sample_rate_output`.
+pub fn Fft.new(
+    sample_rate_input: u64,
+    sample_rate_output: u64,
+    chunk_size: u64,
+    nbr_channels: u64,
+    fixed: FixedSync,
+) -> Fft fails { Error } {
+    let .Both = fixed
+    if sample_rate_input == 0 || sample_rate_output == 0 {
+        fail .InvalidSampleRate
+    }
+    if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    if chunk_size == 0 {
+        fail .InvalidChunkSize
+    }
+    match choose_sizes(sample_rate_input, sample_rate_output, chunk_size) {
+        .Some(pair) => {
+            let n_len = pair.0
+            let m_len = pair.1
+            let hop_in = n_len / 2
+            let hop_out = m_len / 2
+            let engine = wola_new(nbr_channels, n_len, m_len)?
+            Fft {
+                engine: .Wola { engine: engine },
+                chunk_in: hop_in,
+                chunk_out_next: hop_out,
+                out_max: hop_out,
+                delay: hop_out,
+            }
+        },
+        .None => {
+            let ratio = sample_rate_output.to_f64() / sample_rate_input.to_f64()
+            let params = SincInterpolationParameters.default()
+            let _ = kernel_layout(ratio, 1.0, params)?
+            let chunk_out = output_frames_for(chunk_size, ratio, 2)?
+            let engine = sinc_new(ratio, 1.0, params, chunk_size, nbr_channels, chunk_out)?
+            Fft {
+                engine: .Sinc { engine: engine },
+                chunk_in: chunk_size,
+                chunk_out_next: chunk_out,
+                out_max: chunk_out,
+                delay: 0,
+            }
+        },
+    }
+}
+
+/// Upper bound on peak retained bytes for `Fft.new` without allocating.
+///
+/// Performs the exact same validation and rejection as `Fft.new`.
+pub fn Fft.peak_bytes(
+    sample_rate_input: u64,
+    sample_rate_output: u64,
+    chunk_size: u64,
+    nbr_channels: u64,
+) -> u64 fails { Error } {
+    if sample_rate_input == 0 || sample_rate_output == 0 {
+        fail .InvalidSampleRate
+    }
+    if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    if chunk_size == 0 {
+        fail .InvalidChunkSize
+    }
+    match choose_sizes(sample_rate_input, sample_rate_output, chunk_size) {
+        .Some(pair) => wola_peak_bytes(pair.0, pair.1, nbr_channels),
+        .None => {
+            let ratio = sample_rate_output.to_f64() / sample_rate_input.to_f64()
+            let params = SincInterpolationParameters.default()
+            let layout = kernel_layout(ratio, 1.0, params)?
+            let _ = output_frames_for(chunk_size, ratio, 2)?
+            sinc_peak_bytes(layout.1, chunk_size, nbr_channels)
+        },
+    }
+}
+
+/// Process one input buffer into `output`, returning `(input_frames_consumed, output_frames_written)`.
+///
+/// Writes at most `output_frames_max()` frames per call. If the engine's bounded
+/// pending buffer is full, fewer than `input.frames()` may be consumed; drain
+/// ready output and resubmit the unconsumed logical suffix `[consumed, frames)`
+/// with its padding preserved (shift `input_offset` left by `consumed` and
+/// shrink `partial_len` by any live frames already consumed, saturating at `0` —
+/// do not increase `input_offset`, which inserts leading zero-padding).
+pub fn Fft.process_into_buffer(
+    mut r: Fft,
+    input: InterleavedOwned,
+    mut output: InterleavedOwned,
+    indexing: Option<Indexing>,
+) -> (u64, u64) fails { Error } {
+    match move r.engine {
+        .Wola { engine } => {
+            let outcome = try { wola_process(mut engine, input, mut output, indexing)? }
+            r.engine = .Wola { engine: engine }
+            match outcome {
+                .Ok(res) => res,
+                .Err(err) => fail err,
+            }
+        },
+        .Sinc { engine } => {
+            let outcome = try { sinc_process(mut engine, input, mut output, indexing)? }
+            r.engine = .Sinc { engine: engine }
+            match outcome {
+                .Ok(res) => res,
+                .Err(err) => fail err,
+            }
+        },
+    }
+}
+
+/// Frames the FFT resampler expects per input buffer.
+pub fn Fft.input_frames_next(r: Fft) -> u64 {
+    r.chunk_in
+}
+
+/// Maximum frames the FFT resampler writes per call.
+pub fn Fft.output_frames_next(r: Fft) -> u64 {
+    r.chunk_out_next
+}
+
+/// Upper bound on frames written per call.
+pub fn Fft.output_frames_max(r: Fft) -> u64 {
+    r.out_max
+}
+
+/// Leading startup frames to skip (`M / 2` for WOLA, `0` for sinc fallback).
+pub fn Fft.output_delay(r: Fft) -> u64 {
+    r.delay
+}
+
+/// Zero-padding input frames the engine may still need at end of stream to flush its tail.
+pub fn Fft.tail_input_frames(r: Fft) -> u64 {
+    match r.engine {
+        .Wola { engine } => wola_tail_input_frames(engine),
+        .Sinc { engine } => sinc_tail_input_frames(engine),
+    }
+}
+
+/// Upper bound on retained bytes of engine state, plans, and work buffers.
+pub fn Fft.working_set_bytes(r: Fft) -> u64 {
+    match r.engine {
+        .Wola { engine } => wola_working_set_bytes(engine),
+        .Sinc { engine } => sinc_working_set_bytes(engine),
+    }
+}
+
+/// Asynchronous windowed-sinc resampler with a fixed input chunk size.
+///
+/// Output frame `j` samples the input at absolute position `j / ratio`, with
+/// emission lagged by one kernel radius so `output_delay()` is always `0`.
+pub struct Async {
+    priv engine: SincEngine
+    priv chunk_in: u64
+    priv out_max: u64
+}
+
+/// Construct a windowed-sinc resampler for `resample_ratio` (output / input frames).
+pub fn Async.new_sinc(
+    resample_ratio: f64,
+    max_resample_ratio_relative: f64,
+    parameters: SincInterpolationParameters,
+    chunk_size: u64,
+    nbr_channels: u64,
+    fixed: FixedAsync,
+) -> Async fails { Error } {
+    let .Input = fixed
+    if !std.f64.is_finite(resample_ratio) || resample_ratio <= 0.0 {
+        fail .InvalidRatio
+    }
+    if !std.f64.is_finite(max_resample_ratio_relative) || max_resample_ratio_relative <= 0.0 {
+        fail .InvalidMaxRatio
+    }
+    if chunk_size == 0 {
+        fail .InvalidChunkSize
+    }
+    if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    let _ = kernel_layout(resample_ratio, max_resample_ratio_relative, parameters)?
+    let out_max = output_frames_for(chunk_size, resample_ratio, 2)?
+    let engine = sinc_new(
+        resample_ratio,
+        max_resample_ratio_relative,
+        parameters,
+        chunk_size,
+        nbr_channels,
+        out_max,
+    )?
+    Async {
+        engine: engine,
+        chunk_in: chunk_size,
+        out_max: out_max,
+    }
+}
+
+/// Upper bound on peak retained bytes for `Async.new_sinc` without allocating.
+///
+/// Performs the exact same validation and rejection as `Async.new_sinc`.
+pub fn Async.peak_bytes(
+    resample_ratio: f64,
+    max_resample_ratio_relative: f64,
+    parameters: SincInterpolationParameters,
+    chunk_size: u64,
+    nbr_channels: u64,
+) -> u64 fails { Error } {
+    if !std.f64.is_finite(resample_ratio) || resample_ratio <= 0.0 {
+        fail .InvalidRatio
+    }
+    if !std.f64.is_finite(max_resample_ratio_relative) || max_resample_ratio_relative <= 0.0 {
+        fail .InvalidMaxRatio
+    }
+    if chunk_size == 0 {
+        fail .InvalidChunkSize
+    }
+    if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+        fail .InvalidChannelCount
+    }
+    let layout = kernel_layout(resample_ratio, max_resample_ratio_relative, parameters)?
+    let _ = output_frames_for(chunk_size, resample_ratio, 2)?
+    sinc_peak_bytes(layout.1, chunk_size, nbr_channels)
+}
+
+/// Process one input buffer into `output`, returning `(input_frames_consumed, output_frames_written)`.
+///
+/// Writes at most `output_frames_max()` frames per call. If the engine's bounded
+/// pending buffer is full, fewer than `input.frames()` may be consumed; drain
+/// ready output and resubmit the unconsumed logical suffix `[consumed, frames)`
+/// with its padding preserved (shift `input_offset` left by `consumed` and
+/// shrink `partial_len` by any live frames already consumed, saturating at `0` —
+/// do not increase `input_offset`, which inserts leading zero-padding).
+pub fn Async.process_into_buffer(
+    mut r: Async,
+    input: InterleavedOwned,
+    mut output: InterleavedOwned,
+    indexing: Option<Indexing>,
+) -> (u64, u64) fails { Error } {
+    sinc_process(mut r.engine, input, mut output, indexing)?
+}
+
+/// Frames the sinc resampler expects per input buffer.
+pub fn Async.input_frames_next(r: Async) -> u64 {
+    r.chunk_in
+}
+
+/// Maximum frames the sinc resampler writes per call.
+pub fn Async.output_frames_next(r: Async) -> u64 {
+    r.out_max
+}
+
+/// Upper bound on frames written per call.
+pub fn Async.output_frames_max(r: Async) -> u64 {
+    r.out_max
+}
+
+/// Leading startup frames to skip (always `0` for `Async`).
+pub fn Async.output_delay(r: Async) -> u64 {
+    let _ = r
+    0
+}
+
+/// Zero-padding input frames the engine may still need at end of stream to flush its tail.
+pub fn Async.tail_input_frames(r: Async) -> u64 {
+    sinc_tail_input_frames(r.engine)
+}
+
+/// Upper bound on retained bytes of engine state, history, and tables.
+pub fn Async.working_set_bytes(r: Async) -> u64 {
+    sinc_working_set_bytes(r.engine)
+}
+
+/// Compute `ceil(chunk * ratio) + slack`, rejecting values above `MAX_OUTPUT_FRAMES_PER_CHUNK`.
+priv fn output_frames_for(chunk: u64, ratio: f64, slack: u64) -> u64 fails { Error } {
+    let value = std.f64.ceil(chunk.to_f64() * ratio)
+    if !std.f64.is_finite(value) || value < 0.0 || value > MAX_OUTPUT_FRAMES_PER_CHUNK.to_f64() {
+        fail .OutputTooLarge
+    }
+    let frames = value.to_u64()
+    let total = std.u64.checked_add(frames, slack) catch {
+        std.Overflow => fail .OutputTooLarge,
+    }
+    if total > MAX_OUTPUT_FRAMES_PER_CHUNK {
+        fail .OutputTooLarge
+    }
+    total
+}
+
+/// Modified Bessel function I0 via power series; accurate for Kaiser beta <= 16.
+priv fn bessel_i0(x: f64) -> f64 {
+    let quarter = x * x / 4.0
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let k: u64 = 1
+    while (k <= 64) {
+        let kf = k.to_f64()
+        term = term * quarter / (kf * kf)
+        sum = sum + term
+        if term <= sum * 1e-16 {
+            break
+        }
+        k += 1
+    }
+    sum
+}
+
+/// Kaiser window value at normalized position `t` in `[-1, 1]`, given `i0(beta)`.
+priv fn kaiser_at(t: f64, beta: f64, i0_beta: f64) -> f64 {
+    let raw = 1.0 - t * t
+    let clamped = if raw > 0.0 { raw } else { 0.0 }
+    let inside = std.f64.sqrt(clamped) * beta
+    bessel_i0(inside) / i0_beta
+}
+
+/// Kaiser window of length `len` for peak sidelobe attenuation set by `beta`.
+priv fn kaiser_window(len: u64, beta: f64) -> Vec<f64> {
+    let i0_beta = bessel_i0(beta)
+    let len_f = len.to_f64()
+    let half = (len_f - 1.0) / 2.0
+    let scale = len_f / 2.0
+    let out: Vec<f64> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while (i < len) {
+        out.push(kaiser_at((i.to_f64() - half) / scale, beta, i0_beta))
+        i += 1
+    }
+    out
+}
+
+/// Resize a `Vec<f64>` in place by truncating or reserving only the needed delta.
+priv fn resize_f64(mut v: Vec<f64>, target: u64, fill: f64) {
+    let cur = v.len()
+    if target <= cur {
+        v.truncate(target)
+        return
+    }
+    let extra = target - cur
+    v.reserve(extra)
+    let k: u64 = 0
+    while (k < extra) {
+        v.push(fill)
+        k += 1
+    }
+}
+
+/// Resize a `Vec<f32>` in place by truncating or reserving only the needed delta.
+priv fn resize_f32(mut v: Vec<f32>, target: u64, fill: f32) {
+    let cur = v.len()
+    if target <= cur {
+        v.truncate(target)
+        return
+    }
+    let extra = target - cur
+    v.reserve(extra)
+    let k: u64 = 0
+    while (k < extra) {
+        v.push(fill)
+        k += 1
+    }
+}
+
+/// Resize a `Vec<u64>` in place by truncating or reserving only the needed delta.
+priv fn resize_u64(mut v: Vec<u64>, target: u64, fill: u64) {
+    let cur = v.len()
+    if target <= cur {
+        v.truncate(target)
+        return
+    }
+    let extra = target - cur
+    v.reserve(extra)
+    let k: u64 = 0
+    while (k < extra) {
+        v.push(fill)
+        k += 1
+    }
+}
+
+/// Convert a non-negative `i64` delta to `u64`, clamping negatives to `0`.
+priv fn i64_to_u64(value: i64) -> u64 {
+    if value <= 0 { 0 } else { value.to_u64() }
+}
+
+/// Convert a `u64` count to `i64`, saturating at `std.i64.MAX`.
+priv fn u64_to_i64_sat(value: u64) -> i64 {
+    if value > std.i64.MAX.to_u64() { std.i64.MAX } else { value.to_i64() }
+}
+
+/// Convert a finite `f64` to `i64`, saturating outside `[std.i64.MIN, std.i64.MAX]`.
+priv fn f64_to_i64_sat(value: f64) -> i64 {
+    if !std.f64.is_finite(value) {
+        return 0
+    }
+    if value >= std.i64.MAX.to_f64() {
+        return std.i64.MAX
+    }
+    if value <= std.i64.MIN.to_f64() {
+        return std.i64.MIN
+    }
+    value.to_i64()
+}
+
+/// Append one consumed input buffer to retained interleaved history.
+///
+/// Copies only `[offset, offset + partial)` (clamped to `[0, frames]`); every
+/// other frame in the buffer is appended as zeros.
+priv fn append_input_frames(
+    mut history: Vec<f32>,
+    data: [f32],
+    channels: u64,
+    frames: u64,
+    offset: u64,
+    partial: u64,
+) fails { Error } {
+    let samples = std.u64.checked_mul(frames, channels) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    let first = std.num.min(offset, frames)
+    let past_end_raw = std.u64.saturating_add(offset, partial)
+    let past_last = std.num.max(std.num.min(past_end_raw, frames), first)
+    let live_start_raw = std.u64.checked_mul(first, channels) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    let live_start = std.num.min(live_start_raw, data.len())
+    let live_end_raw = std.u64.checked_mul(past_last, channels) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    let live_end = std.num.max(
+        std.num.min(std.num.min(live_end_raw, samples), data.len()),
+        live_start,
+    )
+    let start = history.len()
+    let end = std.u64.checked_add(start, samples) catch {
+        std.Overflow => fail .BufferLengthMismatch,
+    }
+    if end > std.i64.MAX.to_u64() {
+        fail .BufferLengthMismatch
+    }
+    resize_f32(mut history, end, 0.0)
+    let copy_len = live_end - live_start
+    if copy_len > 0 {
+        let dst = history.slice_mut(start + live_start, start + live_end)
+        let k: u64 = 0
+        while (k < copy_len) {
+            dst[k] = data[live_start + k]
+            k += 1
+        }
+    }
+}
+
+/// Advance the dead-prefix offset into retained interleaved history and compact
+/// in place once the prefix reaches `COMPACT_AFTER_ELEMENTS`.
+priv fn prune_history(
+    mut history: Vec<f32>,
+    mut hist_base: u64,
+    mut hist_start: i64,
+    channels: u64,
+    keep_from: i64,
+) {
+    if keep_from <= hist_start {
+        return
+    }
+    let avail_samples = std.u64.saturating_sub(history.len(), hist_base)
+    let avail_frames = avail_samples / channels
+    let wanted_frames = i64_to_u64(std.i64.saturating_sub(keep_from, hist_start))
+    let drop_frames = std.num.min(wanted_frames, avail_frames)
+    let drop_samples = std.u64.saturating_mul(drop_frames, channels)
+    if drop_samples == 0 {
+        return
+    }
+    hist_base = std.u64.saturating_add(hist_base, drop_samples)
+    hist_start = std.i64.saturating_add(hist_start, u64_to_i64_sat(drop_frames))
+    if hist_base >= COMPACT_AFTER_ELEMENTS {
+        let count = std.num.min(hist_base, history.len())
+        if count > 0 {
+            history.drop_front(count)
+            hist_base = std.u64.saturating_sub(hist_base, count)
+        }
+        if history.is_empty() {
+            hist_base = 0
+        }
+    }
+}

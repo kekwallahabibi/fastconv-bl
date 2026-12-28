@@ -1,0 +1,1061 @@
+namespace fc.resample
+
+priv fn make_owned(move data: Vec<f32>, channels: u64, frames: u64) -> InterleavedOwned fails { Error } {
+    InterleavedOwned.new_from(move data, channels, frames)?
+}
+
+priv fn make_cx_probe(n: u64) -> Vec<Cx> {
+    let out: Vec<Cx> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while (i < n) {
+        let re = ((i * 37 % 11).to_f64() - 5.0) / 5.0
+        let im = ((i * 53 % 7).to_f64() - 3.0) / 3.0
+        out.push(Cx { re: re, im: im })
+        i += 1
+    }
+    out
+}
+
+priv fn naive_dft(input: [Cx], inverse: bool) -> Vec<Cx> {
+    let n = input.len()
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    let n_f = n.to_f64()
+    let out: Vec<Cx> = Vec.with_capacity(n)
+    let k: u64 = 0
+    while (k < n) {
+        let acc = cx_zero()
+        let t: u64 = 0
+        while (t < n) {
+            let angle = sign * 2.0 * std.f64.PI * ((k * t) % n).to_f64() / n_f
+            let (s_val, c_val) = std.f64.sin_cos(angle)
+            acc = cx_add(acc, cx_mul(input[t], Cx { re: c_val, im: s_val }))
+            t += 1
+        }
+        if inverse {
+            out.push(Cx { re: acc.re / n_f, im: acc.im / n_f })
+        } else {
+            out.push(acc)
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn fft_transform(input: [Cx], inverse: bool) -> Vec<Cx> fails { Error } {
+    let plan = fft_plan_new(input.len(), inverse)?
+    let out: Vec<Cx> = Vec.with_capacity(input.len())
+    fft_into(input, plan, mut out)
+    out
+}
+
+priv fn make_sine(frames: u64, freq: f64, rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let i: u64 = 0
+    while (i < frames) {
+        let v = std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / rate)
+        out.push(v.to_f32())
+        i += 1
+    }
+    out
+}
+
+priv fn sine_snr_db(actual: [f32], start: u64, freq: f64, rate: f64) -> f64 {
+    let err: f64 = 0.0
+    let sig: f64 = 0.0
+    let i: u64 = 0
+    let n = actual.len()
+    while (i < n) {
+        let want = std.f64.sin(2.0 * std.f64.PI * freq * (start + i).to_f64() / rate)
+        let diff = actual[i].to_f64() - want
+        err = err + diff * diff
+        sig = sig + want * want
+        i += 1
+    }
+    let denom = if err > 1e-30 { err } else { 1e-30 }
+    10.0 * std.f64.log10(sig / denom)
+}
+
+priv fn rms_f32(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    let n = samples.len()
+    let i: u64 = 0
+    while (i < n) {
+        let s = samples[i].to_f64()
+        sum = sum + s * s
+        i += 1
+    }
+    let denom = if n > 0 { n.to_f64() } else { 1.0 }
+    std.f64.sqrt(sum / denom)
+}
+
+priv fn assert_bits_equal(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    let n = a.len()
+    while (i < n) {
+        assert std.f32.to_bits(a[i]) == std.f32.to_bits(b[i])
+        i += 1
+    }
+}
+
+priv fn append_slice_f32(mut dst: Vec<f32>, src: [f32], count: u64) {
+    dst.reserve(count)
+    let i: u64 = 0
+    while (i < count) {
+        dst.push(src[i])
+        i += 1
+    }
+}
+
+priv fn resample_fft_track(
+    input: [f32],
+    channels: u64,
+    from: u64,
+    to: u64,
+) -> (Vec<f32>, u64) fails { Error } {
+    let resampler = Fft.new(from, to, 1_024, channels, .Both)?
+    let chunk_in = resampler.input_frames_next()
+    let chunk_out = std.num.max(resampler.output_frames_next(), 1)
+    let delay = resampler.output_delay()
+    let tail = resampler.tail_input_frames()
+    let total_in = input.len() / channels
+    let expected = total_in * to / from
+    let needed = expected + delay
+    let in_storage: Vec<f32> = Vec.filled(chunk_in * channels, 0.0)
+    let out_storage: Vec<f32> = Vec.filled(chunk_out * channels, 0.0)
+    let raw: Vec<f32> = []
+    let consumed: u64 = 0
+    let produced: u64 = 0
+    let tail_steps = (tail + chunk_in - 1) / chunk_in
+    let max_calls = (total_in + chunk_in - 1) / chunk_in + tail_steps + (needed + chunk_out - 1) / chunk_out + 8
+    let call: u64 = 0
+    while (call < max_calls && produced < needed) {
+        let take = std.num.min(chunk_in, std.u64.saturating_sub(total_in, consumed))
+        let z: u64 = 0
+        while (z < in_storage.len()) {
+            in_storage[z] = 0.0
+            z += 1
+        }
+        let src_start = consumed * channels
+        let live = take * channels
+        let k: u64 = 0
+        while (k < live) {
+            in_storage[k] = input[src_start + k]
+            k += 1
+        }
+        let in_buf = make_owned(move in_storage, channels, chunk_in)?
+        let out_buf = make_owned(move out_storage, channels, chunk_out)?
+        let idx = Indexing.new().with_partial_len(take)
+        let (_, written) = resampler.process_into_buffer(in_buf, mut out_buf, .Some(idx))?
+        in_storage = in_buf.take_data()
+        out_storage = out_buf.take_data()
+        append_slice_f32(mut raw, out_storage.view_of(), written * channels)
+        consumed += take
+        produced += written
+        call += 1
+    }
+    assert produced >= needed
+    let start = delay * channels
+    let count = expected * channels
+    let trimmed: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while (i < count) {
+        trimmed.push(raw[start + i])
+        i += 1
+    }
+    (trimmed, delay)
+}
+
+priv fn collect_fft_raw(
+    input: [f32],
+    channels: u64,
+    from: u64,
+    to: u64,
+    view_frames: u64,
+    target: u64,
+) -> Vec<f32> fails { Error } {
+    let resampler = Fft.new(from, to, 1_024, channels, .Both)?
+    let out_cap = std.num.max(resampler.output_frames_next(), 1)
+    let raw: Vec<f32> = []
+    let consumed: u64 = 0
+    let total = input.len() / channels
+    let guard: u64 = 0
+    while (raw.len() / channels < target) {
+        guard += 1
+        assert guard < 100_000
+        let take = std.num.min(view_frames, std.u64.saturating_sub(total, consumed))
+        let storage: Vec<f32> = Vec.filled(view_frames * channels, 0.0)
+        let src_start = consumed * channels
+        let live = take * channels
+        let k: u64 = 0
+        while (k < live) {
+            storage[k] = input[src_start + k]
+            k += 1
+        }
+        let in_buf = make_owned(move storage, channels, view_frames)?
+        let out_buf = InterleavedOwned.zeros(channels, out_cap)?
+        let idx = Indexing.new().with_partial_len(take)
+        let (_, written) = resampler.process_into_buffer(in_buf, mut out_buf, .Some(idx))?
+        let data = out_buf.take_data()
+        append_slice_f32(mut raw, data.view_of(), written * channels)
+        consumed += take
+    }
+    raw.truncate(target * channels)
+    raw
+}
+
+priv fn resample_async_track(input: [f32], channels: u64, ratio: f64) -> Vec<f32> fails { Error } {
+    let params = SincInterpolationParameters.default()
+    let resampler = Async.new_sinc(ratio, 1.0, params, 4_096, channels, .Input)?
+    let chunk_in = resampler.input_frames_next()
+    let out_max = resampler.output_frames_max()
+    let delay = resampler.output_delay()
+    let tail = resampler.tail_input_frames()
+    let total_in = input.len() / channels
+    let expected = std.f64.round(total_in.to_f64() * ratio).to_u64()
+    let raw: Vec<f32> = []
+    let consumed: u64 = 0
+    let max_calls = (total_in + chunk_in - 1) / chunk_in + (tail + chunk_in - 1) / chunk_in + 8
+    let calls: u64 = 0
+    while (calls < max_calls) {
+        if consumed >= total_in && raw.len() / channels >= delay + expected {
+            break
+        }
+        let take = std.num.min(chunk_in, std.u64.saturating_sub(total_in, consumed))
+        let storage: Vec<f32> = Vec.filled(chunk_in * channels, 0.0)
+        let src_start = consumed * channels
+        let live = take * channels
+        let k: u64 = 0
+        while (k < live) {
+            storage[k] = input[src_start + k]
+            k += 1
+        }
+        let in_buf = make_owned(move storage, channels, chunk_in)?
+        let out_buf = InterleavedOwned.zeros(channels, out_max)?
+        let idx = Indexing.new().with_partial_len(take)
+        let (_, written) = resampler.process_into_buffer(in_buf, mut out_buf, .Some(idx))?
+        let data = out_buf.take_data()
+        append_slice_f32(mut raw, data.view_of(), written * channels)
+        consumed += take
+        calls += 1
+    }
+    assert raw.len() / channels >= delay + expected
+    let start = delay * channels
+    let count = expected * channels
+    let trimmed: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while (i < count) {
+        trimmed.push(raw[start + i])
+        i += 1
+    }
+    trimmed
+}
+
+priv fn collect_async_raw(
+    input: [f32],
+    channels: u64,
+    ratio: f64,
+    view_frames: u64,
+    target: u64,
+) -> Vec<f32> fails { Error } {
+    let params = SincInterpolationParameters.default()
+    let resampler = Async.new_sinc(ratio, 1.0, params, 4_096, channels, .Input)?
+    let out_max = resampler.output_frames_max()
+    let raw: Vec<f32> = []
+    let consumed: u64 = 0
+    let total = input.len() / channels
+    let guard: u64 = 0
+    while (raw.len() / channels < target) {
+        guard += 1
+        assert guard < 100_000
+        let take = std.num.min(view_frames, std.u64.saturating_sub(total, consumed))
+        let storage: Vec<f32> = Vec.filled(view_frames * channels, 0.0)
+        let src_start = consumed * channels
+        let live = take * channels
+        let k: u64 = 0
+        while (k < live) {
+            storage[k] = input[src_start + k]
+            k += 1
+        }
+        let in_buf = make_owned(move storage, channels, view_frames)?
+        let out_buf = InterleavedOwned.zeros(channels, out_max)?
+        let idx = Indexing.new().with_partial_len(take)
+        let (_, written) = resampler.process_into_buffer(in_buf, mut out_buf, .Some(idx))?
+        let data = out_buf.take_data()
+        append_slice_f32(mut raw, data.view_of(), written * channels)
+        consumed += take
+    }
+    raw.truncate(target * channels)
+    raw
+}
+
+test "mixed radix fft matches naive dft and roundtrips" {
+    let sizes: Vec<u64> = [1, 2, 6, 7, 12, 30, 49, 64, 147, 160, 2_058, 2_240]
+    let si: u64 = 0
+    while (si < sizes.len()) {
+        let n = sizes[si]
+        let input = make_cx_probe(n)
+        let dirs = [false, true]
+        let di: u64 = 0
+        while (di < dirs.len()) {
+            let inverse = dirs[di]
+            let got = fft_transform(input.view_of(), inverse)?
+            let want = naive_dft(input.view_of(), inverse)
+            assert got.len() == want.len()
+            let i: u64 = 0
+            while (i < n) {
+                assert std.f64.abs(got[i].re - want[i].re) < 1e-9
+                assert std.f64.abs(got[i].im - want[i].im) < 1e-9
+                i += 1
+            }
+            di += 1
+        }
+        si += 1
+    }
+    let big = make_cx_probe(2_058)
+    let fwd = fft_transform(big.view_of(), false)?
+    let back = fft_transform(fwd.view_of(), true)?
+    let i: u64 = 0
+    while (i < big.len()) {
+        assert std.f64.abs(back[i].re - big[i].re) < 1e-12
+        assert std.f64.abs(back[i].im - big[i].im) < 1e-12
+        i += 1
+    }
+}
+
+test "choose_sizes covers common rates and rejects coprime prime" {
+    let pairs: Vec<(u64, u64)> = [
+        (44_100, 48_000),
+        (48_000, 44_100),
+        (48_000, 96_000),
+        (48_000, 24_000),
+        (44_100, 22_050),
+        (8_000, 48_000),
+        (192_000, 48_000),
+        (48_000, 48_000),
+    ]
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        let from = pairs[i].0
+        let to = pairs[i].1
+        let pair = choose_sizes(from, to, 1_024)
+        let .Some(nm) = pair else {
+            assert false
+            return
+        }
+        let n_len = nm.0
+        let m_len = nm.1
+        assert n_len % 2 == 0
+        assert m_len % 2 == 0
+        assert m_len * from == n_len * to
+        i += 1
+    }
+    assert choose_sizes(99_991, 48_000, 1_024).is_none()
+}
+
+test "fft dc gain interior" {
+    let pairs: Vec<(u64, u64)> = [(44_100, 48_000), (48_000, 44_100), (48_000, 96_000)]
+    assert pairs.len() == 3
+    let pi: u64 = 0
+    while (pi < pairs.len()) {
+        let input: Vec<f32> = Vec.filled(16_384, 0.75)
+        let (out, _) = resample_fft_track(input.view_of(), 1, pairs[pi].0, pairs[pi].1)?
+        let start = out.len() / 4
+        let end = out.len() / 2
+        let sum: f64 = 0.0
+        let i = start
+        while (i < end) {
+            sum = sum + out[i].to_f64()
+            i += 1
+        }
+        let mean = sum / (end - start).to_f64()
+        assert std.f64.abs(mean - 0.75) < 1e-3
+        pi += 1
+    }
+}
+
+test "fft sine snr both directions and antialias" {
+    let frames: u64 = 48_000
+    let pairs: Vec<(u64, u64)> = [(44_100, 48_000), (48_000, 44_100)]
+    let pi: u64 = 0
+    while (pi < pairs.len()) {
+        let from = pairs[pi].0
+        let to = pairs[pi].1
+        let input = make_sine(frames, 1_000.0, from.to_f64())
+        let (out, _) = resample_fft_track(input.view_of(), 1, from, to)?
+        assert out.len() == frames * to / from
+        let start = out.len() / 4
+        let end = out.len() / 2
+        let snr = sine_snr_db(out.view_of()[start..end], start, 1_000.0, to.to_f64())
+        assert snr >= 60.0
+        pi += 1
+    }
+
+    let hi = make_sine(48_000, 20_000.0, 48_000.0)
+    let (down, _) = resample_fft_track(hi.view_of(), 1, 48_000, 24_000)?
+    let d_start = down.len() / 4
+    let d_end = down.len() / 2
+    let attenuation = rms_f32(down.view_of()[d_start..d_end]) / std.f64.sqrt(0.5)
+    assert attenuation < 0.01
+}
+
+test "fft impulse peak delay trim empty and single frame" {
+    let input: Vec<f32> = Vec.filled(4_000, 0.0)
+    input[0] = 1.0
+    let (out, delay) = resample_fft_track(input.view_of(), 1, 48_000, 96_000)?
+    assert out.len() == 8_000
+    assert delay > 0
+    let peak_idx: u64 = 0
+    let peak_val: f32 = 0.0
+    let i: u64 = 0
+    while (i < out.len()) {
+        let a = std.f32.abs(out[i])
+        if a > peak_val {
+            peak_val = a
+            peak_idx = i
+        }
+        i += 1
+    }
+    assert peak_idx < 64
+
+    let empty: Vec<f32> = []
+    let (e_out, _) = resample_fft_track(empty.view_of(), 2, 44_100, 48_000)?
+    assert e_out.is_empty()
+
+    let single: Vec<f32> = [0.5, -0.25]
+    let (s_out, _) = resample_fft_track(single.view_of(), 2, 44_100, 48_000)?
+    assert s_out.len() == 2
+}
+
+test "fft chunk independence is bit exact" {
+    let channels: u64 = 2
+    let frames: u64 = 5_000
+    let input: Vec<f32> = Vec.with_capacity(frames * channels)
+    let i: u64 = 0
+    while (i < frames * channels) {
+        input.push((i % 997).to_f32() / 997.0 - 0.5)
+        i += 1
+    }
+    let whole = collect_fft_raw(input.view_of(), channels, 44_100, 48_000, 1_024, 6_000)?
+    let odd = collect_fft_raw(input.view_of(), channels, 44_100, 48_000, 137, 6_000)?
+    assert_bits_equal(whole.view_of(), odd.view_of())
+    let tiny = collect_fft_raw(input.view_of(), channels, 44_100, 48_000, 1, 6_000)?
+    assert_bits_equal(whole.view_of(), tiny.view_of())
+}
+
+test "fft exotic prime rates fall back to sinc bit exact" {
+    let input = make_sine(20_000, 300.0, 99_991.0)
+    let (out, delay) = resample_fft_track(input.view_of(), 1, 99_991, 48_000)?
+    assert delay == 0
+    assert out.len() == 20_000 * 48_000 / 99_991
+    let start = out.len() / 4
+    let end = out.len() / 2
+    let r = rms_f32(out.view_of()[start..end])
+    assert r > 0.5 && r < 0.85
+
+    let whole = collect_fft_raw(input.view_of(), 1, 99_991, 48_000, 1_024, 6_000)?
+    let odd = collect_fft_raw(input.view_of(), 1, 99_991, 48_000, 137, 6_000)?
+    assert_bits_equal(whole.view_of(), odd.view_of())
+    let w_start = whole.len() / 4
+    let w_end = whole.len() / 2
+    let snr = sine_snr_db(whole.view_of()[w_start..w_end], w_start, 300.0, 48_000.0)
+    assert snr >= 60.0
+}
+
+test "async dc sine antialias impulse and empty" {
+    let dc: Vec<f32> = Vec.filled(16_384, 0.5)
+    let dc_out = resample_async_track(dc.view_of(), 1, 48_000.0 / 44_100.0)?
+    let d0 = dc_out.len() / 4
+    let d1 = dc_out.len() / 2
+    let sum: f64 = 0.0
+    let i = d0
+    while (i < d1) {
+        sum = sum + dc_out[i].to_f64()
+        i += 1
+    }
+    let mean = sum / (d1 - d0).to_f64()
+    assert std.f64.abs(mean - 0.5) < 1e-4
+
+    let tone = make_sine(48_000, 1_000.0, 44_100.0)
+    let tone_out = resample_async_track(tone.view_of(), 1, 48_000.0 / 44_100.0)?
+    let s0 = tone_out.len() / 4
+    let s1 = tone_out.len() / 2
+    assert sine_snr_db(tone_out.view_of()[s0..s1], s0, 1_000.0, 48_000.0) >= 60.0
+
+    let hi = make_sine(48_000, 20_000.0, 48_000.0)
+    let down = resample_async_track(hi.view_of(), 1, 0.5)?
+    let a0 = down.len() / 4
+    let a1 = down.len() / 2
+    assert rms_f32(down.view_of()[a0..a1]) < 0.01 * std.f64.sqrt(0.5)
+
+    let imp: Vec<f32> = Vec.filled(4_000, 0.0)
+    imp[0] = 1.0
+    let imp_out = resample_async_track(imp.view_of(), 1, 2.0)?
+    let peak_idx: u64 = 0
+    let peak_val: f32 = 0.0
+    let j: u64 = 0
+    while (j < imp_out.len()) {
+        let a = std.f32.abs(imp_out[j])
+        if a > peak_val {
+            peak_val = a
+            peak_idx = j
+        }
+        j += 1
+    }
+    assert peak_idx < 4
+
+    let empty: Vec<f32> = []
+    assert resample_async_track(empty.view_of(), 1, 0.5)?.is_empty()
+    let one: Vec<f32> = [0.25]
+    assert resample_async_track(one.view_of(), 1, 2.0)?.len() == 2
+
+    let half_in = make_sine(24_000, 440.0, 48_000.0)
+    let half_out = resample_async_track(half_in.view_of(), 1, 0.5)?
+    assert std.f64.abs(half_out.len().to_f64() - 12_000.0) <= 2.0
+}
+
+test "async channels do not bleed" {
+    let params = SincInterpolationParameters.default()
+    let frames: u64 = 4_096
+    let channels: u64 = 2
+    let input: Vec<f32> = Vec.filled(frames * channels, 0.0)
+    let f: u64 = 0
+    while (f < frames) {
+        input[f * channels] = (f % 101).to_f32() / 101.0 - 0.5
+        f += 1
+    }
+    let resampler = Async.new_sinc(1.0, 1.0, params, frames, channels, .Input)?
+    let out_max = resampler.output_frames_max()
+    let in_buf = make_owned(move input, channels, frames)?
+    let out_buf = InterleavedOwned.zeros(channels, out_max)?
+    let (_, written) = resampler.process_into_buffer(in_buf, mut out_buf, .None)?
+    assert written > 0
+    let data = out_buf.take_data()
+    let i: u64 = 0
+    while (i < written) {
+        assert std.f32.abs(data[i * channels + 1]) == 0.0
+        i += 1
+    }
+}
+
+test "async chunk independence across non integer radii and direct path" {
+    let signal: Vec<f32> = Vec.with_capacity(12_000)
+    let i: u64 = 0
+    while (i < 12_000) {
+        signal.push((i % 509).to_f32() / 509.0 - 0.5)
+        i += 1
+    }
+    let ratios: Vec<f64> = [48_000.0 / 44_100.0, 44_100.0 / 48_000.0, 0.886, 1.37, 0.5, 2.0]
+    let ri: u64 = 0
+    while (ri < ratios.len()) {
+        let ratio = ratios[ri]
+        let whole = collect_async_raw(signal.view_of(), 1, ratio, 4_096, 5_000)?
+        let odd = collect_async_raw(signal.view_of(), 1, ratio, 137, 5_000)?
+        assert_bits_equal(whole.view_of(), odd.view_of())
+        ri += 1
+    }
+
+    let wide_sig: Vec<f32> = Vec.with_capacity(20_000)
+    let j: u64 = 0
+    while (j < 20_000) {
+        wide_sig.push((j % 331).to_f32() / 331.0 - 0.5)
+        j += 1
+    }
+    let direct_whole = collect_async_raw(wide_sig.view_of(), 1, 0.01, 4_096, 100)?
+    let direct_odd = collect_async_raw(wide_sig.view_of(), 1, 0.01, 137, 100)?
+    assert_bits_equal(direct_whole.view_of(), direct_odd.view_of())
+}
+
+test "indexing offsets and extreme u64 max offsets do not trap" {
+    let params = SincInterpolationParameters.default()
+    let signal = make_sine(512, 440.0, 48_000.0)
+    let plain = Async.new_sinc(1.0, 1.0, params, 512, 1, .Input)?
+    let plain_in = make_owned(signal.clone(), 1, 512)?
+    let out_plain = make_owned(Vec.filled(600, 9.0), 1, 600)?
+    let (_, w_plain) = plain.process_into_buffer(plain_in, mut out_plain, .None)?
+    let plain_data = out_plain.take_data()
+
+    let shifted = Async.new_sinc(1.0, 1.0, params, 512, 1, .Input)?
+    let padded: Vec<f32> = Vec.filled(16, 7.0)
+    append_slice_f32(mut padded, signal.view_of(), 512)
+    let shifted_in = make_owned(move padded, 1, 528)?
+    let out_shifted = make_owned(Vec.filled(600, 9.0), 1, 600)?
+    let idx = Indexing.new().with_input_offset(16).with_partial_len(512).with_output_offset(3)
+    let (_, w_shifted) = shifted.process_into_buffer(shifted_in, mut out_shifted, .Some(idx))?
+    let shifted_data = out_shifted.take_data()
+
+    assert w_plain + 16 == w_shifted
+    assert shifted_data[0] == 9.0 && shifted_data[1] == 9.0 && shifted_data[2] == 9.0
+    assert_bits_equal(
+        shifted_data.view_of()[(3 + 16)..(3 + 16 + w_plain)],
+        plain_data.view_of()[0..w_plain],
+    )
+
+    let extreme = Indexing.new()
+        .with_input_offset(std.u64.MAX)
+        .with_partial_len(std.u64.MAX)
+        .with_output_offset(std.u64.MAX)
+    let ext_in = InterleavedOwned.zeros(1, 512)?
+    let ext_out = InterleavedOwned.zeros(1, 600)?
+    let (consumed, written) = shifted.process_into_buffer(ext_in, mut ext_out, .Some(extreme))?
+    assert consumed == 512
+    assert written == 0
+
+    let fft_r = Fft.new(44_100, 48_000, 1_024, 1, .Both)?
+    let fin = InterleavedOwned.zeros(1, fft_r.input_frames_next())?
+    let fout = InterleavedOwned.zeros(1, fft_r.output_frames_next())?
+    let (fc, fw) = fft_r.process_into_buffer(fin, mut fout, .Some(extreme))?
+    assert fc == fft_r.input_frames_next()
+    assert fw == 0
+}
+
+test "channel mismatch validation and peak bytes parity" {
+    let params = SincInterpolationParameters.default()
+
+    let fft_r = Fft.new(44_100, 48_000, 1_024, 2, .Both)?
+    let bad_in = InterleavedOwned.zeros(1, fft_r.input_frames_next())?
+    let ok_out = InterleavedOwned.zeros(2, fft_r.output_frames_next())?
+    let r1 = try { fft_r.process_into_buffer(bad_in, mut ok_out, .None)? }
+    assert r1 is .Err(.ChannelMismatch)
+
+    let ok_in = InterleavedOwned.zeros(2, fft_r.input_frames_next())?
+    let bad_out = InterleavedOwned.zeros(1, fft_r.output_frames_next())?
+    let r2 = try { fft_r.process_into_buffer(ok_in, mut bad_out, .None)? }
+    assert r2 is .Err(.ChannelMismatch)
+
+    // Engine must stay intact and usable after a rejected call.
+    let ok_out2 = InterleavedOwned.zeros(2, fft_r.output_frames_next())?
+    let (consumed_after_err, _) = fft_r.process_into_buffer(ok_in, mut ok_out2, .None)?
+    assert consumed_after_err == fft_r.input_frames_next()
+
+    let async_r = Async.new_sinc(1.0, 1.0, params, 256, 2, .Input)?
+    let a_bad_in = InterleavedOwned.zeros(1, 256)?
+    let a_ok_out = InterleavedOwned.zeros(2, async_r.output_frames_max())?
+    let r3 = try { async_r.process_into_buffer(a_bad_in, mut a_ok_out, .None)? }
+    assert r3 is .Err(.ChannelMismatch)
+
+    let a_ok_in = InterleavedOwned.zeros(2, 256)?
+    let a_bad_out = InterleavedOwned.zeros(1, async_r.output_frames_max())?
+    let r4 = try { async_r.process_into_buffer(a_ok_in, mut a_bad_out, .None)? }
+    assert r4 is .Err(.ChannelMismatch)
+
+    assert (try { Fft.new(0, 48_000, 1_024, 2, .Both)? }) is .Err(.InvalidSampleRate)
+    assert (try { Fft.new(48_000, 0, 1_024, 2, .Both)? }) is .Err(.InvalidSampleRate)
+    assert (try { Fft.new(48_000, 44_100, 0, 2, .Both)? }) is .Err(.InvalidChunkSize)
+    assert (try { Fft.new(48_000, 44_100, 1_024, 0, .Both)? }) is .Err(.InvalidChannelCount)
+    assert (try { Fft.new(48_000, 44_100, 1_024, 9, .Both)? }) is .Err(.InvalidChannelCount)
+    assert (try { Fft.new(48_000, 44_100, 1_024, 65, .Both)? }) is .Err(.InvalidChannelCount)
+    assert error_message(.InvalidChannelCount) == "channel count must be in 1..=8"
+
+    let fft_8 = Fft.new(44_100, 48_000, 1_024, 8, .Both)?
+    let pb_8 = Fft.peak_bytes(44_100, 48_000, 1_024, 8)?
+    assert pb_8 >= fft_8.working_set_bytes()
+
+    // Verify wola_peak_bytes charges the full acc_frames-sized denominator (not just channels).
+    let pair = choose_sizes(44_100, 48_000, 1_024)
+    let .Some(nm) = pair else {
+        assert false
+        return
+    }
+    let hop_in = nm.0 / 2
+    let hop_out = nm.1 / 2
+    let hist_min = (hop_in * 3 + COMPACT_AFTER_ELEMENTS) * 8 * std.mem.size_of<f32>()
+    let acc_min = (hop_out * 5 + ACC_COMPACT_AFTER) * (8 + 1) * std.mem.size_of<f64>()
+    assert pb_8 > hist_min + acc_min
+
+    let async_8 = Async.new_sinc(1.0, 1.0, params, 256, 8, .Input)?
+    let apb_8 = Async.peak_bytes(1.0, 1.0, params, 256, 8)?
+    assert apb_8 >= async_8.working_set_bytes()
+
+    let bad_ratios: Vec<f64> = [0.0, -1.0, std.f64.NAN, std.f64.INFINITY]
+    let bi: u64 = 0
+    while (bi < bad_ratios.len()) {
+        let bad = bad_ratios[bi]
+        assert (try { Async.new_sinc(bad, 1.0, params, 4_096, 1, .Input)? }) is .Err(.InvalidRatio)
+        assert (try { Async.peak_bytes(bad, 1.0, params, 4_096, 1)? }) is .Err(.InvalidRatio)
+        assert (try { Async.new_sinc(1.0, bad, params, 4_096, 1, .Input)? }) is .Err(.InvalidMaxRatio)
+        assert (try { Async.peak_bytes(1.0, bad, params, 4_096, 1)? }) is .Err(.InvalidMaxRatio)
+        bi += 1
+    }
+    assert (try { Async.new_sinc(1.0, 1.0, params, 0, 1, .Input)? }) is .Err(.InvalidChunkSize)
+    assert (try { Async.peak_bytes(1.0, 1.0, params, 0, 1)? }) is .Err(.InvalidChunkSize)
+    assert (try { Async.new_sinc(1.0, 1.0, params, 4_096, 0, .Input)? }) is .Err(.InvalidChannelCount)
+    assert (try { Async.new_sinc(1.0, 1.0, params, 4_096, 9, .Input)? }) is .Err(.InvalidChannelCount)
+    assert (try { Async.new_sinc(1.0, 1.0, params, 4_096, 65, .Input)? }) is .Err(.InvalidChannelCount)
+    assert (try { Async.peak_bytes(1.0, 1.0, params, 4_096, 9)? }) is .Err(.InvalidChannelCount)
+
+    let bad_cutoffs: Vec<f32> = [0.0, -0.1, 1.5, std.f32.NAN]
+    let ci: u64 = 0
+    while (ci < bad_cutoffs.len()) {
+        let bp = SincInterpolationParameters {
+            sinc_len: 256,
+            f_cutoff: .Some(bad_cutoffs[ci]),
+        }
+        assert (try { Async.new_sinc(1.0, 1.0, bp, 4_096, 1, .Input)? }) is .Err(.InvalidCutoff)
+        assert (try { Async.peak_bytes(1.0, 1.0, bp, 4_096, 1)? }) is .Err(.InvalidCutoff)
+        ci += 1
+    }
+    let bad_len = SincInterpolationParameters {
+        sinc_len: 1,
+        f_cutoff: .None,
+    }
+    assert (try { Async.new_sinc(1.0, 1.0, bad_len, 4_096, 1, .Input)? }) is .Err(.InvalidSincLength)
+    assert (try { Async.peak_bytes(1.0, 1.0, bad_len, 4_096, 1)? }) is .Err(.InvalidSincLength)
+
+    assert (try { Async.new_sinc(1e-6, 1.0, params, 4_096, 2, .Input)? }) is .Err(.KernelTooWide)
+    assert (try { Async.peak_bytes(1e-6, 1.0, params, 4_096, 2)? }) is .Err(.KernelTooWide)
+    assert (try { Async.new_sinc(1e6, 1.0, params, 4_096, 2, .Input)? }) is .Err(.OutputTooLarge)
+    assert (try { Async.peak_bytes(1e6, 1.0, params, 4_096, 2)? }) is .Err(.OutputTooLarge)
+    assert (try { Fft.new(1, 1_000_000, 4_096, 1, .Both)? }) is .Err(.OutputTooLarge)
+    assert (try { Fft.peak_bytes(1, 1_000_000, 4_096, 1)? }) is .Err(.OutputTooLarge)
+
+    let bad_buf_len: Vec<f32> = [0.0, 0.0, 0.0]
+    assert (try { InterleavedOwned.new_from(move bad_buf_len, 2, 2)? }) is .Err(.BufferLengthMismatch)
+    let empty0: Vec<f32> = []
+    assert (try { InterleavedOwned.new_from(move empty0, 0, 0)? }) is .Err(.InvalidChannelCount)
+    let empty9: Vec<f32> = []
+    assert (try { InterleavedOwned.new_from(move empty9, 9, 0)? }) is .Err(.InvalidChannelCount)
+    let empty_ovf: Vec<f32> = []
+    assert (try { InterleavedOwned.new_from(move empty_ovf, 2, std.u64.MAX)? }) is .Err(.BufferLengthMismatch)
+    assert (try { InterleavedOwned.zeros(9, 1)? }) is .Err(.InvalidChannelCount)
+    assert (try { InterleavedOwned.zeros(2, std.u64.MAX)? }) is .Err(.BufferLengthMismatch)
+    assert (try { InterleavedOwned.zeros(1, std.i64.MAX.to_u64() / 4 + 1)? }) is .Err(.AllocationFailed)
+    assert (try { fft_plan_new(0, false)? }) is .Err(.UnsupportedFftLength)
+}
+
+priv fn sinc_live_bytes(e: SincEngine) -> u64 {
+    let f32_sz = std.mem.size_of<f32>()
+    let f64_sz = std.mem.size_of<f64>()
+    e.history.cap() * f32_sz
+        + e.planar.cap() * f64_sz
+        + e.weights.cap() * f64_sz
+        + e.table.cap() * f64_sz
+        + e.window_table.cap() * f64_sz
+}
+
+priv fn plan_live_bytes(p: FftPlan) -> u64 {
+    let u64_sz = std.mem.size_of<u64>()
+    let cx_sz = std.mem.size_of<Cx>()
+    let stage_sz = std.mem.size_of<Stage>()
+    let total = p.perm.cap() * u64_sz + p.stages.cap() * stage_sz
+    for s in p.stages {
+        total += s.twiddles.cap() * cx_sz + s.dft.cap() * cx_sz
+    }
+    total
+}
+
+priv fn wola_live_bytes(e: WolaEngine) -> u64 {
+    let f32_sz = std.mem.size_of<f32>()
+    let f64_sz = std.mem.size_of<f64>()
+    let cx_sz = std.mem.size_of<Cx>()
+    let vec_sz = std.mem.size_of<Vec<f64>>()
+    let total = e.history.cap() * f32_sz
+        + e.denominator.cap() * f64_sz
+        + e.numerator.cap() * vec_sz
+        + (e.window_in.cap() + e.window_out.cap() + e.den_weights.cap()) * f64_sz
+        + plan_live_bytes(e.plan_fwd)
+        + plan_live_bytes(e.plan_inv)
+        + (
+            e.fft_out.cap()
+                + e.spectrum_buf.cap()
+                + e.resized_buf.cap()
+                + e.stage_parts.cap()
+                + e.stage_vals.cap()
+        ) * cx_sz
+    for acc in e.numerator {
+        total += acc.cap() * f64_sz
+    }
+    total
+}
+
+test "peak bytes bounds retained live heap past compaction" {
+    let params = SincInterpolationParameters.default()
+    let ratio = 48_000.0 / 44_100.0
+    let chs: Vec<u64> = [1, 8]
+    for ch in chs {
+        let peak = Async.peak_bytes(ratio, 1.0, params, 512, ch)?
+        let r = Async.new_sinc(ratio, 1.0, params, 512, ch, .Input)?
+        assert peak >= r.working_set_bytes()
+        let in_buf = InterleavedOwned.zeros(ch, 512)?
+        let out_buf = InterleavedOwned.zeros(ch, r.output_frames_max())?
+        let max_step: u64 = 0
+        let i: u64 = 0
+        while (i < 160) {
+            let b0 = std.perf.heap_bytes()
+            let _ = r.process_into_buffer(in_buf, mut out_buf, .None)?
+            let d = std.perf.heap_bytes() - b0
+            if d > max_step {
+                max_step = d
+            }
+            i += 1
+        }
+        let live = sinc_live_bytes(r.engine)
+        assert peak > live
+        assert peak > max_step
+        let ss0 = std.perf.heap_bytes()
+        let s: u64 = 0
+        while (s < 8) {
+            let _ = r.process_into_buffer(in_buf, mut out_buf, .None)?
+            s += 1
+        }
+        assert std.perf.heap_bytes() == ss0
+    }
+
+    for ch in chs {
+        let fpeak = Fft.peak_bytes(44_100, 48_000, 1_024, ch)?
+        let fr = Fft.new(44_100, 48_000, 1_024, ch, .Both)?
+        assert fpeak >= fr.working_set_bytes()
+        let fin = InterleavedOwned.zeros(ch, fr.input_frames_next())?
+        let fout = InterleavedOwned.zeros(ch, fr.output_frames_next())?
+        let fmax_step: u64 = 0
+        let fi: u64 = 0
+        while (fi < 120) {
+            let fb0 = std.perf.heap_bytes()
+            let _ = fr.process_into_buffer(fin, mut fout, .None)?
+            let fd = std.perf.heap_bytes() - fb0
+            if fd > fmax_step {
+                fmax_step = fd
+            }
+            fi += 1
+        }
+        let flive: u64 = match fr.engine {
+            .Wola { engine } => wola_live_bytes(engine),
+            .Sinc { engine } => sinc_live_bytes(engine),
+        }
+        assert fpeak > flive
+        assert fpeak > fmax_step
+        let fss0 = std.perf.heap_bytes()
+        let fs: u64 = 0
+        while (fs < 8) {
+            let _ = fr.process_into_buffer(fin, mut fout, .None)?
+            fs += 1
+        }
+        assert std.perf.heap_bytes() == fss0
+    }
+
+    // Regression (C-1): tiny chunk=1, ch=1 where planar/weights doubling is not
+    // masked by multi-channel history headroom.
+    let tpeak = Async.peak_bytes(48_000.0 / 44_100.0, 1.0, params, 1, 1)?
+    let tr = Async.new_sinc(48_000.0 / 44_100.0, 1.0, params, 1, 1, .Input)?
+    let tin = InterleavedOwned.zeros(1, 1)?
+    let tout = InterleavedOwned.zeros(1, tr.output_frames_max())?
+    let t_written: u64 = 0
+    let ti: u64 = 0
+    while (ti < 66_200) {
+        let (tc, tw) = tr.process_into_buffer(tin, mut tout, .None)?
+        assert tc == 1
+        t_written += tw
+        ti += 1
+    }
+    assert t_written > 60_000
+    assert tpeak > sinc_live_bytes(tr.engine)
+}
+
+test "steady state reuse does not grow heap allocations per chunk" {
+    let params = SincInterpolationParameters.default()
+    let r = Async.new_sinc(48_000.0 / 44_100.0, 1.0, params, 512, 2, .Input)?
+    let in_buf = InterleavedOwned.zeros(2, 512)?
+    let out_buf = InterleavedOwned.zeros(2, r.output_frames_max())?
+    // Warm up past COMPACT_AFTER_ELEMENTS (65,536 elements = 64 chunks of 512x2)
+    // so history compaction and planar snapshot reach steady-state capacity.
+    let warmup: u64 = 0
+    while (warmup < 80) {
+        let _ = r.process_into_buffer(in_buf, mut out_buf, .None)?
+        warmup += 1
+    }
+    let before = std.perf.heap_allocs()
+    let step: u64 = 0
+    while (step < 16) {
+        let _ = r.process_into_buffer(in_buf, mut out_buf, .None)?
+        step += 1
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+
+    let fr = Fft.new(44_100, 48_000, 1_024, 2, .Both)?
+    let fin = InterleavedOwned.zeros(2, fr.input_frames_next())?
+    let fout = InterleavedOwned.zeros(2, fr.output_frames_next())?
+    // Warm up past both COMPACT_AFTER_ELEMENTS and ACC_COMPACT_AFTER.
+    let fwarm: u64 = 0
+    while (fwarm < 48) {
+        let _ = fr.process_into_buffer(fin, mut fout, .None)?
+        fwarm += 1
+    }
+    let fbefore = std.perf.heap_allocs()
+    let fstep: u64 = 0
+    while (fstep < 16) {
+        let _ = fr.process_into_buffer(fin, mut fout, .None)?
+        fstep += 1
+    }
+    let fafter = std.perf.heap_allocs()
+    assert fafter == fbefore
+}
+
+test "fft enforces output_frames_max per call and retains backlog" {
+    let r = Fft.new(48_000, 48_000, 1_024, 1, .Both)?
+    let chunk = r.input_frames_next()
+    let out_max = r.output_frames_max()
+    assert out_max == 1_024
+    let in1_data: Vec<f32> = Vec.filled(chunk, 0.25)
+    let in2_data: Vec<f32> = Vec.filled(chunk, 0.75)
+    let in1 = make_owned(move in1_data, 1, chunk)?
+    let in2 = make_owned(move in2_data, 1, chunk)?
+    let big_out = InterleavedOwned.zeros(1, out_max * 2)?
+    let (c1, w1) = r.process_into_buffer(in1, mut big_out, .None)?
+    assert c1 == chunk
+    assert w1 == 0
+    let (c2, w2) = r.process_into_buffer(in2, mut big_out, .None)?
+    assert c2 == chunk
+    assert w2 == out_max
+    let empty = InterleavedOwned.zeros(1, 0)?
+    let (c3, w3) = r.process_into_buffer(empty, mut big_out, .None)?
+    assert c3 == 0
+    assert w3 == out_max
+}
+
+test "fft downsampling at output nyquist has flat half-band response" {
+    let frames: u64 = 16_384
+    let input: Vec<f32> = Vec.with_capacity(frames)
+    let i: u64 = 0
+    while (i < frames) {
+        // cos(pi * n / 2) sits exactly at output Nyquist for 48 kHz -> 24 kHz.
+        let v = std.f64.cos(std.f64.PI * i.to_f64() * 0.5)
+        input.push(v.to_f32())
+        i += 1
+    }
+    let (out, _) = resample_fft_track(input.view_of(), 1, 48_000, 24_000)?
+    let start = out.len() / 4
+    let end = out.len() / 2
+    let r = rms_f32(out.view_of()[start..end])
+    // In WOLA the 0.5 folded Nyquist bin produces a flat 0.5 (-6 dB) envelope
+    // with zero window-boundary ripple; 1.0 modulates to ~0.86 RMS / >1.1 peak.
+    assert std.f64.abs(r - 0.5) < 1e-3
+    let peak: f64 = 0.0
+    let j = start
+    while (j < end) {
+        let a = std.f64.abs(out[j].to_f64())
+        if a > peak {
+            peak = a
+        }
+        j += 1
+    }
+    assert std.f64.abs(peak - 0.5) < 1e-3
+}
+
+test "sinc prune clamps to received frames across compaction" {
+    let params = SincInterpolationParameters {
+        sinc_len: 2,
+        f_cutoff: .None,
+    }
+    let total: u64 = 66_000
+    let ramp: Vec<f32> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while (i < total) {
+        ramp.push((i % 997).to_f32())
+        i += 1
+    }
+    let target: u64 = 6_555
+    let r1 = Async.new_sinc(0.1, 0.01, params, 1, 1, .Input)?
+    let out1: Vec<f32> = []
+    let pos1: u64 = 0
+    while (out1.len() < target) {
+        let take = std.num.min(1, std.u64.saturating_sub(total, pos1))
+        let buf: Vec<f32> = Vec.filled(1, 0.0)
+        if take == 1 {
+            buf[0] = ramp[pos1]
+        }
+        let in_b = make_owned(move buf, 1, 1)?
+        let out_b = InterleavedOwned.zeros(1, r1.output_frames_max())?
+        let idx = Indexing.new().with_partial_len(take)
+        let (c, w) = r1.process_into_buffer(in_b, mut out_b, .Some(idx))?
+        assert c == 1
+        let d = out_b.take_data()
+        append_slice_f32(mut out1, d.view_of(), w)
+        pos1 += take
+    }
+    out1.truncate(target)
+
+    let r137 = Async.new_sinc(0.1, 0.01, params, 137, 1, .Input)?
+    let out137: Vec<f32> = []
+    let pos2: u64 = 0
+    while (out137.len() < target) {
+        let take = std.num.min(137, std.u64.saturating_sub(total, pos2))
+        let buf: Vec<f32> = Vec.filled(137, 0.0)
+        let k: u64 = 0
+        while (k < take) {
+            buf[k] = ramp[pos2 + k]
+            k += 1
+        }
+        let in_b = make_owned(move buf, 1, 137)?
+        let out_b = InterleavedOwned.zeros(1, r137.output_frames_max())?
+        let idx = Indexing.new().with_partial_len(take)
+        let (c, w) = r137.process_into_buffer(in_b, mut out_b, .Some(idx))?
+        assert c == 137
+        let d = out_b.take_data()
+        append_slice_f32(mut out137, d.view_of(), w)
+        pos2 += take
+    }
+    out137.truncate(target)
+    assert_bits_equal(out1.view_of(), out137.view_of())
+}
+
+test "zero capacity output bounds pending state in both engines" {
+    let params = SincInterpolationParameters.default()
+    let peak_a = Async.peak_bytes(1.0, 1.0, params, 256, 2)?
+    let ra = Async.new_sinc(1.0, 1.0, params, 256, 2, .Input)?
+    let in_a = InterleavedOwned.zeros(2, 256)?
+    let zero_out = InterleavedOwned.zeros(2, 0)?
+    let blocked_a = false
+    let i: u64 = 0
+    while (i < 16) {
+        let (c, w) = ra.process_into_buffer(in_a, mut zero_out, .None)?
+        assert w == 0
+        if c == 0 {
+            blocked_a = true
+        }
+        i += 1
+    }
+    assert blocked_a
+    assert sinc_live_bytes(ra.engine) < peak_a
+    let drain_a = InterleavedOwned.zeros(2, ra.output_frames_max())?
+    let (_, drained_wa) = ra.process_into_buffer(in_a, mut drain_a, .None)?
+    assert drained_wa > 0
+    let (resumed_ca, _) = ra.process_into_buffer(in_a, mut drain_a, .None)?
+    assert resumed_ca > 0
+
+    let peak_f = Fft.peak_bytes(44_100, 48_000, 1_024, 2)?
+    let rf = Fft.new(44_100, 48_000, 1_024, 2, .Both)?
+    let in_f = InterleavedOwned.zeros(2, rf.input_frames_next())?
+    let blocked_f = false
+    let j: u64 = 0
+    while (j < 24) {
+        let (c, w) = rf.process_into_buffer(in_f, mut zero_out, .None)?
+        assert w == 0
+        if c == 0 {
+            blocked_f = true
+        }
+        j += 1
+    }
+    assert blocked_f
+    let live_f: u64 = match rf.engine {
+        .Wola { engine } => wola_live_bytes(engine),
+        .Sinc { engine } => sinc_live_bytes(engine),
+    }
+    assert live_f < peak_f
+    let drain_f = InterleavedOwned.zeros(2, rf.output_frames_max())?
+    let drained_any = false
+    let resumed_cf = false
+    let k: u64 = 0
+    while (k < 4) {
+        let (c, w) = rf.process_into_buffer(in_f, mut drain_f, .None)?
+        if w > 0 {
+            drained_any = true
+        }
+        if c > 0 {
+            resumed_cf = true
+        }
+        k += 1
+    }
+    assert drained_any
+    assert resumed_cf
+}

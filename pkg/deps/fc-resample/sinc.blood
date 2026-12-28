@@ -1,0 +1,484 @@
+namespace fc.resample
+
+priv const SINC_KAISER_BETA: f64 = 9.0
+priv const RESYNC_TAPS: u64 = 32
+priv const WINDOW_TABLE_INTERVALS: u64 = 2_048
+priv const POLYPHASE_PHASES: u64 = 256
+priv const POLYPHASE_MAX_ENTRIES: u64 = 1_048_576
+priv const POLYPHASE_MAX_HALF: f64 = 8_192.0
+priv const SINC_PENDING_HEADROOM: u64 = 4
+
+/// Windowed-sinc engine shared by `Async` and the `Fft` non-smooth fallback.
+///
+/// Uses a precomputed polyphase table (`phases + 1` rows of `taps` entries)
+/// when `ceil(radius) <= 8192`; wider kernels fall back to direct per-output
+/// windowed-sinc evaluation with a resynced phasor recurrence.
+priv struct SincEngine {
+    channels: u64
+    ratio: f64
+    cutoff: f64
+    radius: f64
+    peak_bytes: u64
+    history: Vec<f32>
+    hist_base: u64
+    hist_start: i64
+    in_pos: i64
+    next_j: u64
+    weights: Vec<f64>
+    window_table: Vec<f64>
+    planar: Vec<f64>
+    table: Vec<f64>
+    phases: u64
+    taps: u64
+    half: i64
+    tap_lo: i64
+    out_max: u64
+    max_pending_frames: u64
+}
+
+priv fn sinc_new(
+    ratio: f64,
+    max_rel_ratio: f64,
+    parameters: SincInterpolationParameters,
+    chunk: u64,
+    channels: u64,
+    out_max: u64,
+) -> SincEngine fails { Error } {
+    let layout = kernel_layout(ratio, max_rel_ratio, parameters)?
+    let cutoff = layout.0
+    let radius = layout.1
+    let peak = sinc_peak_bytes(radius, chunk, channels)
+    let support = std.u64.saturating_mul(std.f64.ceil(radius).to_u64(), 2)
+    let max_pending_frames = std.u64.saturating_add(
+        std.u64.saturating_add(chunk, support),
+        SINC_PENDING_HEADROOM,
+    )
+    let i0_beta = bessel_i0(SINC_KAISER_BETA)
+    let intervals_f = WINDOW_TABLE_INTERVALS.to_f64()
+    let window_table: Vec<f64> = Vec.with_capacity(WINDOW_TABLE_INTERVALS + 1)
+    let i: u64 = 0
+    while (i <= WINDOW_TABLE_INTERVALS) {
+        window_table.push(kaiser_at(i.to_f64() / intervals_f, SINC_KAISER_BETA, i0_beta))
+        i += 1
+    }
+    let max_taps = std.u64.saturating_add(
+        std.u64.saturating_mul(std.f64.ceil(radius).to_u64(), 2),
+        2,
+    )
+    let engine = SincEngine {
+        channels: channels,
+        ratio: ratio,
+        cutoff: cutoff,
+        radius: radius,
+        peak_bytes: peak,
+        history: Vec.new(),
+        hist_base: 0,
+        hist_start: 0,
+        in_pos: 0,
+        next_j: 0,
+        weights: Vec.with_capacity(max_taps),
+        window_table: window_table,
+        planar: Vec.new(),
+        table: Vec.new(),
+        phases: 0,
+        taps: 0,
+        half: 0,
+        tap_lo: 0,
+        out_max: out_max,
+        max_pending_frames: max_pending_frames,
+    }
+    engine.build_polyphase()
+    engine
+}
+
+priv fn SincEngine.build_polyphase(mut e: SincEngine) {
+    let shape = table_shape(e.radius)
+    let .Some(s) = shape else {
+        return
+    }
+    let phases = s.0
+    let taps = s.1
+    let half = s.2
+    let total = std.u64.saturating_mul(phases + 1, taps)
+    let table: Vec<f64> = Vec.with_capacity(total)
+    let phases_f = phases.to_f64()
+    let p: u64 = 0
+    while (p <= phases) {
+        let phi = p.to_f64() / phases_f
+        let ti: u64 = 0
+        while (ti < taps) {
+            let offset = ti.to_i64() - half
+            let d = offset.to_f64() - phi
+            let u = e.cutoff * d
+            let sinc: f64 = if std.f64.abs(u) < 1e-6 {
+                let scaled = std.f64.PI * u
+                1.0 - scaled * scaled / 6.0
+            } else {
+                let angle = std.f64.PI * u
+                std.f64.sin(angle) / angle
+            }
+            let w = e.window_at(std.f64.abs(d / e.radius))
+            table.push(e.cutoff * sinc * w)
+            ti += 1
+        }
+        p += 1
+    }
+    e.phases = phases
+    e.taps = taps
+    e.half = half
+    e.table = table
+}
+
+priv fn sinc_tail_input_frames(e: SincEngine) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_mul(std.f64.ceil(e.radius).to_u64(), 2),
+        2,
+    )
+}
+
+priv fn sinc_working_set_bytes(e: SincEngine) -> u64 {
+    e.peak_bytes
+}
+
+priv fn sinc_process(
+    mut e: SincEngine,
+    input: InterleavedOwned,
+    mut output: InterleavedOwned,
+    indexing: Option<Indexing>,
+) -> (u64, u64) fails { Error } {
+    if input.channels() != e.channels || output.channels() != e.channels {
+        fail .ChannelMismatch
+    }
+    let frames = input.frames()
+    let input_offset: u64 = match indexing {
+        .Some(idx) => idx.input_offset,
+        .None => 0,
+    }
+    let output_offset: u64 = match indexing {
+        .Some(idx) => idx.output_offset,
+        .None => 0,
+    }
+    let partial: u64 = match indexing {
+        .Some(idx) => idx.partial_len ?? frames,
+        .None => frames,
+    }
+    let pending = i64_to_u64(std.i64.saturating_sub(e.in_pos, e.hist_start))
+    let avail_in = std.u64.saturating_sub(e.max_pending_frames, pending)
+    let consume = std.num.min(frames, avail_in)
+    if consume > 0 {
+        append_input_frames(
+            mut e.history,
+            input.as_view(),
+            e.channels,
+            consume,
+            input_offset,
+            partial,
+        )?
+        e.in_pos = std.i64.saturating_add(e.in_pos, u64_to_i64_sat(consume))
+    }
+    e.rebuild_planar()
+    let capacity = std.u64.saturating_sub(output.frames(), output_offset)
+    let out_limit = std.num.min(capacity, e.out_max)
+    let out_data = output.as_mut_slice()
+    let written: u64 = 0
+    while (written < out_limit) {
+        if !e.try_emit(mut out_data, output_offset + written) {
+            break
+        }
+        written += 1
+    }
+    e.prune()
+    (consume, written)
+}
+
+priv fn SincEngine.rebuild_planar(mut e: SincEngine) {
+    let retained = std.u64.saturating_sub(e.history.len(), e.hist_base)
+    let hist_frames = retained / e.channels
+    let total = std.u64.saturating_mul(hist_frames, e.channels)
+    e.planar.clear()
+    resize_f64(mut e.planar, total, 0.0)
+    let ch: u64 = 0
+    while (ch < e.channels) {
+        let lane = ch * hist_frames
+        let frame: u64 = 0
+        while (frame < hist_frames) {
+            e.planar[lane + frame] = e.history[e.hist_base + frame * e.channels + ch].to_f64()
+            frame += 1
+        }
+        ch += 1
+    }
+}
+
+priv fn SincEngine.try_emit(mut e: SincEngine, mut data: [f32], out_frame: u64) -> bool {
+    let x = e.next_j.to_f64() / e.ratio
+    if !std.f64.is_finite(x) || x + e.radius >= e.in_pos.to_f64() {
+        return false
+    }
+    e.build_weights(x)
+    let n_lo = e.tap_lo
+    let skip_raw = i64_to_u64(std.i64.saturating_sub(e.hist_start, n_lo))
+    let wlen = e.weights.len()
+    let skip = std.num.min(skip_raw, wlen)
+    let hist_frame = i64_to_u64(
+        std.i64.saturating_sub(
+            std.i64.saturating_add(n_lo, u64_to_i64_sat(skip)),
+            e.hist_start,
+        ),
+    )
+    let hist_frames = e.planar.len() / e.channels
+    let avail_w = wlen - skip
+    let avail_h = std.u64.saturating_sub(hist_frames, hist_frame)
+    let available = std.num.min(avail_w, avail_h)
+    let normalizer: f64 = 0.0
+    let wi: u64 = 0
+    while (wi < available) {
+        normalizer = normalizer + e.weights[skip + wi]
+        wi += 1
+    }
+    let base = out_frame * e.channels
+    let ch: u64 = 0
+    while (ch < e.channels) {
+        let acc: f64 = 0.0
+        let lane_start = std.u64.saturating_add(
+            std.u64.saturating_mul(ch, hist_frames),
+            hist_frame,
+        )
+        if lane_start + available <= e.planar.len() {
+            let k: u64 = 0
+            while (k < available) {
+                acc = acc + e.weights[skip + k] * e.planar[lane_start + k]
+                k += 1
+            }
+        }
+        let value: f64 = if std.f64.abs(normalizer) > 1e-30 {
+            acc / normalizer
+        } else {
+            0.0
+        }
+        data[base + ch] = value.to_f32()
+        ch += 1
+    }
+    e.next_j = std.u64.saturating_add(e.next_j, 1)
+    true
+}
+
+priv fn SincEngine.window_at(e: SincEngine, t_abs: f64) -> f64 {
+    if !std.f64.is_finite(t_abs) || t_abs >= 1.0 {
+        return 0.0
+    }
+    if t_abs <= 0.0 {
+        return if e.window_table.is_empty() { 0.0 } else { e.window_table[0] }
+    }
+    let scaled = t_abs * WINDOW_TABLE_INTERVALS.to_f64()
+    let base = std.f64.floor(scaled)
+    if !std.f64.is_finite(base) {
+        return 0.0
+    }
+    let frac = scaled - base
+    let lo_raw = if base <= 0.0 { 0 } else { base.to_u64() }
+    let lo = std.num.min(lo_raw, WINDOW_TABLE_INTERVALS)
+    let hi = std.num.min(lo + 1, WINDOW_TABLE_INTERVALS)
+    let w_lo: f64 = if lo < e.window_table.len() { e.window_table[lo] } else { 0.0 }
+    let w_hi: f64 = if hi < e.window_table.len() { e.window_table[hi] } else { 0.0 }
+    w_lo + (w_hi - w_lo) * frac
+}
+
+priv fn SincEngine.build_weights_polyphase(mut e: SincEngine, x: f64) {
+    let i0 = std.f64.floor(x)
+    let phases_f = e.phases.to_f64()
+    let scaled = (x - i0) * phases_f
+    let p0_f = std.f64.floor(scaled)
+    let alpha = scaled - p0_f
+    let max_p0 = std.u64.saturating_sub(e.phases, 1)
+    let p0_raw: u64 = if !std.f64.is_finite(p0_f) || p0_f <= 0.0 {
+        0
+    } else if p0_f >= max_p0.to_f64() {
+        max_p0
+    } else {
+        p0_f.to_u64()
+    }
+    let p0 = std.num.min(p0_raw, max_p0)
+    e.tap_lo = std.i64.saturating_sub(f64_to_i64_sat(i0), e.half)
+    e.weights.clear()
+    resize_f64(mut e.weights, e.taps, 0.0)
+    let row0 = std.u64.saturating_mul(p0, e.taps)
+    let row1 = std.u64.saturating_mul(p0 + 1, e.taps)
+    let half_f = e.half.to_f64()
+    let tlen = e.table.len()
+    let ti: u64 = 0
+    while (ti < e.taps) {
+        let w0: f64 = if row0 + ti < tlen { e.table[row0 + ti] } else { 0.0 }
+        let w1: f64 = if row1 + ti < tlen { e.table[row1 + ti] } else { 0.0 }
+        let offset = i0 - half_f + ti.to_f64()
+        let outside = std.f64.abs(offset - x) >= e.radius
+        e.weights[ti] = if outside { 0.0 } else { w0 + alpha * (w1 - w0) }
+        ti += 1
+    }
+}
+
+priv fn SincEngine.build_weights(mut e: SincEngine, x: f64) {
+    if !e.table.is_empty() {
+        e.build_weights_polyphase(x)
+        return
+    }
+    e.weights.clear()
+    let n_lo_f = std.f64.ceil(x - e.radius)
+    let n_hi_f = std.f64.floor(x + e.radius)
+    if !std.f64.is_finite(n_lo_f) || !std.f64.is_finite(n_hi_f) {
+        e.tap_lo = 0
+        return
+    }
+    let n_lo = f64_to_i64_sat(n_lo_f)
+    let n_hi = f64_to_i64_sat(n_hi_f)
+    e.tap_lo = n_lo
+    let step_angle = std.f64.PI * e.cutoff
+    let (step_sin, step_cos) = std.f64.sin_cos(step_angle)
+    let first = (n_lo.to_f64() - x) * step_angle
+    let (sin_val, cos_val) = std.f64.sin_cos(first)
+    let n = n_lo
+    let since_sync: u64 = 0
+    while (n <= n_hi) {
+        let d = n.to_f64() - x
+        if since_sync >= RESYNC_TAPS {
+            let (s_val, c_val) = std.f64.sin_cos(d * step_angle)
+            sin_val = s_val
+            cos_val = c_val
+            since_sync = 0
+        }
+        let u = e.cutoff * d
+        let sinc: f64 = if std.f64.abs(u) < 1e-6 {
+            let scaled = std.f64.PI * u
+            1.0 - scaled * scaled / 6.0
+        } else {
+            sin_val / (std.f64.PI * u)
+        }
+        let w = e.window_at(std.f64.abs(d / e.radius))
+        e.weights.push(e.cutoff * sinc * w)
+        let next_sin = sin_val * step_cos + cos_val * step_sin
+        let next_cos = cos_val * step_cos - sin_val * step_sin
+        sin_val = next_sin
+        cos_val = next_cos
+        since_sync += 1
+        if n == std.i64.MAX {
+            break
+        }
+        n += 1
+    }
+}
+
+priv fn SincEngine.prune(mut e: SincEngine) {
+    let next_x = e.next_j.to_f64() / e.ratio
+    let keep_f = std.f64.floor(next_x - e.radius)
+    if !std.f64.is_finite(keep_f) {
+        return
+    }
+    let keep = std.num.min(f64_to_i64_sat(keep_f), e.in_pos)
+    prune_history(mut e.history, mut e.hist_base, mut e.hist_start, e.channels, keep)
+}
+
+/// Validate sinc parameters and return `(cutoff, kernel_radius)`.
+priv fn kernel_layout(
+    ratio: f64,
+    max_rel_ratio: f64,
+    parameters: SincInterpolationParameters,
+) -> (f64, f64) fails { Error } {
+    if !std.f64.is_finite(ratio) || ratio <= 0.0 {
+        fail .InvalidRatio
+    }
+    if !std.f64.is_finite(max_rel_ratio) || max_rel_ratio <= 0.0 {
+        fail .InvalidMaxRatio
+    }
+    if parameters.sinc_len < 2 {
+        fail .InvalidSincLength
+    }
+    let cutoff = std.f64.min(ratio / max_rel_ratio, 1.0)
+    match parameters.f_cutoff {
+        .Some(explicit_f32) => {
+            let explicit = explicit_f32.to_f64()
+            if !std.f64.is_finite(explicit) || explicit <= 0.0 || explicit > 1.0 {
+                fail .InvalidCutoff
+            }
+            cutoff = cutoff * explicit
+        },
+        .None => (),
+    }
+    if !std.f64.is_finite(cutoff) || cutoff <= 0.0 {
+        fail .InvalidCutoff
+    }
+    let radius = (parameters.sinc_len / 2).to_f64() / cutoff
+    if !std.f64.is_finite(radius) || radius > MAX_KERNEL_RADIUS {
+        fail .KernelTooWide
+    }
+    (cutoff, radius)
+}
+
+/// Return polyphase table shape `(phases, taps, half)`, or `.None` for direct mode.
+priv fn table_shape(radius: f64) -> Option<(u64, u64, i64)> {
+    let half_f = std.f64.ceil(radius)
+    if !std.f64.is_finite(half_f) || half_f <= 0.0 || half_f > POLYPHASE_MAX_HALF {
+        return .None
+    }
+    let half = half_f.to_i64()
+    let taps = i64_to_u64(std.i64.saturating_add(std.i64.saturating_mul(half, 2), 1))
+    if taps == 0 {
+        return .None
+    }
+    let phases = POLYPHASE_PHASES
+    while (phases > 16 && std.u64.saturating_mul(phases, taps) > POLYPHASE_MAX_ENTRIES) {
+        phases = phases / 2
+    }
+    .Some((phases, taps, half))
+}
+
+/// Upper bound on peak retained bytes of a `SincEngine` for `chunk`-frame input.
+priv fn sinc_peak_bytes(radius: f64, chunk: u64, channels: u64) -> u64 {
+    let f32_sz = std.mem.size_of<f32>()
+    let f64_sz = std.mem.size_of<f64>()
+    let support = std.u64.saturating_mul(std.f64.ceil(radius).to_u64(), 2)
+    let shape = table_shape(radius)
+    let phases: u64 = match shape {
+        .Some(s) => s.0,
+        .None => 0,
+    }
+    let taps: u64 = match shape {
+        .Some(s) => s.1,
+        .None => 0,
+    }
+    let history_frames = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(std.u64.saturating_mul(chunk, 2), support),
+            SINC_PENDING_HEADROOM,
+        ),
+        COMPACT_AFTER_ELEMENTS,
+    )
+    let planar_frames = std.u64.saturating_add(
+        std.u64.saturating_add(chunk, support),
+        SINC_PENDING_HEADROOM,
+    )
+    // Account for Vec.reserve 2x geometric doubling on retained buffers so
+    // peak_bytes strictly bounds live capacity across all (chunk, ch) pairs.
+    let history_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_mul(history_frames, channels), f32_sz),
+        2,
+    )
+    let planar_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_mul(planar_frames, channels), f64_sz),
+        2,
+    )
+    let weights_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_add(support, 2), f64_sz),
+        2,
+    )
+    let table_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_add(phases, 1), taps),
+        f64_sz,
+    )
+    let window_b = std.u64.saturating_mul(
+        std.u64.saturating_add(WINDOW_TABLE_INTERVALS, 1),
+        f64_sz,
+    )
+    let total = std.u64.saturating_add(history_b, planar_b)
+    total = std.u64.saturating_add(total, weights_b)
+    total = std.u64.saturating_add(total, table_b)
+    std.u64.saturating_add(total, window_b)
+}
