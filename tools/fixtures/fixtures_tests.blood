@@ -15,6 +15,9 @@ test "fixtures help and version parsing" {
     assert top_help().contains("generate")
     assert generate_help().contains("--scale")
     assert generate_help().contains("--only")
+    assert generate_help().contains("ico-png")
+    assert generate_help().contains("batch-png")
+    assert generate_help().contains("default: 60")
     assert (try { parse_cli(["bogus"])? }) is .Err(_)
     assert (try { parse_cli(["version", "extra"])? }) is .Err(_)
 }
@@ -26,7 +29,7 @@ test "fixtures generate args defaults and validation" {
             assert g.out_dir == "/tmp/fx"
             assert g.width == 3840u32
             assert g.height == 2160u32
-            assert g.duration_sec == 2u32
+            assert g.duration_sec == 60u32
             assert g.sample_rate == 48000u32
             assert g.only == .All
         },
@@ -55,7 +58,23 @@ test "fixtures generate args defaults and validation" {
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--duration-sec", "0"])? }) is .Err(_)
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--sample-rate", "1000"])? }) is .Err(_)
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--only", "flac"])? }) is .Err(_)
-    assert (try { parse_generate_args(["--out", "/tmp/fx", "--sample-rate", "192000", "--duration-sec", "1000"])? }) is .Err(_)
+    assert parse_only_kind("ico-png")? == .IcoPng
+    assert parse_only_kind("ico")? == .IcoPng
+    assert parse_only_kind("batch-png")? == .BatchPng
+    assert parse_only_kind("batch")? == .BatchPng
+    assert ICO_PNG_SIZE == 256u32
+    assert BATCH_PNG_COUNT == 20u32
+    assert DEFAULT_DURATION_SEC == 60u32
+    assert format_batch_img_name(1u32) == "img_01.png"
+    assert format_batch_img_name(9u32) == "img_09.png"
+    assert format_batch_img_name(10u32) == "img_10.png"
+    assert format_batch_img_name(20u32) == "img_20.png"
+
+    let wav_cap_res = try { parse_generate_args(["--out", "/tmp/fx", "--sample-rate", "192000", "--duration-sec", "1000"])? }
+    match wav_cap_res {
+        .Err(err) => assert err.message == "WAV fixture (192000Hz x 1000s stereo 16-bit) exceeds 512 MiB cap",
+        .Ok(_) => assert false,
+    }
     // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
     assert parse_strict_u64("9", 5u64) == .None
     assert parse_strict_u64("5", 5u64) == .Some(5u64)

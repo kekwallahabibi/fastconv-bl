@@ -1,9 +1,10 @@
 namespace fastconv.bench
 
-// Pure unit tests for `fastconv-bench` math, encoder preflight, canonical host
-// gating, and CLI parsing (`R-BUILD-04`).
+// Pure unit tests for `fastconv-bench` math, encoder/muxer preflight, `VmHWM`
+// parsing, parity guardrails, `STATE.md` table formatting, canonical host gating,
+// and CLI parsing (`R-BUILD-04`).
 
-test "median and complete_median handle odd, even, empty, and incomplete sets" {
+test "median, complete_median, raw list, throughput, and RSS formatting" {
     assert median_u64([]) == .None
     assert median_u64([42u64]) == .Some(42u64)
     assert median_u64([30u64, 10u64, 20u64]) == .Some(20u64)
@@ -12,37 +13,83 @@ test "median and complete_median handle odd, even, empty, and incomplete sets" {
     assert complete_median_u64([30u64, 10u64, 20u64], 3u32) == .Some(20u64)
     assert format_ms_opt(.None) == "n/a"
     assert format_ms_opt(.Some(12_500_000u64)) == "12.50 ms"
+    assert format_raw_ms_list([]) == "[]"
+    assert format_raw_ms_list([10_250_000u64, 12_500_000u64, 11_000_000u64]) == "[10.25, 12.50, 11.00] ms"
+    assert format_throughput_mbps_opt(10_000_000u64, .Some(500_000_000u64)) == "20.00 MB/s"
+    assert format_throughput_mbps_opt(0u64, .Some(500_000_000u64)) == "n/a"
+    assert format_throughput_mbps_opt(10_000_000u64, .Some(0u64)) == "n/a"
+    assert format_throughput_mbps_opt(10_000_000u64, .None) == "n/a"
+    assert format_rss_mib_opt(.None) == "n/a"
+    assert format_rss_mib_opt(.Some(2048u64)) == "2.00 MiB"
+    assert max_u64_opt([.None, .Some(1024u64), .Some(3072u64), .Some(2048u64)]) == .Some(3072u64)
+    assert max_u64_opt([.None, .None]) == .None
     assert format_speedup_opt(.Some(10u64), .Some(25u64)) == "2.50x"
     assert format_speedup_opt(.Some(10u64), .None) == "n/a"
     assert format_speedup_opt(.Some(0u64), .Some(25u64)) == "n/a"
 }
 
-test "PSNR and lossless exactness formatting never emits 0.00 dB" {
+test "PSNR, lossless exactness, and lossy parity guardrails" {
     assert format_quality_from_sse(0u64, 100u64, true) == "exact"
     assert format_quality_from_sse(0u64, 100u64, false) == "exact"
     assert format_quality_from_sse(4u64, 100u64, true) == "mismatch"
     assert format_quality_from_sse(0u64, 0u64, false) == "n/a"
     // mse = 1.0 -> 20 * log10(255) = 48.13 dB
     assert format_quality_from_sse(100u64, 100u64, false) == "48.13 dB"
+    assert compute_psnr_opt(0u64, 100u64) == .None
+    assert compute_psnr_opt(100u64, 0u64) == .None
+    assert compute_psnr_opt(100u64, 100u64).is_some()
     let a: [u8; 4] = [10, 20, 30, 40]
     let b: [u8; 4] = [10, 22, 30, 39]
     assert accumulate_sse_bytes(a, b)? == 5u64
     let short_b: [u8; 3] = [10, 20, 30]
-    assert (try { accumulate_sse_bytes(a, short_b)? }) is .Err(_)
+    let sse_err = try { accumulate_sse_bytes(a, short_b)? }
+    match sse_err {
+        .Err(err) => assert err.message == "raw decoded byte length mismatch (4 != 3)",
+        .Ok(_) => assert false,
+    }
+
+    // Parity guardrails: <= 1.5x size and <= 2.0 dB PSNR pass.
+    assert check_lossy_parity("blood", 100_000u64, .Some(42.5), 150_000u64, .Some(44.5)) == .None
+    assert check_lossy_parity("blood", 0u64, .Some(42.0), 100_000u64, .Some(42.0)) == .Some("blood vs ffmpeg parity: empty output bytes")
+    let size_fail = check_lossy_parity("blood", 160_000u64, .Some(42.0), 100_000u64, .Some(42.0))
+    assert size_fail == .Some("blood vs ffmpeg size ratio 1.60x exceeds 1.50x (160000 B vs 100000 B)")
+    let psnr_fail = check_lossy_parity("blood", 100_000u64, .Some(40.0), 100_000u64, .Some(43.0))
+    assert psnr_fail == .Some("blood vs ffmpeg PSNR delta 3.00 dB exceeds 2.00 dB (40.00 vs 43.00 dB)")
+    // Non-comparable exact/infinite PSNR skips delta check while still enforcing size ratio.
+    assert check_lossy_parity("blood", 120_000u64, .Some(42.0), 100_000u64, .None) == .None
 }
 
-test "ffmpeg -encoders parsing checks V..... flags and exact name" {
-    let sample = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V..... qoi                  QOI (Quite OK Image) image\n VF...D png                  PNG (Portable Network Graphics) image\n"
+test "proc status VmHWM parsing and batch unsupported detection" {
+    let status = "Name:\tfastconv-bl\nVmPeak:\t   81920 kB\nVmSize:\t   70000 kB\nVmHWM:\t   54321 kB\nVmRSS:\t   40000 kB\n"
+    assert parse_proc_status_vm_hwm_kib(status) == .Some(54321u64)
+    assert parse_proc_status_vm_hwm_kib("Name:\tfoo\nVmRSS:\t123 kB\n") == .None
+    assert parse_proc_status_vm_hwm_kib("VmHWM:\t   100 MB\n") == .None
+    assert parse_proc_status_vm_hwm_kib("VmHWM:\t   notnum kB\n") == .None
+
+    assert is_batch_unsupported_error("fastconv-bl: error: '/tmp/batch_png' is a directory")
+    assert is_batch_unsupported_error("fastconv-bl: expected a regular file at '/tmp/fc-pr1-fx/batch_png', found directory")
+    assert is_batch_unsupported_error("error: input is not a regular file")
+    assert !is_batch_unsupported_error("error: corrupt PNG header")
+}
+
+test "ffmpeg -encoders and -muxers parsing checks flags and exact names" {
+    let sample = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V..... qoi                  QOI (Quite OK Image) image\n VF...D png                  PNG (Portable Network Graphics) image\n V....D ppm                  PPM (Portable PixelMap) image\n"
     assert ffmpeg_has_video_encoder(sample, "qoi")
     assert ffmpeg_has_video_encoder(sample, "png")
+    assert ffmpeg_has_video_encoder(sample, "ppm")
     assert !ffmpeg_has_video_encoder(sample, "qo")
     assert !ffmpeg_has_video_encoder(sample, "qoi2")
     assert !ffmpeg_has_video_encoder(sample, "Video")
 
     let audio_only = " A..... qoi                  fake audio entry\n"
     assert !ffmpeg_has_video_encoder(audio_only, "qoi")
-    let no_qoi = " V..... png                  PNG\n"
-    assert !ffmpeg_has_video_encoder(no_qoi, "qoi")
+
+    let muxers = "File formats:\n D. = Demuxing supported\n .E = Muxing supported\n --\n  E  ico             Microsoft Windows ICO\n DE  wav             WAV / WAVE\n D   mp3             MP2/3\n"
+    assert ffmpeg_has_muxer(muxers, "ico")
+    assert ffmpeg_has_muxer(muxers, "wav")
+    assert !ffmpeg_has_muxer(muxers, "mp3")
+    assert !ffmpeg_has_muxer(muxers, "ic")
+    assert !ffmpeg_has_muxer(muxers, "=")
 }
 
 test "canonical host gate requires SCHWARZBAER2 and ffmpeg n9.1" {
@@ -59,7 +106,7 @@ test "canonical host gate requires SCHWARZBAER2 and ffmpeg n9.1" {
     assert parse_strict_u64("5", 5u64) == .Some(5u64)
 }
 
-test "bench CLI parsing covers help, version, defaults, reps, and cases CSV" {
+test "bench CLI parsing, cases, and STATE.md table formatting" {
     assert parse_cli([])? == .HelpTop
     assert parse_cli(["--help"])? == .HelpTop
     assert parse_cli(["help", "run"])? == .HelpRun
@@ -68,36 +115,83 @@ test "bench CLI parsing covers help, version, defaults, reps, and cases CSV" {
     assert parse_cli(["version"])? == .Version
     assert parse_cli(["-V"])? == .Version
     assert parse_cli(["--version"])? == .Version
-    assert top_help().contains("run")
+    assert top_help().contains("--rust-bin")
     assert run_help().contains("--fastconv-bin")
-    assert run_help().contains("--fixtures")
-    assert run_help().contains("--reps")
+    assert run_help().contains("--rust-bin")
+    assert run_help().contains("--build-flags")
+    assert run_help().contains("png-to-jpg-q80")
+    assert run_help().contains("png-to-pnm")
+    assert run_help().contains("png-to-ico")
+    assert run_help().contains("-c:v png -pix_fmt rgba")
+    assert run_help().contains("batch-png-to-jpg-q80")
+    assert run_help().contains("yuvj444p")
+    assert run_help().contains("VmHWM")
+
+    assert Case.is_lossless(.PngToPnm)
+    assert Case.is_lossless(.PngToIco)
+    assert Case.is_lossy_encode(.PngToJpgQ80)
+    assert Case.is_lossy_encode(.PngToJpgQ90)
+    assert Case.is_lossy_encode(.BatchPngToJpgQ80)
+    assert !Case.is_lossy_encode(.JpgToPng)
+    assert Case.is_batch(.BatchPngToJpgQ80)
+    assert format_batch_img_name(1u32, "jpg") == "img_01.jpg"
+    assert format_batch_img_name(20u32, "png") == "img_20.png"
 
     let a = parse_cli(["run", "--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx"])?
     match a {
         .Run(r) => {
             assert r.fastconv_bin == "/tmp/fc"
+            assert r.rust_bin == .None
             assert r.fixtures_dir == "/tmp/fx"
             assert r.work_dir == .None
+            assert r.build_flags == .None
             assert r.reps == 3u32
-            assert r.cases.len() == 6u64
+            assert r.cases.len() == 10u64
         },
         _ => assert false,
     }
-    let b = parse_cli(["run", "--fastconv-bin=/tmp/fc", "--fixtures=/tmp/fx", "--work-dir", "/tmp/w", "--reps=5", "--cases", "png-to-bmp, wav-to-wav"])?
+    let b = parse_cli(["run", "--fastconv-bin=/tmp/fc", "--rust-bin", "/tmp/rfc", "--fixtures=/tmp/fx", "--work-dir", "/tmp/w", "--build-flags=--opt 3", "--reps=5", "--cases", "png-to-jpg-q80, png-to-pnm, png-to-ico, batch-png-to-jpg-q80"])?
     match b {
         .Run(r) => {
+            assert r.rust_bin == .Some("/tmp/rfc")
             assert r.work_dir == .Some("/tmp/w")
+            assert r.build_flags == .Some("--opt 3")
             assert r.reps == 5u32
-            assert r.cases == [.PngToBmp, .WavToWav]
+            assert r.cases == [.PngToJpgQ80, .PngToPnm, .PngToIco, .BatchPngToJpgQ80]
         },
         _ => assert false,
     }
-    assert (try { parse_run_args(["--fixtures", "/tmp/fx"])? }) is .Err(_)
-    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc"])? }) is .Err(_)
-    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--reps", "0"])? }) is .Err(_)
-    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--reps", "21"])? }) is .Err(_)
-    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "png-to-bmp,png-to-bmp"])? }) is .Err(_)
-    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "unknown"])? }) is .Err(_)
-    assert (try { parse_cli(["unknown"])? }) is .Err(_)
+    let row = format_state_table_row("png-to-bmp", "Blood", .Some(10_000_000u64), [10_000_000u64, 11_000_000u64], 5_000_000u64, .Some(4096u64), 24_000_000u64, "exact", "2.00x")
+    assert row == "| `png-to-bmp` | Blood | 10.00 ms | [10.00, 11.00] ms | 500.00 MB/s | 4.00 MiB | 24000000 | exact | 2.00x |\n"
+
+    let dup_rust = try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--rust-bin", "/a", "--rust-bin", "/b", "--fixtures", "/tmp/fx"])? }
+    match dup_rust {
+        .Err(err) => assert err.message == "duplicate flag --rust-bin",
+        .Ok(_) => assert false,
+    }
+    let bad_case = try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "unknown"])? }
+    match bad_case {
+        .Err(err) => assert err.message == "unknown benchmark case 'unknown'",
+        .Ok(_) => assert false,
+    }
+    let bad_reps = try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--reps", "21"])? }
+    match bad_reps {
+        .Err(err) => assert err.message == "invalid --reps '21' (expected integer in 1..=20)",
+        .Ok(_) => assert false,
+    }
+    let dup_case = try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "png-to-bmp,png-to-bmp"])? }
+    match dup_case {
+        .Err(err) => assert err.message == "duplicate benchmark case 'png-to-bmp'",
+        .Ok(_) => assert false,
+    }
+    let miss_fx = try { parse_run_args(["--fastconv-bin", "/tmp/fc"])? }
+    match miss_fx {
+        .Err(err) => assert err.message == "run requires --fixtures <dir>",
+        .Ok(_) => assert false,
+    }
+    let miss_bin = try { parse_run_args(["--fixtures", "/tmp/fx"])? }
+    match miss_bin {
+        .Err(err) => assert err.message == "run requires --fastconv-bin <path>",
+        .Ok(_) => assert false,
+    }
 }

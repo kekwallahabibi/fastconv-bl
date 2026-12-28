@@ -5,8 +5,10 @@ namespace fastconv.fixtures
 
 pub const DEFAULT_WIDTH: u32 = 3840
 pub const DEFAULT_HEIGHT: u32 = 2160
-pub const DEFAULT_DURATION_SEC: u32 = 2
+pub const DEFAULT_DURATION_SEC: u32 = 60
 pub const DEFAULT_SAMPLE_RATE: u32 = 48000
+pub const ICO_PNG_SIZE: u32 = 256
+pub const BATCH_PNG_COUNT: u32 = 20
 priv const MAX_DURATION_SEC: u64 = 3600
 priv const MIN_SAMPLE_RATE: u64 = 8000
 priv const MAX_SAMPLE_RATE: u64 = 192000
@@ -32,6 +34,8 @@ pub enum FixtureKind {
     Png,
     Jpg,
     Wav,
+    IcoPng,
+    BatchPng,
 }
 
 /// Validated arguments for `fastconv-fixtures generate`.
@@ -61,7 +65,16 @@ pub fn top_help() -> str {
 
 /// Dedicated help text for `fastconv-fixtures generate`.
 pub fn generate_help() -> str {
-    "Usage:\n  fastconv-fixtures generate --out <dir> [options]\n\nOptions:\n  --out <dir>           Output directory (required; created if missing)\n  --scale <WxH>         Image resolution (default: 3840x2160)\n  --width <W>           Image width in pixels (cannot combine with --scale)\n  --height <H>          Image height in pixels (cannot combine with --scale)\n  --duration-sec <N>    WAV duration in seconds, 1..=3600 (default: 2)\n  --sample-rate <Hz>    WAV sample rate in Hz, 8000..=192000 (default: 48000)\n  --only <kind>         Generate png|jpg|wav|all (default: all)\n  -h, --help            Show this help message\n\nOutputs:\n  sample.png   Lossless PNG (-compression_level 6, testsrc2)\n  sample.jpg   JPEG (-q:v 2, testsrc2)\n  sample.wav   Deterministic dual-tone stereo 16-bit PCM WAV (L=440 Hz, R=660 Hz)\n"
+    "Usage:\n  fastconv-fixtures generate --out <dir> [options]\n\nOptions:\n  --out <dir>           Output directory (required; created if missing)\n  --scale <WxH>         Image resolution for sample/batch PNG & JPG (default: 3840x2160)\n  --width <W>           Image width in pixels (cannot combine with --scale)\n  --height <H>          Image height in pixels (cannot combine with --scale)\n  --duration-sec <N>    WAV duration in seconds, 1..=3600 (default: 60)\n  --sample-rate <Hz>    WAV sample rate in Hz, 8000..=192000 (default: 48000)\n  --only <kind>         Generate png|jpg|wav|ico-png|batch-png|all (default: all)\n  -h, --help            Show this help message\n\nOutputs:\n  sample.png              Lossless PNG (-compression_level 6, testsrc2)\n  sample.jpg              JPEG (-q:v 2, testsrc2)\n  sample_256.png          256x256 lossless PNG for ICO benchmarks (ICO max is 256x256)\n  sample.wav              Deterministic dual-tone stereo 16-bit PCM WAV (L=440 Hz, R=660 Hz)\n  batch_png/img_01..20.png 20 deterministic PNG frames (testsrc2, -compression_level 6)\n"
+}
+
+/// Format a 1-based batch PNG fixture filename (`img_01.png` .. `img_20.png`).
+pub fn format_batch_img_name(index: u32) -> str {
+    if index < 10u32 {
+        "img_0$index.png"
+    } else {
+        "img_$index.png"
+    }
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -141,7 +154,9 @@ pub fn parse_only_kind(raw: str) -> FixtureKind fails { Error } {
         "png" => .Png,
         "jpg" | "jpeg" => .Jpg,
         "wav" => .Wav,
-        other => fail fx_err("invalid --only '$other' (expected png, jpg, wav, or all)"),
+        "ico-png" | "ico" => .IcoPng,
+        "batch-png" | "batch" => .BatchPng,
+        other => fail fx_err("invalid --only '$other' (expected png, jpg, wav, ico-png, batch-png, or all)"),
     }
 }
 

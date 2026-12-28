@@ -51,6 +51,42 @@ priv fn run_ffmpeg_image(
     }
 }
 
+priv fn run_ffmpeg_png_batch(
+    width: u32,
+    height: u32,
+    count: u32,
+    stage_batch_dir: str,
+) -> () needs { std.sys.Process } fails { Error } {
+    let pattern = join_path(stage_batch_dir, "img_%02d.png")
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-f", "lavfi",
+        "-i", "testsrc2=size=${width}x${height}:rate=1:duration=$count",
+        "-frames:v", "$count",
+        "-start_number", "1",
+        "-compression_level", "6",
+        pattern,
+    ]
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 300_000_000_000,
+    }
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => fail fx_err("ffmpeg failed to run on '$path': ${std.sys.IoKind.message(kind)}"),
+        std.sys.Nonzero { output } => {
+            let err_txt = output.stderr.trim()
+            if err_txt.is_empty() {
+                fail fx_err("ffmpeg exited with status ${output.status} generating batch PNGs")
+            }
+            fail fx_err("ffmpeg error generating batch PNGs: $err_txt")
+        },
+    }
+}
+
 priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     let res = try { std.sys.Fs.remove_tree(path)? }
     match res {
@@ -185,6 +221,8 @@ priv fn run_generate(args: GenerateArgs) -> u8 needs { std.sys.Fs, std.sys.Proce
     let do_png = args.only == .All || args.only == .Png
     let do_jpg = args.only == .All || args.only == .Jpg
     let do_wav = args.only == .All || args.only == .Wav
+    let do_ico_png = args.only == .All || args.only == .IcoPng
+    let do_batch_png = args.only == .All || args.only == .BatchPng
 
     if do_png {
         let staged = join_path(stage_dir, "sample.png")
@@ -228,6 +266,49 @@ priv fn run_generate(args: GenerateArgs) -> u8 needs { std.sys.Fs, std.sys.Proce
         let res = try {
             write_file_exclusive_synced(staged, wav_bytes.view_of())?
             stage_report_and_publish(staged, final_p, args.out_dir)?
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+    }
+    if do_ico_png {
+        let staged = join_path(stage_dir, "sample_256.png")
+        let final_p = join_path(args.out_dir, "sample_256.png")
+        let res = try {
+            run_ffmpeg_image(ICO_PNG_SIZE, ICO_PNG_SIZE, staged, ["-compression_level", "6"])?
+            stage_report_and_publish(staged, final_p, args.out_dir)?
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+    }
+    if do_batch_png {
+        let stage_batch_dir = join_path(stage_dir, "batch_png")
+        let final_batch_dir = join_path(args.out_dir, "batch_png")
+        let res = try {
+            std.sys.Fs.create_dir_mode(stage_batch_dir, 0o700u32) catch {
+                err => fail fx_err("failed creating staging batch dir '$stage_batch_dir': ${std.sys.IoKind.message(err.kind)}"),
+            }
+            run_ffmpeg_png_batch(args.width, args.height, BATCH_PNG_COUNT, stage_batch_dir)?
+            std.sys.Fs.make_dir_all(final_batch_dir) catch {
+                err => fail fx_err("failed creating '$final_batch_dir': ${std.sys.IoKind.message(err.kind)}"),
+            }
+            let idx: u32 = 1
+            while (idx <= BATCH_PNG_COUNT) {
+                let fname = format_batch_img_name(idx)
+                let staged = join_path(stage_batch_dir, fname)
+                let final_p = join_path(final_batch_dir, fname)
+                stage_report_and_publish(staged, final_p, final_batch_dir)?
+                idx += 1
+            }
         }
         match res {
             .Ok(_) => (),
