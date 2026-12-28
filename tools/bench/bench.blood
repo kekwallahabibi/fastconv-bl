@@ -1,10 +1,14 @@
 namespace fastconv.bench
 
-// Pure CLI parsing, case registry, median/PSNR/ratio math, `ffmpeg -encoders`
-// capability parsing, and canonical-host gating for `fastconv-bench`.
+// Pure CLI parsing, case registry, median/PSNR/RSS/throughput/parity math,
+// `ffmpeg -encoders`/`-muxers` capability parsing, `STATE.md` table formatting,
+// and canonical-host gating for `fastconv-bench`.
 
 pub const DEFAULT_REPS: u32 = 3
 priv const MAX_REPS: u64 = 20
+pub const BATCH_PNG_COUNT: u32 = 20
+pub const PARITY_MAX_SIZE_RATIO: f64 = 1.5
+pub const PARITY_MAX_PSNR_DELTA_DB: f64 = 2.0
 
 /// Typed error for `fastconv-bench`.
 @derive(Eq)
@@ -21,10 +25,14 @@ priv fn bench_err(msg: str) -> Error {
 pub enum Case {
     PngToBmp,
     BmpToPng,
+    PngToJpgQ80,
     PngToJpgQ90,
     JpgToPng,
     PngToQoi,
+    PngToPnm,
+    PngToIco,
     WavToWav,
+    BatchPngToJpgQ80,
 }
 
 /// Canonical CLI name for a benchmark case.
@@ -32,19 +40,57 @@ pub fn Case.name(c: Case) -> str {
     match c {
         .PngToBmp => "png-to-bmp",
         .BmpToPng => "bmp-to-png",
+        .PngToJpgQ80 => "png-to-jpg-q80",
         .PngToJpgQ90 => "png-to-jpg-q90",
         .JpgToPng => "jpg-to-png",
         .PngToQoi => "png-to-qoi",
+        .PngToPnm => "png-to-pnm",
+        .PngToIco => "png-to-ico",
         .WavToWav => "wav-to-wav",
+        .BatchPngToJpgQ80 => "batch-png-to-jpg-q80",
     }
 }
 
 /// Whether exact byte-for-byte decoded pixel/PCM equality is expected.
 pub fn Case.is_lossless(c: Case) -> bool {
     match c {
-        .PngToBmp | .BmpToPng | .PngToQoi | .WavToWav => true,
-        .PngToJpgQ90 | .JpgToPng => false,
+        .PngToBmp | .BmpToPng | .PngToQoi | .PngToPnm | .PngToIco | .WavToWav => true,
+        .PngToJpgQ80 | .PngToJpgQ90 | .JpgToPng | .BatchPngToJpgQ80 => false,
     }
+}
+
+/// Whether both sides perform lossy encoding where size and PSNR parity apply.
+pub fn Case.is_lossy_encode(c: Case) -> bool {
+    match c {
+        .PngToJpgQ80 | .PngToJpgQ90 | .BatchPngToJpgQ80 => true,
+        _ => false,
+    }
+}
+
+/// Whether the case converts a directory batch of 20 PNGs.
+pub fn Case.is_batch(c: Case) -> bool {
+    c == .BatchPngToJpgQ80
+}
+
+/// Format a 1-based batch image filename (`img_01.<ext>` .. `img_20.<ext>`).
+pub fn format_batch_img_name(index: u32, ext: str) -> str {
+    if index < 10u32 {
+        "img_0$index.$ext"
+    } else {
+        "img_$index.$ext"
+    }
+}
+
+/// Return true if `name` is one of the 20 expected batch PNG fixtures (`img_01.png` .. `img_20.png`).
+pub fn is_expected_batch_png_name(name: str) -> bool {
+    let idx: u32 = 1
+    while (idx <= BATCH_PNG_COUNT) {
+        if name == format_batch_img_name(idx, "png") {
+            return true
+        }
+        idx += 1
+    }
+    false
 }
 
 /// Default ordered Phase 1 benchmark suite.
@@ -52,22 +98,30 @@ pub fn all_cases() -> Vec<Case> {
     [
         .PngToBmp,
         .BmpToPng,
+        .PngToJpgQ80,
         .PngToJpgQ90,
         .JpgToPng,
         .PngToQoi,
+        .PngToPnm,
+        .PngToIco,
         .WavToWav,
+        .BatchPngToJpgQ80,
     ]
 }
 
-/// Parse a single case name into a `BenchCase`.
+/// Parse a single case name into a `Case`.
 pub fn parse_case_name(raw: str) -> Case fails { Error } {
     match ascii_lower(raw.trim()) {
         "png-to-bmp" => .PngToBmp,
         "bmp-to-png" => .BmpToPng,
+        "png-to-jpg-q80" => .PngToJpgQ80,
         "png-to-jpg-q90" => .PngToJpgQ90,
         "jpg-to-png" => .JpgToPng,
         "png-to-qoi" => .PngToQoi,
+        "png-to-pnm" => .PngToPnm,
+        "png-to-ico" => .PngToIco,
         "wav-to-wav" => .WavToWav,
+        "batch-png-to-jpg-q80" => .BatchPngToJpgQ80,
         other => fail bench_err("unknown benchmark case '$other'"),
     }
 }
@@ -109,8 +163,10 @@ pub fn parse_cases_csv(raw: str) -> Vec<Case> fails { Error } {
 @derive(Eq)
 pub struct RunArgs {
     pub fastconv_bin: str
+    pub rust_bin: Option<str>
     pub fixtures_dir: str
     pub work_dir: Option<str>
+    pub build_flags: Option<str>
     pub reps: u32
     pub cases: Vec<Case>
 }
@@ -126,12 +182,12 @@ pub enum Action {
 
 /// Top-level help text.
 pub fn top_help() -> str {
-    "fastconv-bench 0.1.0\n\nUsage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n  fastconv-bench help\n  fastconv-bench version\n\nFair head-to-head Phase 1 benchmark harness comparing fastconv-bl against ffmpeg.\nRun 'fastconv-bench run --help' for options.\n"
+    "fastconv-bench 0.1.0\n\nUsage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n  fastconv-bench help\n  fastconv-bench version\n\nFair head-to-head Phase 1 benchmark harness comparing fastconv-bl (and optional\nRust fastconv via --rust-bin) against ffmpeg with pure-Blood VmHWM Peak RSS capture.\nRun 'fastconv-bench run --help' for options.\n"
 }
 
 /// Dedicated help text for `fastconv-bench run`.
 pub fn run_help() -> str {
-    "Usage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n\nOptions:\n  --fastconv-bin <path>   Path to built fastconv-bl binary (required)\n  --fixtures <dir>        Directory containing sample.png, sample.jpg, sample.wav (required)\n  --work-dir <dir>        Scratch directory parent (default: /tmp)\n  --reps <1..20>          Timed repetitions per case (default: 3)\n  --cases <csv>           Subset of cases to run\n  -h, --help              Show this help message\n\nCases:\n  png-to-bmp, bmp-to-png, png-to-jpg-q90, jpg-to-png, png-to-qoi, wav-to-wav\n\nValidation:\n  Every timed repetition removes the target first, then checks fastconv.probe,\n  ffmpeg -v error -xerror -f null -, and decoded RGB24/s16le exactness or PSNR.\n"
+    "Usage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n\nOptions:\n  --fastconv-bin <path>   Path to built fastconv-bl binary (required)\n  --rust-bin <path>       Optional path to Rust fastconv binary for 3-way comparison\n  --fixtures <dir>        Directory containing sample.png, sample.jpg, sample_256.png,\n                          sample.wav, and batch_png/img_01..20.png (required)\n  --work-dir <dir>        Scratch directory parent (default: /tmp)\n  --build-flags <str>     Optional build flags label recorded in STATE.md header\n  --reps <1..20>          Timed repetitions per case after 1 untimed warmup (default: 3)\n  --cases <csv>           Subset of cases to run\n  -h, --help              Show this help message\n\nCases:\n  png-to-bmp, bmp-to-png, png-to-jpg-q80, png-to-jpg-q90, jpg-to-png,\n  png-to-qoi, png-to-pnm, png-to-ico, wav-to-wav, batch-png-to-jpg-q80\n\nFairness & Measurement:\n  - 1 untimed warmup precedes timed repetitions for each side.\n  - Peak RSS is sampled in pure Blood from /proc/<pid>/status (VmHWM) every 1 ms.\n  - png-to-jpg-q80 compares 4:2:0 vs ffmpeg -c:v mjpeg -pix_fmt yuvj420p.\n  - png-to-jpg-q90 compares 4:4:4 vs ffmpeg -c:v mjpeg -pix_fmt yuvj444p -q:v 2\n    (fastconv-bl Q90 defaults to 4:4:4 until --chroma lands in PR 6).\n  - png-to-ico uses sample_256.png (256x256) vs ffmpeg -f ico -c:v png -pix_fmt rgba.\n  - batch-png-to-jpg-q80 reports unsupported cleanly if a binary lacks dir batch mode;\n    rejects extra input entries, probes/decodes all 20 outputs, and samples PSNR on img_01/10/20.\n  - Lossy encodes fail parity on every timed rep if output size diverges > 1.5x,\n    PSNR diverges > 2.0 dB, or exactly one side decodes exact while the other is lossy.\n  - Outputs raw per-run ms, median ms, decimal MB/s, Peak RSS (MiB), output bytes,\n    quality/PSNR, and a STATE.md-ready Markdown table with Status.\n\nValidation:\n  Every repetition removes the target first, then checks fastconv.probe,\n  ffmpeg -v error -xerror -f null -, and decoded RGB24/RGBA/s16le exactness or PSNR.\n"
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -198,8 +254,10 @@ priv fn take_flag_value(
 /// Parse `run` arguments (after the leading `"run"` token).
 pub fn parse_run_args(args: [str]) -> RunArgs fails { Error } {
     let bin_opt: Option<str> = .None
+    let rust_opt: Option<str> = .None
     let fx_opt: Option<str> = .None
     let work_opt: Option<str> = .None
+    let flags_opt: Option<str> = .None
     let reps_opt: Option<u32> = .None
     let cases_opt: Option<Vec<Case>> = .None
 
@@ -221,6 +279,16 @@ pub fn parse_run_args(args: [str]) -> RunArgs fails { Error } {
                 }
                 bin_opt = .Some(v)
             },
+            "--rust-bin" => {
+                if rust_opt.is_some() {
+                    fail bench_err("duplicate flag --rust-bin")
+                }
+                let v = take_flag_value(args, mut i, "--rust-bin", inline_val)?
+                if v.trim().is_empty() {
+                    fail bench_err("--rust-bin must not be empty")
+                }
+                rust_opt = .Some(v)
+            },
             "--fixtures" => {
                 if fx_opt.is_some() {
                     fail bench_err("duplicate flag --fixtures")
@@ -240,6 +308,16 @@ pub fn parse_run_args(args: [str]) -> RunArgs fails { Error } {
                     fail bench_err("--work-dir must not be empty")
                 }
                 work_opt = .Some(v)
+            },
+            "--build-flags" => {
+                if flags_opt.is_some() {
+                    fail bench_err("duplicate flag --build-flags")
+                }
+                let v = take_flag_value(args, mut i, "--build-flags", inline_val)?
+                if v.trim().is_empty() {
+                    fail bench_err("--build-flags must not be empty")
+                }
+                flags_opt = .Some(v)
             },
             "--reps" => {
                 if reps_opt.is_some() {
@@ -274,8 +352,10 @@ pub fn parse_run_args(args: [str]) -> RunArgs fails { Error } {
     }
     RunArgs {
         fastconv_bin: fastconv_bin,
+        rust_bin: rust_opt,
         fixtures_dir: fixtures_dir,
         work_dir: work_opt,
+        build_flags: flags_opt,
         reps: reps_opt ?? DEFAULT_REPS,
         cases: cases_opt ?? all_cases(),
     }
@@ -352,6 +432,93 @@ pub fn ffmpeg_has_video_encoder(encoders_stdout: str, encoder_name: str) -> bool
     false
 }
 
+/// Return true if `ffmpeg -muxers` output lists a muxer matching `muxer_name`
+/// with an `E`-class capability flag (ignores legend lines and demuxer-only rows).
+pub fn ffmpeg_has_muxer(muxers_stdout: str, muxer_name: str) -> bool {
+    if muxer_name.is_empty() {
+        return false
+    }
+    for raw_line in muxers_stdout.lines() {
+        let line = raw_line.trim()
+        // Expected shape after trim: "E <name> <desc>" or "DE <name> <desc>" or "E  <name> ...".
+        let flags_end: u64 = 0
+        while (flags_end < line.len() && line.byte(flags_end) != ' ' && line.byte(flags_end) != '\t') {
+            flags_end += 1
+        }
+        if flags_end == 0 || flags_end > 2 {
+            continue
+        }
+        let has_e = false
+        let flags_valid = true
+        let k: u64 = 0
+        while (k < flags_end) {
+            let ch = line.byte(k)
+            if ch == 'E' {
+                has_e = true
+            } else if ch != 'D' {
+                flags_valid = false
+            }
+            k += 1
+        }
+        if !has_e || !flags_valid {
+            continue
+        }
+        let i = flags_end
+        while (i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t')) {
+            i += 1
+        }
+        if i == flags_end {
+            continue
+        }
+        let start = i
+        while (i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t') {
+            i += 1
+        }
+        // Reject legend line "E  = Muxing supported".
+        if i > start && line[start..i] == muxer_name && muxer_name != "=" {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if stderr clearly indicates a binary rejected directory batch mode
+/// (e.g. `fastconv-bl` before PR 3 lands).
+pub fn is_batch_unsupported_error(stderr: str) -> bool {
+    let low = ascii_lower(stderr)
+    low.contains("is a directory") ||
+    low.contains("found directory") ||
+    low.contains("not a regular file") ||
+    low.contains("batch mode is not supported") ||
+    low.contains("directory conversion is not supported") ||
+    low.contains("batch conversion is not supported")
+}
+
+/// Parse `VmHWM:` peak RSS in KiB from Linux `/proc/<pid>/status` text.
+pub fn parse_proc_status_vm_hwm_kib(status_text: str) -> Option<u64> {
+    for raw_line in status_text.lines() {
+        let line = raw_line.trim()
+        if !line.starts_with("VmHWM:") {
+            continue
+        }
+        let rest = line[6..line.len()].trim()
+        if rest.is_empty() {
+            return .None
+        }
+        let end: u64 = 0
+        while (end < rest.len() && !is_ascii_ws(rest.byte(end))) {
+            end += 1
+        }
+        let num_tok = rest[0..end]
+        let unit_tok = ascii_lower(rest[end..rest.len()].trim())
+        if !unit_tok.is_empty() && unit_tok != "kb" {
+            return .None
+        }
+        return parse_strict_u64(num_tok, std.u64.MAX)
+    }
+    .None
+}
+
 priv fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
@@ -415,6 +582,20 @@ pub fn complete_median_u64(samples: [u64], expected_reps: u32) -> Option<u64> {
     median_u64(samples)
 }
 
+/// Return the maximum observed RSS sample across repetitions (`.None` if none observed).
+pub fn max_u64_opt(samples: [Option<u64>]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in samples {
+        if s is .Some(v) {
+            best = match best {
+                .Some(prev) => if v > prev { .Some(v) } else { .Some(prev) },
+                .None => .Some(v),
+            }
+        }
+    }
+    best
+}
+
 /// Format a non-negative `f64` with fixed 2 decimal places (returns `"n/a"` if non-finite).
 pub fn format_fixed_2(val: f64) -> str {
     if !std.f64.is_finite(val) || val < 0.0 {
@@ -445,9 +626,55 @@ pub fn format_ms_opt(ns_opt: Option<u64>) -> str {
     }
 }
 
-/// Format speedup ratio (`opponent / blood`) with 2 decimal places (`"n/a"` if incomplete or zero).
-pub fn format_speedup_opt(blood_ns: Option<u64>, ffmpeg_ns: Option<u64>) -> str {
-    match (blood_ns, ffmpeg_ns) {
+/// Format raw per-run nanosecond timings as `[a, b, c] ms`.
+pub fn format_raw_ms_list(samples_ns: [u64]) -> str {
+    if samples_ns.len() == 0 {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i: u64 = 0
+    while (i < samples_ns.len()) {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        let ms = samples_ns[i].to_f64() / 1_000_000.0
+        out.push_str(format_fixed_2(ms))
+        i += 1
+    }
+    out.push_str("] ms")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Format decimal input throughput (`MB/s` = `input_bytes / 1e6 / elapsed_s`).
+pub fn format_throughput_mbps_opt(input_bytes: u64, ns_opt: Option<u64>) -> str {
+    match ns_opt {
+        .Some(ns) => {
+            if input_bytes == 0 || ns == 0 {
+                return "n/a"
+            }
+            let mb = input_bytes.to_f64() / 1_000_000.0
+            let secs = ns.to_f64() / 1_000_000_000.0
+            "${format_fixed_2(mb / secs)} MB/s"
+        },
+        .None => "n/a",
+    }
+}
+
+/// Format peak RSS from KiB as binary `MiB` (`kib / 1024.0`).
+pub fn format_rss_mib_opt(kib_opt: Option<u64>) -> str {
+    match kib_opt {
+        .Some(kib) => {
+            let mib = kib.to_f64() / 1024.0
+            "${format_fixed_2(mib)} MiB"
+        },
+        .None => "n/a",
+    }
+}
+
+/// Format speedup ratio (`opponent / subject`) with 2 decimal places (`"n/a"` if incomplete or zero).
+pub fn format_speedup_opt(subject_ns: Option<u64>, opponent_ns: Option<u64>) -> str {
+    match (subject_ns, opponent_ns) {
         (.Some(b), .Some(f)) => {
             if b == 0 || f == 0 {
                 return "n/a"
@@ -457,6 +684,23 @@ pub fn format_speedup_opt(blood_ns: Option<u64>, ffmpeg_ns: Option<u64>) -> str 
         },
         _ => "n/a",
     }
+}
+
+/// Compute finite PSNR in dB from accumulated squared error `sum_sq` over `count` 8-bit samples.
+/// Returns `.None` when `count == 0`, `sum_sq == 0` (exact / infinite PSNR), or non-finite.
+pub fn compute_psnr_opt(sum_sq: u64, count: u64) -> Option<f64> {
+    if count == 0 || sum_sq == 0 {
+        return .None
+    }
+    let mse = sum_sq.to_f64() / count.to_f64()
+    if !std.f64.is_finite(mse) || mse <= 0.0 {
+        return .None
+    }
+    let psnr = 10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    if !std.f64.is_finite(psnr) || psnr < 0.0 {
+        return .None
+    }
+    .Some(psnr)
 }
 
 /// Compute PSNR from accumulated squared error `sum_sq` over `count` 8-bit samples.
@@ -472,15 +716,111 @@ pub fn format_quality_from_sse(sum_sq: u64, count: u64, is_lossless: bool) -> st
     if is_lossless {
         return "mismatch"
     }
-    let mse = sum_sq.to_f64() / count.to_f64()
-    if !std.f64.is_finite(mse) || mse <= 0.0 {
-        return "n/a"
+    match compute_psnr_opt(sum_sq, count) {
+        .Some(psnr) => "${format_fixed_2(psnr)} dB",
+        .None => "n/a",
     }
-    let psnr = 10.0 * std.f64.log10((255.0 * 255.0) / mse)
-    if !std.f64.is_finite(psnr) || psnr < 0.0 {
-        return "n/a"
+}
+
+/// Check lossy output parity against `ffmpeg` (`AGENTS.md` #9):
+/// fails if output size diverges `> 1.5x`, finite PSNRs diverge `> 2.0 dB`,
+/// or exactly one side is exact (infinite PSNR) while the other has finite PSNR.
+pub fn check_lossy_parity(
+    subject_label: str,
+    subject_bytes: u64,
+    subject_psnr: Option<f64>,
+    ref_bytes: u64,
+    ref_psnr: Option<f64>,
+) -> Option<str> {
+    if subject_bytes == 0 || ref_bytes == 0 {
+        return .Some("$subject_label vs ffmpeg parity: empty output bytes")
     }
-    "${format_fixed_2(psnr)} dB"
+    let hi = if subject_bytes > ref_bytes { subject_bytes } else { ref_bytes }
+    let lo = if subject_bytes < ref_bytes { subject_bytes } else { ref_bytes }
+    let size_ratio = hi.to_f64() / lo.to_f64()
+    if size_ratio > PARITY_MAX_SIZE_RATIO {
+        return .Some("$subject_label vs ffmpeg size ratio ${format_fixed_2(size_ratio)}x exceeds 1.50x ($subject_bytes B vs $ref_bytes B)")
+    }
+    match (subject_psnr, ref_psnr) {
+        (.Some(pa), .Some(pb)) => {
+            let delta = if pa >= pb { pa - pb } else { pb - pa }
+            if delta > PARITY_MAX_PSNR_DELTA_DB {
+                return .Some("$subject_label vs ffmpeg PSNR delta ${format_fixed_2(delta)} dB exceeds 2.00 dB (${format_fixed_2(pa)} vs ${format_fixed_2(pb)} dB)")
+            }
+        },
+        (.None, .Some(pb)) => {
+            return .Some("$subject_label vs ffmpeg PSNR mismatch (exact vs ${format_fixed_2(pb)} dB)")
+        },
+        (.Some(pa), .None) => {
+            return .Some("$subject_label vs ffmpeg PSNR mismatch (${format_fixed_2(pa)} dB vs exact)")
+        },
+        (.None, .None) => (),
+    }
+    .None
+}
+
+/// Check lossy output parity across every timed repetition.
+pub fn check_lossy_parity_all(
+    subject_label: str,
+    subject_bytes: [u64],
+    subject_psnr: [Option<f64>],
+    ref_bytes: [u64],
+    ref_psnr: [Option<f64>],
+) -> Option<str> {
+    let n = subject_bytes.len()
+    if subject_psnr.len() != n || ref_bytes.len() != n || ref_psnr.len() != n {
+        return .Some("$subject_label vs ffmpeg parity: repetition count mismatch ($n vs ${ref_bytes.len()})")
+    }
+    let i: u64 = 0
+    while (i < n) {
+        if check_lossy_parity(subject_label, subject_bytes[i], subject_psnr[i], ref_bytes[i], ref_psnr[i]) is .Some(msg) {
+            return .Some("rep ${i + 1}: $msg")
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Replace characters that would break Markdown table formatting (`|`, `\r`, `\n`).
+pub fn sanitize_table_cell(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b == '|' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Format a `STATE.md`-ready Markdown table header.
+pub fn state_table_header() -> str {
+    "| Case | Side | Median ms | Raw ms | MB/s | Peak RSS | Output B | Quality | vs ffmpeg | Status |\n| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |\n"
+}
+
+/// Format a single `STATE.md`-ready Markdown table row.
+pub fn format_state_table_row(
+    case_name: str,
+    side_name: str,
+    median_ns: Option<u64>,
+    raw_ns: [u64],
+    input_bytes: u64,
+    peak_rss_kib: Option<u64>,
+    output_bytes: u64,
+    quality: str,
+    vs_ffmpeg: str,
+    status: str,
+) -> str {
+    let med = format_ms_opt(median_ns)
+    let raw = format_raw_ms_list(raw_ns)
+    let mbps = format_throughput_mbps_opt(input_bytes, median_ns)
+    let rss = format_rss_mib_opt(peak_rss_kib)
+    let safe_status = sanitize_table_cell(status)
+    "| `$case_name` | $side_name | $med | $raw | $mbps | $rss | $output_bytes | $quality | $vs_ffmpeg | $safe_status |\n"
 }
 
 /// Accumulate squared differences between two equal-length byte slices.

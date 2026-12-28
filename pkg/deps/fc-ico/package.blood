@@ -4,5 +4,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "fc.png", caps: [] },
+        Dep { name: "fc.deflate", caps: [] },
     ]
 }

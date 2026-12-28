@@ -2,6 +2,14 @@ namespace fastconv.bench
 
 priv const BENCH_IO_CHUNK: u64 = 65536
 priv const CMD_TIMEOUT_NS: u64 = 180_000_000_000
+priv const RSS_POLL_INTERVAL_NS: u64 = 1_000_000
+priv const MAX_PROC_STATUS_BYTES: u64 = 65536
+// Matched ffmpeg mjpeg `-q:v` for 4:2:0 Q80 on 4K testsrc2 `sample.png`
+// (Blood: 326,548 B / 37.51 dB vs ffmpeg q=6: 229,585 B / 37.16 dB; 1.42x size, 0.35 dB delta).
+priv const FFMPEG_JPG_Q80_QV: str = "6"
+// Matched ffmpeg mjpeg `-q:v` for 4:4:4 Q90 (matches fastconv-bl Q90 default 4:4:4 until PR 6;
+// size matches within 0.5%: 672,358 B vs 675,795 B, surfacing a real 3.38 dB fc.jpeg_enc gap for PR 6).
+priv const FFMPEG_JPG_Q90_444_QV: str = "2"
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     let res = try { std.sys.Stdio.write_out(text)? }
@@ -30,12 +38,12 @@ priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn run_cmd(program: str, args: [str], timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+priv fn make_command(program: str, args: [str], timeout_ns: u64) -> std.sys.Command {
     let argv: Vec<str> = []
     for a in args {
         argv.push(a.clone())
     }
-    let cmd = std.sys.Command {
+    std.sys.Command {
         program: program.clone(),
         args: argv,
         cwd: "",
@@ -43,15 +51,163 @@ priv fn run_cmd(program: str, args: [str], timeout_ns: u64) -> std.sys.Output ne
         stderr: .Capture,
         timeout_ns: timeout_ns,
     }
+}
+
+priv fn exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn exit_label(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn run_cmd(program: str, args: [str], timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = make_command(program, args, timeout_ns)
     std.sys.Process.run(cmd) catch {
         std.sys.IoError { kind, path } => fail bench_err("failed running '$path': ${std.sys.IoKind.message(kind)}"),
         std.sys.Nonzero { output } => {
             let err_txt = output.stderr.trim()
             if err_txt.is_empty() {
-                fail bench_err("'$program' exited with status ${output.status}")
+                fail bench_err("'$program' exited with ${exit_label(output.status)}")
             }
             fail bench_err("'$program' failed: $err_txt")
         },
+    }
+}
+
+/// Pure-Blood `/proc/<pid>/status` reader returning current `VmHWM:` KiB (`.None` if gone/unreadable).
+priv fn read_proc_vm_hwm_kib(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 {
+        return .None
+    }
+    let path = "/proc/$pid/status"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let off: u64 = 0
+    while (off < MAX_PROC_STATUS_BYTES) {
+        let step: u64 = 4096
+        let remaining = MAX_PROC_STATUS_BYTES - off
+        let want = if step < remaining { step } else { remaining }
+        let read_res = try { std.sys.Fs.read_at(fd, off, want, mut buf)? }
+        match read_res {
+            .Ok(got) => {
+                if got == 0 {
+                    break
+                }
+                off += got
+            },
+            .Err(err) => {
+                match err.kind {
+                    .Other { code } if code == std.os.EINTR => continue,
+                    _ => return .None,
+                }
+            },
+        }
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    parse_proc_status_vm_hwm_kib(text)
+}
+
+priv struct RunOutcome {
+    priv elapsed_ns: u64
+    priv peak_rss_kib: Option<u64>
+    priv stderr: str
+    priv error: Option<str>
+}
+
+/// Spawn a child via `std.sys.spawn_io` and poll `/proc/<pid>/status` (`VmHWM`) every 1 ms
+/// until exit, capturing wall time and Peak RSS with zero FFI and no `/usr/bin/time`.
+priv fn run_cmd_measured(
+    program: str,
+    args: [str],
+    timeout_ns: u64,
+) -> RunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = make_command(program, args, timeout_ns)
+    let t0 = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return RunOutcome {
+            elapsed_ns: 0u64,
+            peak_rss_kib: .None,
+            stderr: "",
+            error: .Some("failed spawning '$program': ${std.sys.IoKind.message(err.kind)}"),
+        },
+    }
+    child.close_stdin()
+    let pid = child.pid()
+    let peak_kib: Option<u64> = read_proc_vm_hwm_kib(pid)
+
+    while (true) {
+        let wait_res = try { child.wait_within(RSS_POLL_INTERVAL_NS)? }
+        match wait_res {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {
+                if read_proc_vm_hwm_kib(pid) is .Some(k) {
+                    peak_kib = match peak_kib {
+                        .Some(prev) => if k > prev { .Some(k) } else { .Some(prev) },
+                        .None => .Some(k),
+                    }
+                }
+            },
+            .Err(err) => {
+                let t1 = std.sys.Clock.now()
+                child.abort()
+                return RunOutcome {
+                    elapsed_ns: if t1 >= t0 { t1 - t0 } else { 0u64 },
+                    peak_rss_kib: peak_kib,
+                    stderr: "",
+                    error: .Some("error waiting on '$program': ${std.sys.IoKind.message(err.kind)}"),
+                }
+            },
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let out = child.close() catch {
+        err => return RunOutcome {
+            elapsed_ns: if t1 >= t0 { t1 - t0 } else { 0u64 },
+            peak_rss_kib: peak_kib,
+            stderr: "",
+            error: .Some("failed reaping '$program': ${std.sys.IoKind.message(err.kind)}"),
+        },
+    }
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let err_txt = out.stderr.trim()
+    if out.timed_out {
+        return RunOutcome {
+            elapsed_ns: elapsed,
+            peak_rss_kib: peak_kib,
+            stderr: err_txt,
+            error: .Some("'$program' timed out"),
+        }
+    }
+    if !exit_is_zero(out.status) {
+        let msg = if err_txt.is_empty() {
+            "'$program' exited with ${exit_label(out.status)}"
+        } else {
+            "'$program' failed: $err_txt"
+        }
+        return RunOutcome {
+            elapsed_ns: elapsed,
+            peak_rss_kib: peak_kib,
+            stderr: err_txt,
+            error: .Some(msg),
+        }
+    }
+    RunOutcome {
+        elapsed_ns: elapsed,
+        peak_rss_kib: peak_kib,
+        stderr: err_txt,
+        error: .None,
     }
 }
 
@@ -65,12 +221,13 @@ priv fn first_line(text: str) -> str {
     ""
 }
 
-/// Stream-compare two raw files (`rgb24` or `s16le`) in bounded 64 KiB chunks.
+/// Stream-compare two raw files (`rgb24` or `rgba`) in bounded 64 KiB chunks.
+/// Returns `(quality_label, finite_psnr_opt)`.
 priv fn compare_raw_files(
     ref_path: str,
     out_path: str,
     is_lossless: bool,
-) -> str needs { std.sys.Fs } fails { Error } {
+) -> (str, Option<f64>) needs { std.sys.Fs } fails { Error } {
     let fd_a = std.sys.Fs.open(ref_path, .ReadNonBlockNoFollow) catch {
         err => fail bench_err("failed opening '$ref_path': ${std.sys.IoKind.message(err.kind)}"),
     }
@@ -114,11 +271,13 @@ priv fn compare_raw_files(
         let chunk_sse = accumulate_sse_bytes(buf_a.view_of(), buf_b.view_of())?
         total_sse += chunk_sse
         if is_lossless && total_sse != 0 {
-            return "mismatch"
+            return ("mismatch", .None)
         }
         off += got_a
     }
-    format_quality_from_sse(total_sse, size_a, is_lossless)
+    let label = format_quality_from_sse(total_sse, size_a, is_lossless)
+    let psnr: Option<f64> = if is_lossless { .None } else { compute_psnr_opt(total_sse, size_a) }
+    (label, psnr)
 }
 
 /// Check exact equality of two raw PCM files in bounded 64 KiB chunks.
@@ -193,7 +352,7 @@ priv fn validate_output_media(
     ref_raw: str,
     tmp_raw: str,
     is_lossless: bool,
-) -> (u64, str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+) -> (u64, str, Option<f64>) needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let st = std.sys.Fs.stat(out_path) catch {
         err => fail bench_err("failed to stat output '$out_path': ${std.sys.IoKind.message(err.kind)}"),
     }
@@ -228,13 +387,75 @@ priv fn validate_output_media(
     // External-oracle decodability check.
     let _ = run_cmd("ffmpeg", ["-v", "error", "-xerror", "-i", out_path.clone(), "-f", "null", "-"], CMD_TIMEOUT_NS)?
     decode_to_raw(out_path, tmp_raw, is_audio, preserve_alpha)?
-    let quality = if is_audio {
-        compare_raw_exact(ref_raw, tmp_raw)?
+    let (quality, psnr_opt): (str, Option<f64>) = if is_audio {
+        (compare_raw_exact(ref_raw, tmp_raw)?, .None)
     } else {
         compare_raw_files(ref_raw, tmp_raw, is_lossless)?
     }
     remove_quiet(tmp_raw)
-    (st.len, quality)
+    (st.len, quality, psnr_opt)
+}
+
+priv struct BatchPaths {
+    priv src_dir: str
+    priv out_dir: str
+    priv ref_raw: str
+    priv tmp_raw: str
+}
+
+priv fn validate_batch_outputs(
+    paths: BatchPaths,
+) -> (u64, str, Option<f64>) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let total_bytes: u64 = 0
+    let psnr_sum: f64 = 0.0
+    let psnr_count: u64 = 0
+    let idx: u32 = 1
+    while (idx <= BATCH_PNG_COUNT) {
+        let src_p = std.path.join(paths.src_dir, format_batch_img_name(idx, "png"))
+        let out_p = std.path.join(paths.out_dir, format_batch_img_name(idx, "jpg"))
+        let st = std.sys.Fs.stat(out_p) catch {
+            err => fail bench_err("missing/unreadable batch output '$out_p': ${std.sys.IoKind.message(err.kind)}"),
+        }
+        let exp_ref = fastconv.probe.probe_media(src_p) catch {
+            err => fail bench_err("failed probing batch input '$src_p': ${fastconv.probe.error_message(err)}"),
+        }
+        let got_ref = fastconv.probe.probe_media(out_p) catch {
+            err => fail bench_err("probe failed for batch output '$out_p': ${fastconv.probe.error_message(err)}"),
+        }
+        match (exp_ref, got_ref) {
+            (.Image(exp), .Image(got)) => {
+                if got.format != .Jpeg {
+                    fail bench_err("batch output '$out_p' format mismatch")
+                }
+                if got.dimensions.width() != exp.dimensions.width() ||
+                   got.dimensions.height() != exp.dimensions.height() {
+                    fail bench_err("batch output '$out_p' dimension mismatch")
+                }
+            },
+            _ => fail bench_err("batch output '$out_p' media family mismatch"),
+        }
+        let _ = run_cmd("ffmpeg", ["-v", "error", "-xerror", "-i", out_p.clone(), "-f", "null", "-"], CMD_TIMEOUT_NS)?
+        total_bytes += st.len
+        // Measure PSNR across a deterministic spread (first, middle, last frame) to keep validation fast.
+        if idx == 1u32 || idx == 10u32 || idx == BATCH_PNG_COUNT {
+            decode_to_raw(src_p, paths.ref_raw, false, false)?
+            decode_to_raw(out_p, paths.tmp_raw, false, false)?
+            let (_q, psnr_opt) = compare_raw_files(paths.ref_raw, paths.tmp_raw, false)?
+            remove_quiet(paths.ref_raw)
+            remove_quiet(paths.tmp_raw)
+            if psnr_opt is .Some(p) {
+                psnr_sum += p
+                psnr_count += 1u64
+            }
+        }
+        idx += 1
+    }
+    if psnr_count == 0 {
+        (total_bytes, "exact (3/20)", .None)
+    } else {
+        let mean_psnr = psnr_sum / psnr_count.to_f64()
+        (total_bytes, "${format_fixed_2(mean_psnr)} dB (3/20)", .Some(mean_psnr))
+    }
 }
 
 priv fn ensure_bmp_fixture(
@@ -254,8 +475,33 @@ priv fn ensure_bmp_fixture(
     bmp_tmp
 }
 
+priv fn total_batch_input_bytes(src_dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let listing = std.sys.Fs.list_lossless(src_dir) catch {
+        err => fail bench_err("failed listing batch fixture dir '$src_dir': ${std.sys.IoKind.message(err.kind)}"),
+    }
+    if listing.invalid.len() > 0 {
+        fail bench_err("unexpected non-UTF-8 entry in batch fixture dir '$src_dir'")
+    }
+    for entry in listing.entries {
+        if !is_expected_batch_png_name(entry.name) {
+            fail bench_err("unexpected extra entry '${entry.name}' in batch fixture dir '$src_dir'")
+        }
+    }
+    let total: u64 = 0
+    let idx: u32 = 1
+    while (idx <= BATCH_PNG_COUNT) {
+        let p = std.path.join(src_dir, format_batch_img_name(idx, "png"))
+        let st = std.sys.Fs.stat(p) catch {
+            err => fail bench_err("missing batch fixture '$p': ${std.sys.IoKind.message(err.kind)}"),
+        }
+        total += st.len
+        idx += 1
+    }
+    total
+}
+
 priv fn print_header(
-    fastconv_bin: str,
+    args: RunArgs,
     ffmpeg_line: str,
 ) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let hostname = std.sys.Env.hostname() catch {
@@ -263,6 +509,10 @@ priv fn print_header(
             std.sys.Stdio.eprintln("fastconv-bench: warning: failed reading hostname: ${std.sys.IoKind.message(err.kind)}")
             "unknown"
         },
+    }
+    let git_sha = match (try { run_cmd("git", ["rev-parse", "HEAD"], 10_000_000_000)? }) {
+        .Ok(o) => first_line(o.stdout),
+        .Err(_) => "unknown",
     }
     let blood_ver = match (try { run_cmd("blood", ["--version"], 10_000_000_000)? }) {
         .Ok(o) => first_line(o.stdout),
@@ -272,19 +522,47 @@ priv fn print_header(
         },
     }
     let cpu = std.sys.Env.var("BLOOD_CPU") ?? "default (x86-64-v3)"
+    let threads = std.sys.Env.var("BLOOD_THREADS") ?? "default (auto)"
+    let build_flags = args.build_flags ?? "external binary"
+    let rust_line = match args.rust_bin {
+        .Some(rb) => rb.clone(),
+        .None => "none (2-way)",
+    }
     let canonical = if is_canonical_host(hostname, ffmpeg_line) { "yes" } else { "no" }
-    let hdr = "=== fastconv-bench 0.1.0 ===\nhost: $hostname\nblood: $blood_ver\nffmpeg: $ffmpeg_line\nBLOOD_CPU: $cpu\nprofile: external binary ($fastconv_bin)\nCANONICAL: $canonical\n\n"
+    let hdr = "=== fastconv-bench 0.1.0 ===\nhost: $hostname\ngit: $git_sha\nblood: $blood_ver\nffmpeg: $ffmpeg_line\nBLOOD_CPU: $cpu\nBLOOD_THREADS: $threads\nbuild_flags: $build_flags\nfastconv_bin: ${args.fastconv_bin}\nrust_bin: $rust_line\nreps: ${args.reps} (+1 untimed warmup)\npeak_rss: pure-Blood /proc/<pid>/status VmHWM (1 ms poll)\nCANONICAL: $canonical\n\n"
     write_stdout(hdr)
 }
 
 priv struct SideResult {
     priv samples_ns: Vec<u64>
+    priv rss_kib: Vec<Option<u64>>
+    priv rep_bytes: Vec<u64>
+    priv rep_psnr: Vec<Option<f64>>
     priv last_bytes: u64
     priv last_quality: str
+    priv last_psnr: Option<f64>
+    priv unsupported: bool
     priv error: Option<str>
 }
 
-priv fn run_one_side(
+priv fn side_table_status(
+    res: SideResult,
+    unsupported_label: str,
+    parity_err: Option<str>,
+) -> str {
+    if res.unsupported {
+        return unsupported_label.clone()
+    }
+    if res.error is .Some(e) {
+        return "err: $e"
+    }
+    if parity_err is .Some(p) {
+        return "parity-fail: $p"
+    }
+    "ok"
+}
+
+priv fn run_one_side_single(
     program: str,
     cmd_args: [str],
     out_path: str,
@@ -297,51 +575,86 @@ priv fn run_one_side(
     is_lossless: bool,
     reps: u32,
 ) -> SideResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // 1 untimed warmup before timed repetitions.
+    remove_quiet(out_path)
+    let warm = run_cmd_measured(program, cmd_args, CMD_TIMEOUT_NS)
+    remove_quiet(out_path)
+    if warm.error is .Some(e) {
+        return SideResult {
+            samples_ns: [],
+            rss_kib: [],
+            rep_bytes: [],
+            rep_psnr: [],
+            last_bytes: 0u64,
+            last_quality: "n/a",
+            last_psnr: .None,
+            unsupported: false,
+            error: .Some("warmup: $e"),
+        }
+    }
+
     let samples: Vec<u64> = []
+    let rss_samples: Vec<Option<u64>> = []
+    let rep_bytes: Vec<u64> = []
+    let rep_psnr: Vec<Option<f64>> = []
     let last_bytes: u64 = 0
     let last_quality = "n/a"
+    let last_psnr: Option<f64> = .None
     let r: u32 = 0
     while (r < reps) {
         remove_quiet(out_path)
-        let t0 = std.sys.Clock.now()
-        let cmd_res = try { run_cmd(program, cmd_args, CMD_TIMEOUT_NS)? }
-        let t1 = std.sys.Clock.now()
-        match cmd_res {
-            .Ok(_) => (),
-            .Err(err) => {
-                remove_quiet(out_path)
-                return SideResult {
-                    samples_ns: samples,
-                    last_bytes: last_bytes,
-                    last_quality: last_quality,
-                    error: .Some("rep ${r + 1}: ${err.message}"),
-                }
-            },
+        let outcome = run_cmd_measured(program, cmd_args, CMD_TIMEOUT_NS)
+        if outcome.error is .Some(err_msg) {
+            remove_quiet(out_path)
+            return SideResult {
+                samples_ns: samples,
+                rss_kib: rss_samples,
+                rep_bytes: rep_bytes,
+                rep_psnr: rep_psnr,
+                last_bytes: last_bytes,
+                last_quality: last_quality,
+                last_psnr: last_psnr,
+                unsupported: false,
+                error: .Some("rep ${r + 1}: $err_msg"),
+            }
         }
-        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
         let val_res = try { validate_output_media(out_path, expected_ref, expected_image_fmt, is_audio, preserve_alpha, ref_raw, tmp_raw, is_lossless)? }
         remove_quiet(tmp_raw)
         match val_res {
-            .Ok((bytes, quality)) => {
+            .Ok((bytes, quality, psnr_opt)) => {
                 last_bytes = bytes
                 last_quality = quality.clone()
+                last_psnr = psnr_opt
                 if is_lossless && quality != "exact" {
                     remove_quiet(out_path)
                     return SideResult {
                         samples_ns: samples,
+                        rss_kib: rss_samples,
+                        rep_bytes: rep_bytes,
+                        rep_psnr: rep_psnr,
                         last_bytes: last_bytes,
                         last_quality: last_quality,
+                        last_psnr: last_psnr,
+                        unsupported: false,
                         error: .Some("rep ${r + 1}: lossless check failed ($quality)"),
                     }
                 }
-                samples.push(elapsed)
+                samples.push(outcome.elapsed_ns)
+                rss_samples.push(outcome.peak_rss_kib)
+                rep_bytes.push(bytes)
+                rep_psnr.push(psnr_opt)
             },
             .Err(err) => {
                 remove_quiet(out_path)
                 return SideResult {
                     samples_ns: samples,
+                    rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
                     last_bytes: last_bytes,
                     last_quality: last_quality,
+                    last_psnr: last_psnr,
+                    unsupported: false,
                     error: .Some("rep ${r + 1}: ${err.message}"),
                 }
             },
@@ -351,9 +664,289 @@ priv fn run_one_side(
     remove_quiet(out_path)
     SideResult {
         samples_ns: samples,
+        rss_kib: rss_samples,
+        rep_bytes: rep_bytes,
+        rep_psnr: rep_psnr,
         last_bytes: last_bytes,
         last_quality: last_quality,
+        last_psnr: last_psnr,
+        unsupported: false,
         error: .None,
+    }
+}
+
+priv fn run_one_side_batch(
+    program: str,
+    cmd_args: [str],
+    src_dir: str,
+    out_dir: str,
+    allow_unsupported: bool,
+    create_out_dir: bool,
+    ref_raw: str,
+    tmp_raw: str,
+    reps: u32,
+) -> SideResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // 1 untimed warmup.
+    remove_tree_quiet(out_dir)
+    if create_out_dir {
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32) catch {
+            err => return SideResult {
+                samples_ns: [],
+                rss_kib: [],
+                rep_bytes: [],
+                rep_psnr: [],
+                last_bytes: 0u64,
+                last_quality: "n/a",
+                last_psnr: .None,
+                unsupported: false,
+                error: .Some("failed creating batch output dir '$out_dir': ${std.sys.IoKind.message(err.kind)}"),
+            },
+        }
+    }
+    let warm = run_cmd_measured(program, cmd_args, CMD_TIMEOUT_NS)
+    remove_tree_quiet(out_dir)
+    if warm.error is .Some(e) {
+        if allow_unsupported && is_batch_unsupported_error(warm.stderr) {
+            return SideResult {
+                samples_ns: [],
+                rss_kib: [],
+                rep_bytes: [],
+                rep_psnr: [],
+                last_bytes: 0u64,
+                last_quality: "unsupported",
+                last_psnr: .None,
+                unsupported: true,
+                error: .None,
+            }
+        }
+        return SideResult {
+            samples_ns: [],
+            rss_kib: [],
+            rep_bytes: [],
+            rep_psnr: [],
+            last_bytes: 0u64,
+            last_quality: "n/a",
+            last_psnr: .None,
+            unsupported: false,
+            error: .Some("warmup: $e"),
+        }
+    }
+
+    let samples: Vec<u64> = []
+    let rss_samples: Vec<Option<u64>> = []
+    let rep_bytes: Vec<u64> = []
+    let rep_psnr: Vec<Option<f64>> = []
+    let last_bytes: u64 = 0
+    let last_quality = "n/a"
+    let last_psnr: Option<f64> = .None
+    let r: u32 = 0
+    while (r < reps) {
+        remove_tree_quiet(out_dir)
+        if create_out_dir {
+            std.sys.Fs.create_dir_mode(out_dir, 0o700u32) catch {
+                err => return SideResult {
+                    samples_ns: samples,
+                    rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
+                    last_bytes: last_bytes,
+                    last_quality: last_quality,
+                    last_psnr: last_psnr,
+                    unsupported: false,
+                    error: .Some("rep ${r + 1}: failed creating '$out_dir': ${std.sys.IoKind.message(err.kind)}"),
+                },
+            }
+        }
+        let outcome = run_cmd_measured(program, cmd_args, CMD_TIMEOUT_NS)
+        if outcome.error is .Some(err_msg) {
+            remove_tree_quiet(out_dir)
+            return SideResult {
+                samples_ns: samples,
+                rss_kib: rss_samples,
+                rep_bytes: rep_bytes,
+                rep_psnr: rep_psnr,
+                last_bytes: last_bytes,
+                last_quality: last_quality,
+                last_psnr: last_psnr,
+                unsupported: false,
+                error: .Some("rep ${r + 1}: $err_msg"),
+            }
+        }
+        let val_res = try {
+            validate_batch_outputs(BatchPaths {
+                src_dir: src_dir.clone(),
+                out_dir: out_dir.clone(),
+                ref_raw: ref_raw.clone(),
+                tmp_raw: tmp_raw.clone(),
+            })?
+        }
+        remove_quiet(ref_raw)
+        remove_quiet(tmp_raw)
+        match val_res {
+            .Ok((bytes, quality, psnr_opt)) => {
+                last_bytes = bytes
+                last_quality = quality.clone()
+                last_psnr = psnr_opt
+                samples.push(outcome.elapsed_ns)
+                rss_samples.push(outcome.peak_rss_kib)
+                rep_bytes.push(bytes)
+                rep_psnr.push(psnr_opt)
+            },
+            .Err(err) => {
+                remove_tree_quiet(out_dir)
+                return SideResult {
+                    samples_ns: samples,
+                    rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
+                    last_bytes: last_bytes,
+                    last_quality: last_quality,
+                    last_psnr: last_psnr,
+                    unsupported: false,
+                    error: .Some("rep ${r + 1}: ${err.message}"),
+                }
+            },
+        }
+        r += 1
+    }
+    remove_tree_quiet(out_dir)
+    SideResult {
+        samples_ns: samples,
+        rss_kib: rss_samples,
+        rep_bytes: rep_bytes,
+        rep_psnr: rep_psnr,
+        last_bytes: last_bytes,
+        last_quality: last_quality,
+        last_psnr: last_psnr,
+        unsupported: false,
+        error: .None,
+    }
+}
+
+priv fn format_side_summary(
+    label: str,
+    res: SideResult,
+    reps: u32,
+    input_bytes: u64,
+    vs_ffmpeg: str,
+) -> str {
+    if res.unsupported {
+        return "$label=unsupported (skipped)"
+    }
+    let med = complete_median_u64(res.samples_ns.view_of(), reps)
+    let rss = max_u64_opt(res.rss_kib.view_of())
+    let mbps = format_throughput_mbps_opt(input_bytes, med)
+    let err_note = match res.error {
+        .Some(e) => " [ERR: $e]",
+        .None => "",
+    }
+    "$label=${format_ms_opt(med)} ($mbps, rss=${format_rss_mib_opt(rss)}, ${res.last_bytes} B, ${res.last_quality}, vs_ff=$vs_ffmpeg)$err_note"
+}
+
+priv struct CaseReport {
+    priv ok: bool
+    priv summary_line: str
+    priv table_rows: str
+}
+
+priv fn run_batch_case(
+    args: RunArgs,
+    run_dir: str,
+) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = Case.name(.BatchPngToJpgQ80)
+    let src_dir = std.path.join(args.fixtures_dir, "batch_png")
+    let input_bytes = total_batch_input_bytes(src_dir) catch {
+        err => return CaseReport {
+            ok: false,
+            summary_line: "case=$name [ERR: ${err.message}]\n",
+            table_rows: "",
+        },
+    }
+    let ref_raw = std.path.join(run_dir, "${name}_ref.raw")
+    let tmp_raw = std.path.join(run_dir, "${name}_out.raw")
+
+    let blood_out = std.path.join(run_dir, "${name}_blood")
+    let blood_cmd: Vec<str> = ["convert", src_dir.clone(), blood_out.clone(), "--to", "jpg", "--quality", "80"]
+    let blood_res = run_one_side_batch(args.fastconv_bin, blood_cmd, src_dir, blood_out, true, false, ref_raw, tmp_raw, args.reps)
+    let blood_med = complete_median_u64(blood_res.samples_ns.view_of(), args.reps)
+
+    let rust_res_opt: Option<SideResult> = match args.rust_bin {
+        .Some(rb) => {
+            let rust_out = std.path.join(run_dir, "${name}_rust")
+            let rust_cmd: Vec<str> = ["convert", src_dir.clone(), rust_out.clone(), "--to", "jpg", "--quality", "80"]
+            .Some(run_one_side_batch(rb, rust_cmd, src_dir, rust_out, true, true, ref_raw, tmp_raw, args.reps))
+        },
+        .None => .None,
+    }
+
+    let ff_out = std.path.join(run_dir, "${name}_ffmpeg")
+    let ff_in_pat = std.path.join(src_dir, "img_%02d.png")
+    let ff_out_pat = std.path.join(ff_out, "img_%02d.jpg")
+    let ff_cmd: Vec<str> = [
+        "-y", "-v", "error",
+        "-start_number", "1",
+        "-i", ff_in_pat,
+        "-frames:v", "$BATCH_PNG_COUNT",
+        "-f", "image2",
+        "-c:v", "mjpeg",
+        "-pix_fmt", "yuvj420p",
+        "-q:v", FFMPEG_JPG_Q80_QV,
+        "-start_number", "1",
+        ff_out_pat,
+    ]
+    let ff_res = run_one_side_batch("ffmpeg", ff_cmd, src_dir, ff_out, false, true, ref_raw, tmp_raw, args.reps)
+    let ff_med = complete_median_u64(ff_res.samples_ns.view_of(), args.reps)
+
+    let ok = blood_res.error.is_none() && ff_res.error.is_none()
+    let parity_notes: Vec<str> = []
+    let blood_parity_err: Option<str> = .None
+    if !blood_res.unsupported && blood_res.error.is_none() && ff_res.error.is_none() {
+        if check_lossy_parity_all("blood", blood_res.rep_bytes.view_of(), blood_res.rep_psnr.view_of(), ff_res.rep_bytes.view_of(), ff_res.rep_psnr.view_of()) is .Some(msg) {
+            blood_parity_err = .Some(msg.clone())
+            parity_notes.push(msg)
+            ok = false
+        }
+    }
+
+    let b_vs_ff = if blood_res.unsupported { "n/a" } else { format_speedup_opt(blood_med, ff_med) }
+    let summary = "case=$name ${format_side_summary("blood", blood_res, args.reps, input_bytes, b_vs_ff)}"
+    let rows = std.bytes.Bytes.new()
+    let b_qual = if blood_res.unsupported { "unsupported (pre-PR3)" } else { blood_res.last_quality }
+    let b_status = side_table_status(blood_res, "unsupported (pre-PR3)", blood_parity_err)
+    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, b_qual, b_vs_ff, b_status))
+
+    if rust_res_opt is .Some(rr) {
+        if rr.error.is_some() {
+            ok = false
+        }
+        let rust_parity_err: Option<str> = .None
+        if !rr.unsupported && rr.error.is_none() && ff_res.error.is_none() {
+            if check_lossy_parity_all("rust", rr.rep_bytes.view_of(), rr.rep_psnr.view_of(), ff_res.rep_bytes.view_of(), ff_res.rep_psnr.view_of()) is .Some(msg) {
+                rust_parity_err = .Some(msg.clone())
+                parity_notes.push(msg)
+                ok = false
+            }
+        }
+        let r_med = complete_median_u64(rr.samples_ns.view_of(), args.reps)
+        let r_vs_ff = if rr.unsupported { "n/a" } else { format_speedup_opt(r_med, ff_med) }
+        summary.push(" | ${format_side_summary("rust", rr, args.reps, input_bytes, r_vs_ff)}")
+        let r_qual = if rr.unsupported { "unsupported" } else { rr.last_quality }
+        let r_status = side_table_status(rr, "unsupported", rust_parity_err)
+        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, r_qual, r_vs_ff, r_status))
+    }
+
+    summary.push(" | ${format_side_summary("ffmpeg", ff_res, args.reps, input_bytes, "1.00x")}")
+    let ff_status = side_table_status(ff_res, "unsupported", .None)
+    rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, ff_res.samples_ns.view_of(), input_bytes, max_u64_opt(ff_res.rss_kib.view_of()), ff_res.last_bytes, ff_res.last_quality, "1.00x", ff_status))
+    summary.push(" [note: 20x 4K PNG->JPG Q80 4:2:0 vs ffmpeg -q:v $FFMPEG_JPG_Q80_QV yuvj420p; PSNR sampled on img_01/10/20]")
+    for p in parity_notes {
+        summary.push(" [PARITY FAIL: $p]")
+    }
+    summary.push("\n")
+    CaseReport {
+        ok: ok,
+        summary_line: summary,
+        table_rows: std.text.from_utf8_lossy(rows.view_of()),
     }
 }
 
@@ -362,46 +955,71 @@ priv fn run_case(
     args: RunArgs,
     run_dir: str,
     has_ffmpeg_qoi: bool,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    has_ffmpeg_ppm: bool,
+    has_ffmpeg_ico: bool,
+) -> CaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if c.is_batch() {
+        return run_batch_case(args, run_dir)
+    }
     let name = c.name()
     let is_audio = c == .WavToWav
     let is_lossless = c.is_lossless()
     let preserve_alpha = is_lossless && !is_audio
 
     let input_path: str = match c {
-        .PngToBmp | .PngToJpgQ90 | .PngToQoi => std.path.join(args.fixtures_dir, "sample.png"),
+        .PngToBmp | .PngToJpgQ80 | .PngToJpgQ90 | .PngToQoi | .PngToPnm => std.path.join(args.fixtures_dir, "sample.png"),
+        .PngToIco => std.path.join(args.fixtures_dir, "sample_256.png"),
         .BmpToPng => ensure_bmp_fixture(args.fixtures_dir, run_dir) catch {
-            err => {
-                std.sys.Stdio.eprintln("fastconv-bench: [$name] ${err.message}")
-                return false
+            err => return CaseReport {
+                ok: false,
+                summary_line: "case=$name [ERR: ${err.message}]\n",
+                table_rows: "",
             },
         },
         .JpgToPng => std.path.join(args.fixtures_dir, "sample.jpg"),
         .WavToWav => std.path.join(args.fixtures_dir, "sample.wav"),
+        .BatchPngToJpgQ80 => std.path.join(args.fixtures_dir, "batch_png"),
     }
+    let input_st = std.sys.Fs.stat(input_path) catch {
+        err => return CaseReport {
+            ok: false,
+            summary_line: "case=$name [ERR: failed stating '$input_path': ${std.sys.IoKind.message(err.kind)}]\n",
+            table_rows: "",
+        },
+    }
+    let input_bytes = input_st.len
     let expected_ref = fastconv.probe.probe_media(input_path) catch {
-        err => {
-            std.sys.Stdio.eprintln("fastconv-bench: [$name] failed probing '$input_path': ${fastconv.probe.error_message(err)}")
-            return false
+        err => return CaseReport {
+            ok: false,
+            summary_line: "case=$name [ERR: failed probing '$input_path': ${fastconv.probe.error_message(err)}]\n",
+            table_rows: "",
         },
     }
     let ref_raw = std.path.join(run_dir, "${name}_ref.raw")
     let tmp_raw = std.path.join(run_dir, "${name}_out.raw")
     decode_to_raw(input_path, ref_raw, is_audio, preserve_alpha) catch {
         err => {
-            std.sys.Stdio.eprintln("fastconv-bench: [$name] failed decoding reference: ${err.message}")
             remove_quiet(ref_raw)
-            return false
+            return CaseReport {
+                ok: false,
+                summary_line: "case=$name [ERR: failed decoding reference: ${err.message}]\n",
+                table_rows: "",
+            }
         },
     }
 
     let (fc_ext, expected_image_fmt, fc_extra, ff_args_opt): (str, Option<fastconv.domain.ImageFormat>, Vec<str>, Option<Vec<str>>) = match c {
         .PngToBmp => ("bmp", .Some(.Bmp), ["--to", "bmp"], .Some(["-c:v", "bmp"])),
         .BmpToPng => ("png", .Some(.Png), ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
-        .PngToJpgQ90 => ("jpg", .Some(.Jpeg), ["--to", "jpg", "--quality", "90"], .Some(["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p"])),
+        .PngToJpgQ80 => ("jpg", .Some(.Jpeg), ["--to", "jpg", "--quality", "80"], .Some(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", FFMPEG_JPG_Q80_QV])),
+        // fastconv-bl Q90 defaults to 4:4:4 until --chroma lands in PR 6; match with yuvj444p.
+        .PngToJpgQ90 => ("jpg", .Some(.Jpeg), ["--to", "jpg", "--quality", "90"], .Some(["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", FFMPEG_JPG_Q90_444_QV])),
         .JpgToPng => ("png", .Some(.Png), ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
         .PngToQoi => ("qoi", .Some(.Qoi), ["--to", "qoi"], if has_ffmpeg_qoi { .Some(["-c:v", "qoi"]) } else { .None }),
+        .PngToPnm => ("ppm", .Some(.Pnm), ["--to", "ppm"], if has_ffmpeg_ppm { .Some(["-c:v", "ppm"]) } else { .None }),
+        .PngToIco => ("ico", .Some(.Ico), ["--to", "ico"], if has_ffmpeg_ico { .Some(["-f", "ico", "-c:v", "png", "-pix_fmt", "rgba"]) } else { .None }),
         .WavToWav => ("wav", .None, ["--to", "wav"], .Some(["-c:a", "pcm_s16le"])),
+        .BatchPngToJpgQ80 => ("jpg", .Some(.Jpeg), ["--to", "jpg", "--quality", "80"], .None),
     }
 
     let fc_out = std.path.join(run_dir, "${name}_blood.$fc_ext")
@@ -409,24 +1027,25 @@ priv fn run_case(
     for x in fc_extra {
         fc_cmd.push(x.clone())
     }
-    let blood_res = run_one_side(
-        args.fastconv_bin,
-        fc_cmd,
-        fc_out,
-        expected_ref,
-        expected_image_fmt,
-        is_audio,
-        preserve_alpha,
-        ref_raw,
-        tmp_raw,
-        is_lossless,
-        args.reps,
-    )
+    let blood_res = run_one_side_single(args.fastconv_bin, fc_cmd, fc_out, expected_ref, expected_image_fmt, is_audio, preserve_alpha, ref_raw, tmp_raw, is_lossless, args.reps)
     let blood_med = complete_median_u64(blood_res.samples_ns.view_of(), args.reps)
 
+    let rust_res_opt: Option<SideResult> = match args.rust_bin {
+        .Some(rb) => {
+            let r_out = std.path.join(run_dir, "${name}_rust.$fc_ext")
+            let r_cmd: Vec<str> = ["convert", input_path.clone(), r_out.clone()]
+            for x in fc_extra {
+                r_cmd.push(x.clone())
+            }
+            .Some(run_one_side_single(rb, r_cmd, r_out, expected_ref, expected_image_fmt, is_audio, preserve_alpha, ref_raw, tmp_raw, is_lossless, args.reps))
+        },
+        .None => .None,
+    }
+
     let ok = blood_res.error.is_none()
-    let ff_line = match ff_args_opt {
-        .None => "opponent: unavailable",
+    let parity_notes: Vec<str> = []
+    let ff_res_opt: Option<SideResult> = match ff_args_opt {
+        .None => .None,
         .Some(extra) => {
             let ff_out = std.path.join(run_dir, "${name}_ffmpeg.$fc_ext")
             let ff_cmd: Vec<str> = ["-y", "-v", "error", "-i", input_path.clone()]
@@ -434,43 +1053,90 @@ priv fn run_case(
                 ff_cmd.push(x.clone())
             }
             ff_cmd.push(ff_out.clone())
-            let ff_res = run_one_side(
-                "ffmpeg",
-                ff_cmd,
-                ff_out,
-                expected_ref,
-                expected_image_fmt,
-                is_audio,
-                preserve_alpha,
-                ref_raw,
-                tmp_raw,
-                is_lossless,
-                args.reps,
-            )
-            if ff_res.error.is_some() {
-                ok = false
-            }
-            let ff_med = complete_median_u64(ff_res.samples_ns.view_of(), args.reps)
-            let ratio = format_speedup_opt(blood_med, ff_med)
-            let err_note = match ff_res.error {
-                .Some(e) => " [ERR: $e]",
-                .None => "",
-            }
-            "ffmpeg=${format_ms_opt(ff_med)} (${ff_res.last_bytes} B, ${ff_res.last_quality}) ratio=$ratio$err_note"
+            .Some(run_one_side_single("ffmpeg", ff_cmd, ff_out, expected_ref, expected_image_fmt, is_audio, preserve_alpha, ref_raw, tmp_raw, is_lossless, args.reps))
         },
     }
 
     remove_quiet(ref_raw)
     remove_quiet(tmp_raw)
 
-    let b_err_note = match blood_res.error {
-        .Some(e) => " [ERR: $e]",
-        .None => "",
+    let ff_med: Option<u64> = match ff_res_opt {
+        .Some(fr) => {
+            if fr.error.is_some() {
+                ok = false
+            }
+            complete_median_u64(fr.samples_ns.view_of(), args.reps)
+        },
+        .None => .None,
     }
-    let quality_note = if c == .PngToJpgQ90 { " [note: fastconv q90 vs ffmpeg mjpeg -q:v 3 yuvj420p]" } else { "" }
-    let report = "case=$name blood=${format_ms_opt(blood_med)} (${blood_res.last_bytes} B, ${blood_res.last_quality})$b_err_note | $ff_line$quality_note\n"
-    let wrote = write_stdout(report)
-    ok && wrote
+
+    let blood_parity_err: Option<str> = .None
+    let rust_parity_err: Option<str> = .None
+    if c.is_lossy_encode() {
+        if ff_res_opt is .Some(fr) {
+            if fr.error.is_none() {
+                if blood_res.error.is_none() {
+                    if check_lossy_parity_all("blood", blood_res.rep_bytes.view_of(), blood_res.rep_psnr.view_of(), fr.rep_bytes.view_of(), fr.rep_psnr.view_of()) is .Some(msg) {
+                        blood_parity_err = .Some(msg.clone())
+                        parity_notes.push(msg)
+                        ok = false
+                    }
+                }
+                if rust_res_opt is .Some(rr) {
+                    if rr.error.is_none() {
+                        if check_lossy_parity_all("rust", rr.rep_bytes.view_of(), rr.rep_psnr.view_of(), fr.rep_bytes.view_of(), fr.rep_psnr.view_of()) is .Some(msg) {
+                            rust_parity_err = .Some(msg.clone())
+                            parity_notes.push(msg)
+                            ok = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let b_vs_ff = format_speedup_opt(blood_med, ff_med)
+    let summary = "case=$name ${format_side_summary("blood", blood_res, args.reps, input_bytes, b_vs_ff)}"
+    let rows = std.bytes.Bytes.new()
+    let b_status = side_table_status(blood_res, "unsupported", blood_parity_err)
+    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, blood_res.last_quality, b_vs_ff, b_status))
+
+    if rust_res_opt is .Some(rr) {
+        if rr.error.is_some() {
+            ok = false
+        }
+        let r_med = complete_median_u64(rr.samples_ns.view_of(), args.reps)
+        let r_vs_ff = format_speedup_opt(r_med, ff_med)
+        summary.push(" | ${format_side_summary("rust", rr, args.reps, input_bytes, r_vs_ff)}")
+        let r_status = side_table_status(rr, "unsupported", rust_parity_err)
+        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, rr.last_quality, r_vs_ff, r_status))
+    }
+
+    match ff_res_opt {
+        .Some(fr) => {
+            summary.push(" | ${format_side_summary("ffmpeg", fr, args.reps, input_bytes, "1.00x")}")
+            let ff_status = side_table_status(fr, "unsupported", .None)
+            rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, fr.samples_ns.view_of(), input_bytes, max_u64_opt(fr.rss_kib.view_of()), fr.last_bytes, fr.last_quality, "1.00x", ff_status))
+        },
+        .None => summary.push(" | ffmpeg=unavailable"),
+    }
+
+    let note = match c {
+        .PngToJpgQ80 => " [note: 4:2:0 vs ffmpeg mjpeg -pix_fmt yuvj420p -q:v $FFMPEG_JPG_Q80_QV]",
+        .PngToJpgQ90 => " [note: 4:4:4 vs ffmpeg mjpeg -pix_fmt yuvj444p -q:v $FFMPEG_JPG_Q90_444_QV; PR 6 adds --chroma]",
+        .PngToIco => " [note: 256x256 PNG-in-ICO vs ffmpeg -f ico -c:v png -pix_fmt rgba]",
+        _ => "",
+    }
+    summary.push(note)
+    for p in parity_notes {
+        summary.push(" [PARITY FAIL: $p]")
+    }
+    summary.push("\n")
+    CaseReport {
+        ok: ok,
+        summary_line: summary,
+        table_rows: std.text.from_utf8_lossy(rows.view_of()),
+    }
 }
 
 priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -483,6 +1149,18 @@ priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if !bin_ok {
         std.sys.Stdio.eprintln("fastconv-bench: binary not found: '${args.fastconv_bin}'")
         return 1
+    }
+    if args.rust_bin is .Some(rb) {
+        let rust_ok = std.sys.Fs.exists(rb) catch {
+            err => {
+                std.sys.Stdio.eprintln("fastconv-bench: failed checking '$rb': ${std.sys.IoKind.message(err.kind)}")
+                return 1
+            },
+        }
+        if !rust_ok {
+            std.sys.Stdio.eprintln("fastconv-bench: --rust-bin not found: '$rb'")
+            return 1
+        }
     }
     let _fx_dir = fastconv.probe.validate_existing_directory(args.fixtures_dir) catch {
         err => {
@@ -503,7 +1181,15 @@ priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             return 1
         },
     }
+    let ff_mux_out = run_cmd("ffmpeg", ["-muxers"], 10_000_000_000) catch {
+        err => {
+            std.sys.Stdio.eprintln("fastconv-bench: ${err.message}")
+            return 1
+        },
+    }
     let has_ffmpeg_qoi = ffmpeg_has_video_encoder(ff_enc_out.stdout, "qoi")
+    let has_ffmpeg_ppm = ffmpeg_has_video_encoder(ff_enc_out.stdout, "ppm")
+    let has_ffmpeg_ico = ffmpeg_has_muxer(ff_mux_out.stdout, "ico") && ffmpeg_has_video_encoder(ff_enc_out.stdout, "png")
 
     let work_parent = args.work_dir ?? "/tmp"
     std.sys.Fs.make_dir_all(work_parent) catch {
@@ -522,19 +1208,28 @@ priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     defer { remove_tree_quiet(run_dir) }
 
-    if !print_header(args.fastconv_bin, ffmpeg_line) {
+    if !print_header(args, ffmpeg_line) {
         return 1
     }
     let all_ok = true
+    let table_buf = std.bytes.Bytes.new()
+    table_buf.push_str("\n### STATE.md Table\n\n")
+    table_buf.push_str(state_table_header())
     for c in args.cases {
-        if !run_case(c, args, run_dir, has_ffmpeg_qoi) {
+        let rep = run_case(c, args, run_dir, has_ffmpeg_qoi, has_ffmpeg_ppm, has_ffmpeg_ico)
+        if !rep.ok {
             all_ok = false
         }
+        if !write_stdout(rep.summary_line) {
+            return 1
+        }
+        table_buf.push_str(rep.table_rows)
     }
-    if all_ok { 0 } else { 1 }
+    let table_ok = write_stdout(std.text.from_utf8_lossy(table_buf.view_of()))
+    if all_ok && table_ok { 0 } else { 1 }
 }
 
-/// Head-to-head benchmark harness CLI entrypoint (ffmpeg opponent only).
+/// Head-to-head benchmark harness CLI entrypoint (Blood vs optional Rust vs ffmpeg).
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let args = std.os.args()
     let action = parse_cli(args) catch {
