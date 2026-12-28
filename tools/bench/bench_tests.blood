@@ -55,8 +55,27 @@ test "PSNR, lossless exactness, and lossy parity guardrails" {
     assert size_fail == .Some("blood vs ffmpeg size ratio 1.60x exceeds 1.50x (160000 B vs 100000 B)")
     let psnr_fail = check_lossy_parity("blood", 100_000u64, .Some(40.0), 100_000u64, .Some(43.0))
     assert psnr_fail == .Some("blood vs ffmpeg PSNR delta 3.00 dB exceeds 2.00 dB (40.00 vs 43.00 dB)")
-    // Non-comparable exact/infinite PSNR skips delta check while still enforcing size ratio.
-    assert check_lossy_parity("blood", 120_000u64, .Some(42.0), 100_000u64, .None) == .None
+    // Exactly one side exact (infinite PSNR) fails parity; both exact passes.
+    assert check_lossy_parity("blood", 120_000u64, .Some(42.0), 100_000u64, .None) == .Some("blood vs ffmpeg PSNR mismatch (42.00 dB vs exact)")
+    assert check_lossy_parity("blood", 100_000u64, .None, 120_000u64, .Some(42.0)) == .Some("blood vs ffmpeg PSNR mismatch (exact vs 42.00 dB)")
+    assert check_lossy_parity("blood", 100_000u64, .None, 100_000u64, .None) == .None
+
+    // Per-repetition parity catches a failing earlier rep even when later reps pass.
+    assert check_lossy_parity_all(
+        "blood",
+        [200_000u64, 100_000u64, 100_000u64],
+        [.Some(42.0), .Some(42.0), .Some(42.0)],
+        [100_000u64, 100_000u64, 100_000u64],
+        [.Some(42.0), .Some(42.0), .Some(42.0)],
+    ) == .Some("rep 1: blood vs ffmpeg size ratio 2.00x exceeds 1.50x (200000 B vs 100000 B)")
+    assert check_lossy_parity_all(
+        "blood",
+        [100_000u64, 120_000u64],
+        [.Some(42.0), .Some(41.5)],
+        [100_000u64, 100_000u64],
+        [.Some(42.0), .Some(42.0)],
+    ) == .None
+    assert check_lossy_parity_all("blood", [100_000u64], [.Some(42.0)], [], []) == .Some("blood vs ffmpeg parity: repetition count mismatch (1 vs 0)")
 }
 
 test "proc status VmHWM parsing and batch unsupported detection" {
@@ -124,6 +143,7 @@ test "bench CLI parsing, cases, and STATE.md table formatting" {
     assert run_help().contains("png-to-ico")
     assert run_help().contains("-c:v png -pix_fmt rgba")
     assert run_help().contains("batch-png-to-jpg-q80")
+    assert run_help().contains("img_01/10/20")
     assert run_help().contains("yuvj444p")
     assert run_help().contains("VmHWM")
 
@@ -136,6 +156,13 @@ test "bench CLI parsing, cases, and STATE.md table formatting" {
     assert Case.is_batch(.BatchPngToJpgQ80)
     assert format_batch_img_name(1u32, "jpg") == "img_01.jpg"
     assert format_batch_img_name(20u32, "png") == "img_20.png"
+    assert is_expected_batch_png_name("img_01.png")
+    assert is_expected_batch_png_name("img_20.png")
+    assert !is_expected_batch_png_name("img_00.png")
+    assert !is_expected_batch_png_name("img_21.png")
+    assert !is_expected_batch_png_name("img_01.jpg")
+    assert !is_expected_batch_png_name("extra.png")
+    assert sanitize_table_cell("a|b\nc\rd") == "a b c d"
 
     let a = parse_cli(["run", "--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx"])?
     match a {
@@ -161,8 +188,10 @@ test "bench CLI parsing, cases, and STATE.md table formatting" {
         },
         _ => assert false,
     }
-    let row = format_state_table_row("png-to-bmp", "Blood", .Some(10_000_000u64), [10_000_000u64, 11_000_000u64], 5_000_000u64, .Some(4096u64), 24_000_000u64, "exact", "2.00x")
-    assert row == "| `png-to-bmp` | Blood | 10.00 ms | [10.00, 11.00] ms | 500.00 MB/s | 4.00 MiB | 24000000 | exact | 2.00x |\n"
+    let row = format_state_table_row("png-to-bmp", "Blood", .Some(10_000_000u64), [10_000_000u64, 11_000_000u64], 5_000_000u64, .Some(4096u64), 24_000_000u64, "exact", "2.00x", "ok")
+    assert row == "| `png-to-bmp` | Blood | 10.00 ms | [10.00, 11.00] ms | 500.00 MB/s | 4.00 MiB | 24000000 | exact | 2.00x | ok |\n"
+    let fail_row = format_state_table_row("png-to-jpg-q90", "Blood", .Some(10_000_000u64), [10_000_000u64], 5_000_000u64, .Some(4096u64), 100u64, "44.97 dB", "0.50x", "parity-fail: a|b\nc")
+    assert fail_row == "| `png-to-jpg-q90` | Blood | 10.00 ms | [10.00] ms | 500.00 MB/s | 4.00 MiB | 100 | 44.97 dB | 0.50x | parity-fail: a b c |\n"
 
     let dup_rust = try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--rust-bin", "/a", "--rust-bin", "/b", "--fixtures", "/tmp/fx"])? }
     match dup_rust {

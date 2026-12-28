@@ -451,10 +451,10 @@ priv fn validate_batch_outputs(
         idx += 1
     }
     if psnr_count == 0 {
-        (total_bytes, "exact", .None)
+        (total_bytes, "exact (3/20)", .None)
     } else {
         let mean_psnr = psnr_sum / psnr_count.to_f64()
-        (total_bytes, "${format_fixed_2(mean_psnr)} dB", .Some(mean_psnr))
+        (total_bytes, "${format_fixed_2(mean_psnr)} dB (3/20)", .Some(mean_psnr))
     }
 }
 
@@ -476,6 +476,17 @@ priv fn ensure_bmp_fixture(
 }
 
 priv fn total_batch_input_bytes(src_dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let listing = std.sys.Fs.list_lossless(src_dir) catch {
+        err => fail bench_err("failed listing batch fixture dir '$src_dir': ${std.sys.IoKind.message(err.kind)}"),
+    }
+    if listing.invalid.len() > 0 {
+        fail bench_err("unexpected non-UTF-8 entry in batch fixture dir '$src_dir'")
+    }
+    for entry in listing.entries {
+        if !is_expected_batch_png_name(entry.name) {
+            fail bench_err("unexpected extra entry '${entry.name}' in batch fixture dir '$src_dir'")
+        }
+    }
     let total: u64 = 0
     let idx: u32 = 1
     while (idx <= BATCH_PNG_COUNT) {
@@ -525,11 +536,30 @@ priv fn print_header(
 priv struct SideResult {
     priv samples_ns: Vec<u64>
     priv rss_kib: Vec<Option<u64>>
+    priv rep_bytes: Vec<u64>
+    priv rep_psnr: Vec<Option<f64>>
     priv last_bytes: u64
     priv last_quality: str
     priv last_psnr: Option<f64>
     priv unsupported: bool
     priv error: Option<str>
+}
+
+priv fn side_table_status(
+    res: SideResult,
+    unsupported_label: str,
+    parity_err: Option<str>,
+) -> str {
+    if res.unsupported {
+        return unsupported_label.clone()
+    }
+    if res.error is .Some(e) {
+        return "err: $e"
+    }
+    if parity_err is .Some(p) {
+        return "parity-fail: $p"
+    }
+    "ok"
 }
 
 priv fn run_one_side_single(
@@ -553,6 +583,8 @@ priv fn run_one_side_single(
         return SideResult {
             samples_ns: [],
             rss_kib: [],
+            rep_bytes: [],
+            rep_psnr: [],
             last_bytes: 0u64,
             last_quality: "n/a",
             last_psnr: .None,
@@ -563,6 +595,8 @@ priv fn run_one_side_single(
 
     let samples: Vec<u64> = []
     let rss_samples: Vec<Option<u64>> = []
+    let rep_bytes: Vec<u64> = []
+    let rep_psnr: Vec<Option<f64>> = []
     let last_bytes: u64 = 0
     let last_quality = "n/a"
     let last_psnr: Option<f64> = .None
@@ -575,6 +609,8 @@ priv fn run_one_side_single(
             return SideResult {
                 samples_ns: samples,
                 rss_kib: rss_samples,
+                rep_bytes: rep_bytes,
+                rep_psnr: rep_psnr,
                 last_bytes: last_bytes,
                 last_quality: last_quality,
                 last_psnr: last_psnr,
@@ -594,6 +630,8 @@ priv fn run_one_side_single(
                     return SideResult {
                         samples_ns: samples,
                         rss_kib: rss_samples,
+                        rep_bytes: rep_bytes,
+                        rep_psnr: rep_psnr,
                         last_bytes: last_bytes,
                         last_quality: last_quality,
                         last_psnr: last_psnr,
@@ -603,12 +641,16 @@ priv fn run_one_side_single(
                 }
                 samples.push(outcome.elapsed_ns)
                 rss_samples.push(outcome.peak_rss_kib)
+                rep_bytes.push(bytes)
+                rep_psnr.push(psnr_opt)
             },
             .Err(err) => {
                 remove_quiet(out_path)
                 return SideResult {
                     samples_ns: samples,
                     rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
                     last_bytes: last_bytes,
                     last_quality: last_quality,
                     last_psnr: last_psnr,
@@ -623,6 +665,8 @@ priv fn run_one_side_single(
     SideResult {
         samples_ns: samples,
         rss_kib: rss_samples,
+        rep_bytes: rep_bytes,
+        rep_psnr: rep_psnr,
         last_bytes: last_bytes,
         last_quality: last_quality,
         last_psnr: last_psnr,
@@ -649,6 +693,8 @@ priv fn run_one_side_batch(
             err => return SideResult {
                 samples_ns: [],
                 rss_kib: [],
+                rep_bytes: [],
+                rep_psnr: [],
                 last_bytes: 0u64,
                 last_quality: "n/a",
                 last_psnr: .None,
@@ -664,6 +710,8 @@ priv fn run_one_side_batch(
             return SideResult {
                 samples_ns: [],
                 rss_kib: [],
+                rep_bytes: [],
+                rep_psnr: [],
                 last_bytes: 0u64,
                 last_quality: "unsupported",
                 last_psnr: .None,
@@ -674,6 +722,8 @@ priv fn run_one_side_batch(
         return SideResult {
             samples_ns: [],
             rss_kib: [],
+            rep_bytes: [],
+            rep_psnr: [],
             last_bytes: 0u64,
             last_quality: "n/a",
             last_psnr: .None,
@@ -684,6 +734,8 @@ priv fn run_one_side_batch(
 
     let samples: Vec<u64> = []
     let rss_samples: Vec<Option<u64>> = []
+    let rep_bytes: Vec<u64> = []
+    let rep_psnr: Vec<Option<f64>> = []
     let last_bytes: u64 = 0
     let last_quality = "n/a"
     let last_psnr: Option<f64> = .None
@@ -695,6 +747,8 @@ priv fn run_one_side_batch(
                 err => return SideResult {
                     samples_ns: samples,
                     rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
                     last_bytes: last_bytes,
                     last_quality: last_quality,
                     last_psnr: last_psnr,
@@ -709,6 +763,8 @@ priv fn run_one_side_batch(
             return SideResult {
                 samples_ns: samples,
                 rss_kib: rss_samples,
+                rep_bytes: rep_bytes,
+                rep_psnr: rep_psnr,
                 last_bytes: last_bytes,
                 last_quality: last_quality,
                 last_psnr: last_psnr,
@@ -733,12 +789,16 @@ priv fn run_one_side_batch(
                 last_psnr = psnr_opt
                 samples.push(outcome.elapsed_ns)
                 rss_samples.push(outcome.peak_rss_kib)
+                rep_bytes.push(bytes)
+                rep_psnr.push(psnr_opt)
             },
             .Err(err) => {
                 remove_tree_quiet(out_dir)
                 return SideResult {
                     samples_ns: samples,
                     rss_kib: rss_samples,
+                    rep_bytes: rep_bytes,
+                    rep_psnr: rep_psnr,
                     last_bytes: last_bytes,
                     last_quality: last_quality,
                     last_psnr: last_psnr,
@@ -753,6 +813,8 @@ priv fn run_one_side_batch(
     SideResult {
         samples_ns: samples,
         rss_kib: rss_samples,
+        rep_bytes: rep_bytes,
+        rep_psnr: rep_psnr,
         last_bytes: last_bytes,
         last_quality: last_quality,
         last_psnr: last_psnr,
@@ -824,6 +886,7 @@ priv fn run_batch_case(
         "-y", "-v", "error",
         "-start_number", "1",
         "-i", ff_in_pat,
+        "-frames:v", "$BATCH_PNG_COUNT",
         "-f", "image2",
         "-c:v", "mjpeg",
         "-pix_fmt", "yuvj420p",
@@ -836,8 +899,10 @@ priv fn run_batch_case(
 
     let ok = blood_res.error.is_none() && ff_res.error.is_none()
     let parity_notes: Vec<str> = []
+    let blood_parity_err: Option<str> = .None
     if !blood_res.unsupported && blood_res.error.is_none() && ff_res.error.is_none() {
-        if check_lossy_parity("blood", blood_res.last_bytes, blood_res.last_psnr, ff_res.last_bytes, ff_res.last_psnr) is .Some(msg) {
+        if check_lossy_parity_all("blood", blood_res.rep_bytes.view_of(), blood_res.rep_psnr.view_of(), ff_res.rep_bytes.view_of(), ff_res.rep_psnr.view_of()) is .Some(msg) {
+            blood_parity_err = .Some(msg.clone())
             parity_notes.push(msg)
             ok = false
         }
@@ -847,14 +912,17 @@ priv fn run_batch_case(
     let summary = "case=$name ${format_side_summary("blood", blood_res, args.reps, input_bytes, b_vs_ff)}"
     let rows = std.bytes.Bytes.new()
     let b_qual = if blood_res.unsupported { "unsupported (pre-PR3)" } else { blood_res.last_quality }
-    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, b_qual, b_vs_ff))
+    let b_status = side_table_status(blood_res, "unsupported (pre-PR3)", blood_parity_err)
+    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, b_qual, b_vs_ff, b_status))
 
     if rust_res_opt is .Some(rr) {
         if rr.error.is_some() {
             ok = false
         }
+        let rust_parity_err: Option<str> = .None
         if !rr.unsupported && rr.error.is_none() && ff_res.error.is_none() {
-            if check_lossy_parity("rust", rr.last_bytes, rr.last_psnr, ff_res.last_bytes, ff_res.last_psnr) is .Some(msg) {
+            if check_lossy_parity_all("rust", rr.rep_bytes.view_of(), rr.rep_psnr.view_of(), ff_res.rep_bytes.view_of(), ff_res.rep_psnr.view_of()) is .Some(msg) {
+                rust_parity_err = .Some(msg.clone())
                 parity_notes.push(msg)
                 ok = false
             }
@@ -863,12 +931,14 @@ priv fn run_batch_case(
         let r_vs_ff = if rr.unsupported { "n/a" } else { format_speedup_opt(r_med, ff_med) }
         summary.push(" | ${format_side_summary("rust", rr, args.reps, input_bytes, r_vs_ff)}")
         let r_qual = if rr.unsupported { "unsupported" } else { rr.last_quality }
-        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, r_qual, r_vs_ff))
+        let r_status = side_table_status(rr, "unsupported", rust_parity_err)
+        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, r_qual, r_vs_ff, r_status))
     }
 
     summary.push(" | ${format_side_summary("ffmpeg", ff_res, args.reps, input_bytes, "1.00x")}")
-    rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, ff_res.samples_ns.view_of(), input_bytes, max_u64_opt(ff_res.rss_kib.view_of()), ff_res.last_bytes, ff_res.last_quality, "1.00x"))
-    summary.push(" [note: 20x 4K PNG->JPG Q80 4:2:0 vs ffmpeg -q:v $FFMPEG_JPG_Q80_QV yuvj420p]")
+    let ff_status = side_table_status(ff_res, "unsupported", .None)
+    rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, ff_res.samples_ns.view_of(), input_bytes, max_u64_opt(ff_res.rss_kib.view_of()), ff_res.last_bytes, ff_res.last_quality, "1.00x", ff_status))
+    summary.push(" [note: 20x 4K PNG->JPG Q80 4:2:0 vs ffmpeg -q:v $FFMPEG_JPG_Q80_QV yuvj420p; PSNR sampled on img_01/10/20]")
     for p in parity_notes {
         summary.push(" [PARITY FAIL: $p]")
     }
@@ -1000,18 +1070,22 @@ priv fn run_case(
         .None => .None,
     }
 
+    let blood_parity_err: Option<str> = .None
+    let rust_parity_err: Option<str> = .None
     if c.is_lossy_encode() {
         if ff_res_opt is .Some(fr) {
             if fr.error.is_none() {
                 if blood_res.error.is_none() {
-                    if check_lossy_parity("blood", blood_res.last_bytes, blood_res.last_psnr, fr.last_bytes, fr.last_psnr) is .Some(msg) {
+                    if check_lossy_parity_all("blood", blood_res.rep_bytes.view_of(), blood_res.rep_psnr.view_of(), fr.rep_bytes.view_of(), fr.rep_psnr.view_of()) is .Some(msg) {
+                        blood_parity_err = .Some(msg.clone())
                         parity_notes.push(msg)
                         ok = false
                     }
                 }
                 if rust_res_opt is .Some(rr) {
                     if rr.error.is_none() {
-                        if check_lossy_parity("rust", rr.last_bytes, rr.last_psnr, fr.last_bytes, fr.last_psnr) is .Some(msg) {
+                        if check_lossy_parity_all("rust", rr.rep_bytes.view_of(), rr.rep_psnr.view_of(), fr.rep_bytes.view_of(), fr.rep_psnr.view_of()) is .Some(msg) {
+                            rust_parity_err = .Some(msg.clone())
                             parity_notes.push(msg)
                             ok = false
                         }
@@ -1024,7 +1098,8 @@ priv fn run_case(
     let b_vs_ff = format_speedup_opt(blood_med, ff_med)
     let summary = "case=$name ${format_side_summary("blood", blood_res, args.reps, input_bytes, b_vs_ff)}"
     let rows = std.bytes.Bytes.new()
-    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, blood_res.last_quality, b_vs_ff))
+    let b_status = side_table_status(blood_res, "unsupported", blood_parity_err)
+    rows.push_str(format_state_table_row(name, "Blood", blood_med, blood_res.samples_ns.view_of(), input_bytes, max_u64_opt(blood_res.rss_kib.view_of()), blood_res.last_bytes, blood_res.last_quality, b_vs_ff, b_status))
 
     if rust_res_opt is .Some(rr) {
         if rr.error.is_some() {
@@ -1033,13 +1108,15 @@ priv fn run_case(
         let r_med = complete_median_u64(rr.samples_ns.view_of(), args.reps)
         let r_vs_ff = format_speedup_opt(r_med, ff_med)
         summary.push(" | ${format_side_summary("rust", rr, args.reps, input_bytes, r_vs_ff)}")
-        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, rr.last_quality, r_vs_ff))
+        let r_status = side_table_status(rr, "unsupported", rust_parity_err)
+        rows.push_str(format_state_table_row(name, "Rust", r_med, rr.samples_ns.view_of(), input_bytes, max_u64_opt(rr.rss_kib.view_of()), rr.last_bytes, rr.last_quality, r_vs_ff, r_status))
     }
 
     match ff_res_opt {
         .Some(fr) => {
             summary.push(" | ${format_side_summary("ffmpeg", fr, args.reps, input_bytes, "1.00x")}")
-            rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, fr.samples_ns.view_of(), input_bytes, max_u64_opt(fr.rss_kib.view_of()), fr.last_bytes, fr.last_quality, "1.00x"))
+            let ff_status = side_table_status(fr, "unsupported", .None)
+            rows.push_str(format_state_table_row(name, "ffmpeg", ff_med, fr.samples_ns.view_of(), input_bytes, max_u64_opt(fr.rss_kib.view_of()), fr.last_bytes, fr.last_quality, "1.00x", ff_status))
         },
         .None => summary.push(" | ffmpeg=unavailable"),
     }

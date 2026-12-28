@@ -81,6 +81,18 @@ pub fn format_batch_img_name(index: u32, ext: str) -> str {
     }
 }
 
+/// Return true if `name` is one of the 20 expected batch PNG fixtures (`img_01.png` .. `img_20.png`).
+pub fn is_expected_batch_png_name(name: str) -> bool {
+    let idx: u32 = 1
+    while (idx <= BATCH_PNG_COUNT) {
+        if name == format_batch_img_name(idx, "png") {
+            return true
+        }
+        idx += 1
+    }
+    false
+}
+
 /// Default ordered Phase 1 benchmark suite.
 pub fn all_cases() -> Vec<Case> {
     [
@@ -175,7 +187,7 @@ pub fn top_help() -> str {
 
 /// Dedicated help text for `fastconv-bench run`.
 pub fn run_help() -> str {
-    "Usage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n\nOptions:\n  --fastconv-bin <path>   Path to built fastconv-bl binary (required)\n  --rust-bin <path>       Optional path to Rust fastconv binary for 3-way comparison\n  --fixtures <dir>        Directory containing sample.png, sample.jpg, sample_256.png,\n                          sample.wav, and batch_png/img_01..20.png (required)\n  --work-dir <dir>        Scratch directory parent (default: /tmp)\n  --build-flags <str>     Optional build flags label recorded in STATE.md header\n  --reps <1..20>          Timed repetitions per case after 1 untimed warmup (default: 3)\n  --cases <csv>           Subset of cases to run\n  -h, --help              Show this help message\n\nCases:\n  png-to-bmp, bmp-to-png, png-to-jpg-q80, png-to-jpg-q90, jpg-to-png,\n  png-to-qoi, png-to-pnm, png-to-ico, wav-to-wav, batch-png-to-jpg-q80\n\nFairness & Measurement:\n  - 1 untimed warmup precedes timed repetitions for each side.\n  - Peak RSS is sampled in pure Blood from /proc/<pid>/status (VmHWM) every 1 ms.\n  - png-to-jpg-q80 compares 4:2:0 vs ffmpeg -c:v mjpeg -pix_fmt yuvj420p.\n  - png-to-jpg-q90 compares 4:4:4 vs ffmpeg -c:v mjpeg -pix_fmt yuvj444p -q:v 2\n    (fastconv-bl Q90 defaults to 4:4:4 until --chroma lands in PR 6).\n  - png-to-ico uses sample_256.png (256x256) vs ffmpeg -f ico -c:v png -pix_fmt rgba.\n  - batch-png-to-jpg-q80 reports unsupported cleanly if a binary lacks dir batch mode.\n  - Lossy encodes fail parity if output size diverges > 1.5x or PSNR diverges > 2.0 dB.\n  - Outputs raw per-run ms, median ms, decimal MB/s, Peak RSS (MiB), output bytes,\n    quality/PSNR, and a STATE.md-ready Markdown table.\n\nValidation:\n  Every repetition removes the target first, then checks fastconv.probe,\n  ffmpeg -v error -xerror -f null -, and decoded RGB24/RGBA/s16le exactness or PSNR.\n"
+    "Usage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n\nOptions:\n  --fastconv-bin <path>   Path to built fastconv-bl binary (required)\n  --rust-bin <path>       Optional path to Rust fastconv binary for 3-way comparison\n  --fixtures <dir>        Directory containing sample.png, sample.jpg, sample_256.png,\n                          sample.wav, and batch_png/img_01..20.png (required)\n  --work-dir <dir>        Scratch directory parent (default: /tmp)\n  --build-flags <str>     Optional build flags label recorded in STATE.md header\n  --reps <1..20>          Timed repetitions per case after 1 untimed warmup (default: 3)\n  --cases <csv>           Subset of cases to run\n  -h, --help              Show this help message\n\nCases:\n  png-to-bmp, bmp-to-png, png-to-jpg-q80, png-to-jpg-q90, jpg-to-png,\n  png-to-qoi, png-to-pnm, png-to-ico, wav-to-wav, batch-png-to-jpg-q80\n\nFairness & Measurement:\n  - 1 untimed warmup precedes timed repetitions for each side.\n  - Peak RSS is sampled in pure Blood from /proc/<pid>/status (VmHWM) every 1 ms.\n  - png-to-jpg-q80 compares 4:2:0 vs ffmpeg -c:v mjpeg -pix_fmt yuvj420p.\n  - png-to-jpg-q90 compares 4:4:4 vs ffmpeg -c:v mjpeg -pix_fmt yuvj444p -q:v 2\n    (fastconv-bl Q90 defaults to 4:4:4 until --chroma lands in PR 6).\n  - png-to-ico uses sample_256.png (256x256) vs ffmpeg -f ico -c:v png -pix_fmt rgba.\n  - batch-png-to-jpg-q80 reports unsupported cleanly if a binary lacks dir batch mode;\n    rejects extra input entries, probes/decodes all 20 outputs, and samples PSNR on img_01/10/20.\n  - Lossy encodes fail parity on every timed rep if output size diverges > 1.5x,\n    PSNR diverges > 2.0 dB, or exactly one side decodes exact while the other is lossy.\n  - Outputs raw per-run ms, median ms, decimal MB/s, Peak RSS (MiB), output bytes,\n    quality/PSNR, and a STATE.md-ready Markdown table with Status.\n\nValidation:\n  Every repetition removes the target first, then checks fastconv.probe,\n  ffmpeg -v error -xerror -f null -, and decoded RGB24/RGBA/s16le exactness or PSNR.\n"
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -711,7 +723,8 @@ pub fn format_quality_from_sse(sum_sq: u64, count: u64, is_lossless: bool) -> st
 }
 
 /// Check lossy output parity against `ffmpeg` (`AGENTS.md` #9):
-/// fails if output size diverges `> 1.5x` or (when both PSNRs are finite) PSNR diverges `> 2.0 dB`.
+/// fails if output size diverges `> 1.5x`, finite PSNRs diverge `> 2.0 dB`,
+/// or exactly one side is exact (infinite PSNR) while the other has finite PSNR.
 pub fn check_lossy_parity(
     subject_label: str,
     subject_bytes: u64,
@@ -735,14 +748,58 @@ pub fn check_lossy_parity(
                 return .Some("$subject_label vs ffmpeg PSNR delta ${format_fixed_2(delta)} dB exceeds 2.00 dB (${format_fixed_2(pa)} vs ${format_fixed_2(pb)} dB)")
             }
         },
-        _ => (),
+        (.None, .Some(pb)) => {
+            return .Some("$subject_label vs ffmpeg PSNR mismatch (exact vs ${format_fixed_2(pb)} dB)")
+        },
+        (.Some(pa), .None) => {
+            return .Some("$subject_label vs ffmpeg PSNR mismatch (${format_fixed_2(pa)} dB vs exact)")
+        },
+        (.None, .None) => (),
     }
     .None
 }
 
+/// Check lossy output parity across every timed repetition.
+pub fn check_lossy_parity_all(
+    subject_label: str,
+    subject_bytes: [u64],
+    subject_psnr: [Option<f64>],
+    ref_bytes: [u64],
+    ref_psnr: [Option<f64>],
+) -> Option<str> {
+    let n = subject_bytes.len()
+    if subject_psnr.len() != n || ref_bytes.len() != n || ref_psnr.len() != n {
+        return .Some("$subject_label vs ffmpeg parity: repetition count mismatch ($n vs ${ref_bytes.len()})")
+    }
+    let i: u64 = 0
+    while (i < n) {
+        if check_lossy_parity(subject_label, subject_bytes[i], subject_psnr[i], ref_bytes[i], ref_psnr[i]) is .Some(msg) {
+            return .Some("rep ${i + 1}: $msg")
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Replace characters that would break Markdown table formatting (`|`, `\r`, `\n`).
+pub fn sanitize_table_cell(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b == '|' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Format a `STATE.md`-ready Markdown table header.
 pub fn state_table_header() -> str {
-    "| Case | Side | Median ms | Raw ms | MB/s | Peak RSS | Output B | Quality | vs ffmpeg |\n| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |\n"
+    "| Case | Side | Median ms | Raw ms | MB/s | Peak RSS | Output B | Quality | vs ffmpeg | Status |\n| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |\n"
 }
 
 /// Format a single `STATE.md`-ready Markdown table row.
@@ -756,12 +813,14 @@ pub fn format_state_table_row(
     output_bytes: u64,
     quality: str,
     vs_ffmpeg: str,
+    status: str,
 ) -> str {
     let med = format_ms_opt(median_ns)
     let raw = format_raw_ms_list(raw_ns)
     let mbps = format_throughput_mbps_opt(input_bytes, median_ns)
     let rss = format_rss_mib_opt(peak_rss_kib)
-    "| `$case_name` | $side_name | $med | $raw | $mbps | $rss | $output_bytes | $quality | $vs_ffmpeg |\n"
+    let safe_status = sanitize_table_cell(status)
+    "| `$case_name` | $side_name | $med | $raw | $mbps | $rss | $output_bytes | $quality | $vs_ffmpeg | $safe_status |\n"
 }
 
 /// Accumulate squared differences between two equal-length byte slices.
