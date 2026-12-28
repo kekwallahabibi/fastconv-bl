@@ -4,6 +4,8 @@ Package {
     entry: "fastconv.cli.main"
     caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Scheduler]
     deps: [
-        Dep { name: "fastconv.domain", caps: [] }
+        Dep { name: "fastconv.domain", caps: [] },
+        Dep { name: "fastconv.probe", caps: [.Fs, .Env] },
+        Dep { name: "fastconv.pipeline", caps: [.Fs, .Scheduler] }
     ]
 }

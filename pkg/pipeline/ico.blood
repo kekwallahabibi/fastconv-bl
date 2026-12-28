@@ -32,8 +32,9 @@ pub fn decode_ico_into(
         err => {
             let msg = std.text.show(err)
             if msg.contains("memory budget") {
+                let req = if pb.limit() < std.u64.MAX { pb.limit() + 1 } else { pb.limit() }
                 fail .BudgetExceeded {
-                    required_bytes: pb.live() + 1,
+                    required_bytes: req,
                     limit_bytes: pb.limit(),
                     context: "ico directory '$path'",
                 }

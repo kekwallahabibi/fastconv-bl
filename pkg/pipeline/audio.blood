@@ -62,39 +62,6 @@ priv fn read_u64_le_bytes(data: [u8], off: u64) -> u64 {
     read_u32_le_bytes(data, off) | (read_u32_le_bytes(data, off + 4) << 32)
 }
 
-/// Resolve an RF64 `0xFFFFFFFF` chunk size sentinel from the `ds64` override table
-/// starting at `ds64_body_off` (zero allocations).
-priv fn lookup_ds64_override(
-    data: [u8],
-    ds64_body_off: u64,
-    ds64_body_len: u64,
-    c0: u8,
-    c1: u8,
-    c2: u8,
-    c3: u8,
-) -> Option<u64> {
-    if ds64_body_len < 28 || ds64_body_off + 28 > data.len() {
-        return .None
-    }
-    let table_len = read_u32_le_bytes(data, ds64_body_off + 24)
-    let avail = ds64_body_len - 28
-    if table_len > avail / 12 {
-        return .None
-    }
-    let i: u64 = 0
-    while (i < table_len) {
-        let entry_off = ds64_body_off + 28 + i * 12
-        if entry_off + 12 > data.len() {
-            return .None
-        }
-        if tag4_eq_bytes(data, entry_off, c0, c1, c2, c3) {
-            return .Some(read_u64_le_bytes(data, entry_off + 4))
-        }
-        i += 1
-    }
-    .None
-}
-
 /// Reject WAV streams containing metadata/tag chunks (before or after `data`) that
 /// the Phase 1 PCM-normalizing writer does not preserve (`R-CODEC-05`).
 priv fn reject_unpreserved_wav_chunks(
@@ -109,9 +76,12 @@ priv fn reject_unpreserved_wav_chunks(
     let pos: u64 = 12
     let end = data.len()
     let chunks_seen: u64 = 0
-    let ds64_body_off: u64 = 0
-    let ds64_body_len: u64 = 0
     let has_ds64 = false
+    let ds64_ov_fmt: Option<u64> = .None
+    let ds64_ov_data: Option<u64> = .None
+    let ds64_ov_junk: Option<u64> = .None
+    let ds64_ov_pad: Option<u64> = .None
+    let ds64_ov_fact: Option<u64> = .None
     while (pos + 8 <= end) {
         if (chunks_seen & 4095) == 0 {
             check_cancelled(cancel)?
@@ -123,25 +93,6 @@ priv fn reject_unpreserved_wav_chunks(
         let is_junk = tag4_eq_bytes(data, pos, 'J', 'U', 'N', 'K')
         let is_pad = tag4_eq_bytes(data, pos, 'P', 'A', 'D', ' ')
         let is_fact = tag4_eq_bytes(data, pos, 'f', 'a', 'c', 't')
-        let raw_size = read_u32_le_bytes(data, pos + 4)
-        let chunk_size = if is_data && info.container == .Rf64 && pos + 8 == info.data_offset {
-            info.data_len
-        } else if info.container == .Rf64 && raw_size == 0xFFFF_FFFFu64 {
-            if !has_ds64 {
-                fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 chunk")
-            }
-            match lookup_ds64_override(data, ds64_body_off, ds64_body_len, data[pos], data[pos + 1], data[pos + 2], data[pos + 3]) {
-                .Some(ov) => ov,
-                .None => fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 override"),
-            }
-        } else {
-            raw_size
-        }
-        if is_ds64 && info.container == .Rf64 && !has_ds64 {
-            ds64_body_off = pos + 8
-            ds64_body_len = chunk_size
-            has_ds64 = true
-        }
         if !is_fmt && !is_ds64 && !is_data && !is_junk && !is_pad && !is_fact {
             let t0 = data[pos]
             let t1 = data[pos + 1]
@@ -153,9 +104,65 @@ priv fn reject_unpreserved_wav_chunks(
                 reason: "WAV '$source_path' contains metadata chunk '$tag_label' which CPU pipeline cannot preserve",
             }
         }
+        let raw_size = read_u32_le_bytes(data, pos + 4)
+        let chunk_size = if is_data && info.container == .Rf64 && pos + 8 == info.data_offset {
+            info.data_len
+        } else if info.container == .Rf64 && raw_size == 0xFFFF_FFFFu64 {
+            if !has_ds64 {
+                fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 chunk")
+            }
+            let ov_opt: Option<u64> = if is_fmt {
+                ds64_ov_fmt
+            } else if is_data {
+                ds64_ov_data
+            } else if is_junk {
+                ds64_ov_junk
+            } else if is_pad {
+                ds64_ov_pad
+            } else if is_fact {
+                ds64_ov_fact
+            } else {
+                .None
+            }
+            match ov_opt {
+                .Some(ov) => ov,
+                .None => fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 override"),
+            }
+        } else {
+            raw_size
+        }
         let body_start = pos + 8
         if chunk_size > end - body_start {
             fail wav_decode_err(source_path, "truncated trailing WAV chunk body")
+        }
+        if is_ds64 && info.container == .Rf64 && !has_ds64 {
+            has_ds64 = true
+            if chunk_size >= 28 && body_start + 28 <= end {
+                let table_len = read_u32_le_bytes(data, body_start + 24)
+                let avail = chunk_size - 28
+                if table_len <= avail / 12 {
+                    let i: u64 = 0
+                    while (i < table_len) {
+                        let entry_off = body_start + 28 + i * 12
+                        if entry_off + 12 > end {
+                            break
+                        }
+                        let entry_size = read_u64_le_bytes(data, entry_off + 4)
+                        if tag4_eq_bytes(data, entry_off, 'f', 'm', 't', ' ') && ds64_ov_fmt.is_none() {
+                            ds64_ov_fmt = .Some(entry_size)
+                        } else if tag4_eq_bytes(data, entry_off, 'd', 'a', 't', 'a') && ds64_ov_data.is_none() {
+                            ds64_ov_data = .Some(entry_size)
+                        } else if tag4_eq_bytes(data, entry_off, 'J', 'U', 'N', 'K') && ds64_ov_junk.is_none() {
+                            ds64_ov_junk = .Some(entry_size)
+                        } else if tag4_eq_bytes(data, entry_off, 'P', 'A', 'D', ' ') && ds64_ov_pad.is_none() {
+                            ds64_ov_pad = .Some(entry_size)
+                        } else if tag4_eq_bytes(data, entry_off, 'f', 'a', 'c', 't') && ds64_ov_fact.is_none() {
+                            ds64_ov_fact = .Some(entry_size)
+                        }
+                        i += 1
+                    }
+                }
+            }
         }
         let padded = match checked_add_u64(chunk_size, chunk_size & 1) {
             .Some(v) => v,

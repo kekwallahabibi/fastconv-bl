@@ -1,0 +1,473 @@
+namespace fastconv.bench
+
+// Pure CLI parsing, case registry, median/PSNR/ratio math, `ffmpeg -encoders`
+// capability parsing, and canonical-host gating for `fastconv-bench`.
+
+pub const DEFAULT_REPS: u32 = 3
+priv const MAX_REPS: u64 = 20
+
+/// Typed error for `fastconv-bench`.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+priv fn bench_err(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+/// Supported Phase 1 head-to-head benchmark cases.
+@derive(Copy, Eq)
+pub enum Case {
+    PngToBmp,
+    BmpToPng,
+    PngToJpgQ90,
+    JpgToPng,
+    PngToQoi,
+    WavToWav,
+}
+
+/// Canonical CLI name for a benchmark case.
+pub fn Case.name(c: Case) -> str {
+    match c {
+        .PngToBmp => "png-to-bmp",
+        .BmpToPng => "bmp-to-png",
+        .PngToJpgQ90 => "png-to-jpg-q90",
+        .JpgToPng => "jpg-to-png",
+        .PngToQoi => "png-to-qoi",
+        .WavToWav => "wav-to-wav",
+    }
+}
+
+/// Whether exact byte-for-byte decoded pixel/PCM equality is expected.
+pub fn Case.is_lossless(c: Case) -> bool {
+    match c {
+        .PngToBmp | .BmpToPng | .PngToQoi | .WavToWav => true,
+        .PngToJpgQ90 | .JpgToPng => false,
+    }
+}
+
+/// Default ordered Phase 1 benchmark suite.
+pub fn all_cases() -> Vec<Case> {
+    [
+        .PngToBmp,
+        .BmpToPng,
+        .PngToJpgQ90,
+        .JpgToPng,
+        .PngToQoi,
+        .WavToWav,
+    ]
+}
+
+/// Parse a single case name into a `BenchCase`.
+pub fn parse_case_name(raw: str) -> Case fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "png-to-bmp" => .PngToBmp,
+        "bmp-to-png" => .BmpToPng,
+        "png-to-jpg-q90" => .PngToJpgQ90,
+        "jpg-to-png" => .JpgToPng,
+        "png-to-qoi" => .PngToQoi,
+        "wav-to-wav" => .WavToWav,
+        other => fail bench_err("unknown benchmark case '$other'"),
+    }
+}
+
+/// Parse a comma-separated list of benchmark case names (preserving order, rejecting duplicates).
+pub fn parse_cases_csv(raw: str) -> Vec<Case> fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail bench_err("--cases must not be empty")
+    }
+    let out: Vec<Case> = []
+    let n = trimmed.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= n) {
+        if i == n || trimmed.byte(i) == ',' {
+            let part = trimmed[start..i].trim()
+            if part.is_empty() {
+                fail bench_err("empty entry in --cases '$raw'")
+            }
+            let c = parse_case_name(part)?
+            for existing in out {
+                if existing == c {
+                    fail bench_err("duplicate benchmark case '${c.name()}'")
+                }
+            }
+            out.push(c)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        fail bench_err("--cases must name at least one case")
+    }
+    out
+}
+
+/// Validated arguments for `fastconv-bench run`.
+@derive(Eq)
+pub struct RunArgs {
+    pub fastconv_bin: str
+    pub fixtures_dir: str
+    pub work_dir: Option<str>
+    pub reps: u32
+    pub cases: Vec<Case>
+}
+
+/// Parsed top-level CLI command for `fastconv-bench`.
+@derive(Eq)
+pub enum Action {
+    HelpTop,
+    HelpRun,
+    Version,
+    Run(RunArgs),
+}
+
+/// Top-level help text.
+pub fn top_help() -> str {
+    "fastconv-bench 0.1.0\n\nUsage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n  fastconv-bench help\n  fastconv-bench version\n\nFair head-to-head Phase 1 benchmark harness comparing fastconv-bl against ffmpeg.\nRun 'fastconv-bench run --help' for options.\n"
+}
+
+/// Dedicated help text for `fastconv-bench run`.
+pub fn run_help() -> str {
+    "Usage:\n  fastconv-bench run --fastconv-bin <path> --fixtures <dir> [options]\n\nOptions:\n  --fastconv-bin <path>   Path to built fastconv-bl binary (required)\n  --fixtures <dir>        Directory containing sample.png, sample.jpg, sample.wav (required)\n  --work-dir <dir>        Scratch directory parent (default: /tmp)\n  --reps <1..20>          Timed repetitions per case (default: 3)\n  --cases <csv>           Subset of cases to run\n  -h, --help              Show this help message\n\nCases:\n  png-to-bmp, bmp-to-png, png-to-jpg-q90, jpg-to-png, png-to-qoi, wav-to-wav\n\nValidation:\n  Every timed repetition removes the target first, then checks fastconv.probe,\n  ffmpeg -v error -xerror -f null -, and decoded RGB24/s16le exactness or PSNR.\n"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parse a strict non-empty ASCII decimal `u64` within `max_val`.
+pub fn parse_strict_u64(raw: str, max_val: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (max_val - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    let idx = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0..idx].clone(), .Some(arg[(idx + 1)..arg.len()].clone()))
+}
+
+priv fn take_flag_value(
+    args: [str],
+    mut idx: u64,
+    flag_name: str,
+    inline_val: Option<str>,
+) -> str fails { Error } {
+    match inline_val {
+        .Some(v) => v.clone(),
+        .None => {
+            if idx + 1 >= args.len() {
+                fail bench_err("missing value for $flag_name")
+            }
+            idx += 1
+            args[idx].clone()
+        },
+    }
+}
+
+/// Parse `run` arguments (after the leading `"run"` token).
+pub fn parse_run_args(args: [str]) -> RunArgs fails { Error } {
+    let bin_opt: Option<str> = .None
+    let fx_opt: Option<str> = .None
+    let work_opt: Option<str> = .None
+    let reps_opt: Option<u32> = .None
+    let cases_opt: Option<Vec<Case>> = .None
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let arg = args[i]
+        if !arg.starts_with("-") {
+            fail bench_err("unexpected positional argument '$arg'")
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        match flag {
+            "--fastconv-bin" => {
+                if bin_opt.is_some() {
+                    fail bench_err("duplicate flag --fastconv-bin")
+                }
+                let v = take_flag_value(args, mut i, "--fastconv-bin", inline_val)?
+                if v.trim().is_empty() {
+                    fail bench_err("--fastconv-bin must not be empty")
+                }
+                bin_opt = .Some(v)
+            },
+            "--fixtures" => {
+                if fx_opt.is_some() {
+                    fail bench_err("duplicate flag --fixtures")
+                }
+                let v = take_flag_value(args, mut i, "--fixtures", inline_val)?
+                if v.trim().is_empty() {
+                    fail bench_err("--fixtures must not be empty")
+                }
+                fx_opt = .Some(v)
+            },
+            "--work-dir" => {
+                if work_opt.is_some() {
+                    fail bench_err("duplicate flag --work-dir")
+                }
+                let v = take_flag_value(args, mut i, "--work-dir", inline_val)?
+                if v.trim().is_empty() {
+                    fail bench_err("--work-dir must not be empty")
+                }
+                work_opt = .Some(v)
+            },
+            "--reps" => {
+                if reps_opt.is_some() {
+                    fail bench_err("duplicate flag --reps")
+                }
+                let v = take_flag_value(args, mut i, "--reps", inline_val)?
+                let .Some(r) = parse_strict_u64(v, MAX_REPS) else {
+                    fail bench_err("invalid --reps '$v' (expected integer in 1..=$MAX_REPS)")
+                }
+                if r == 0 {
+                    fail bench_err("invalid --reps '$v' (expected integer in 1..=$MAX_REPS)")
+                }
+                reps_opt = .Some(r.to_u32())
+            },
+            "--cases" => {
+                if cases_opt.is_some() {
+                    fail bench_err("duplicate flag --cases")
+                }
+                let v = take_flag_value(args, mut i, "--cases", inline_val)?
+                cases_opt = .Some(parse_cases_csv(v)?)
+            },
+            _ => fail bench_err("unknown option '$flag'"),
+        }
+        i += 1
+    }
+
+    let .Some(fastconv_bin) = bin_opt else {
+        fail bench_err("run requires --fastconv-bin <path>")
+    }
+    let .Some(fixtures_dir) = fx_opt else {
+        fail bench_err("run requires --fixtures <dir>")
+    }
+    RunArgs {
+        fastconv_bin: fastconv_bin,
+        fixtures_dir: fixtures_dir,
+        work_dir: work_opt,
+        reps: reps_opt ?? DEFAULT_REPS,
+        cases: cases_opt ?? all_cases(),
+    }
+}
+
+/// Parse top-level argv (`std.os.args()[0]` is the first user argument).
+pub fn parse_cli(args: [str]) -> Action fails { Error } {
+    if args.len() == 0 {
+        return .HelpTop
+    }
+    match args[0] {
+        "-h" | "--help" | "help" => {
+            if args.len() == 1 {
+                return .HelpTop
+            }
+            if args.len() == 2 && args[1] == "run" {
+                return .HelpRun
+            }
+            fail bench_err("unexpected argument '${args[1]}'")
+        },
+        "-V" | "--version" | "version" => {
+            if args.len() != 1 {
+                fail bench_err("unexpected argument '${args[1]}'")
+            }
+            .Version
+        },
+        "run" => {
+            if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+                return .HelpRun
+            }
+            .Run(parse_run_args(args[1..args.len()])?)
+        },
+        other => fail bench_err("unknown command '$other' (run 'fastconv-bench --help' for usage)"),
+    }
+}
+
+/// Return true if `ffmpeg -encoders` output lists a video encoder matching `encoder_name`
+/// with a `V.....`-class flag prefix (ignores audio/subtitle rows and legend lines).
+pub fn ffmpeg_has_video_encoder(encoders_stdout: str, encoder_name: str) -> bool {
+    if encoder_name.is_empty() {
+        return false
+    }
+    for raw_line in encoders_stdout.lines() {
+        let line = raw_line.trim()
+        // Expected shape: "V..... <name> <description>" (6 flag chars, starting with 'V').
+        if line.len() < 8 || line.byte(0) != 'V' {
+            continue
+        }
+        let flag_ok = true
+        let f: u64 = 1
+        while (f < 6) {
+            let ch = line.byte(f)
+            if ch != '.' && (ch < 'A' || ch > 'Z') {
+                flag_ok = false
+                break
+            }
+            f += 1
+        }
+        if !flag_ok || (line.byte(6) != ' ' && line.byte(6) != '\t') {
+            continue
+        }
+        let i: u64 = 6
+        while (i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t')) {
+            i += 1
+        }
+        let start = i
+        while (i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t') {
+            i += 1
+        }
+        if i > start && line[start..i] == encoder_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true ONLY for canonical benchmark placement (`SCHWARZBAER2` + `ffmpeg n9.1`).
+pub fn is_canonical_host(hostname: str, ffmpeg_version_line: str) -> bool {
+    hostname.trim() == "SCHWARZBAER2" && ffmpeg_version_line.contains("n9.1")
+}
+
+/// Compute the median of a complete sample slice in nanoseconds (`.None` if empty).
+pub fn median_u64(samples: [u64]) -> Option<u64> {
+    let n = samples.len()
+    if n == 0 {
+        return .None
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for s in samples {
+        sorted.push(s)
+    }
+    sorted.sort()
+    let mid = n / 2
+    if (n & 1) == 1 {
+        .Some(sorted[mid])
+    } else {
+        let a = sorted[mid - 1]
+        let b = sorted[mid]
+        // Overflow-safe average of two u64 values.
+        .Some((a / 2) + (b / 2) + (((a & 1) + (b & 1)) / 2))
+    }
+}
+
+/// Return median only when all `expected_reps` completed.
+pub fn complete_median_u64(samples: [u64], expected_reps: u32) -> Option<u64> {
+    if expected_reps == 0 || samples.len() != expected_reps.to_u64() {
+        return .None
+    }
+    median_u64(samples)
+}
+
+/// Format a non-negative `f64` with fixed 2 decimal places (returns `"n/a"` if non-finite).
+pub fn format_fixed_2(val: f64) -> str {
+    if !std.f64.is_finite(val) || val < 0.0 {
+        return "n/a"
+    }
+    let scaled = std.f64.round_ties_even(val * 100.0)
+    if !std.f64.is_finite(scaled) || scaled < 0.0 || scaled > 9_000_000_000_000_000.0 {
+        return "n/a"
+    }
+    let hundredths = scaled.to_u64()
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+/// Format nanoseconds as milliseconds with 2 decimal places (`"n/a"` if `.None`).
+pub fn format_ms_opt(ns_opt: Option<u64>) -> str {
+    match ns_opt {
+        .Some(ns) => {
+            let ms = ns.to_f64() / 1_000_000.0
+            "${format_fixed_2(ms)} ms"
+        },
+        .None => "n/a",
+    }
+}
+
+/// Format speedup ratio (`opponent / blood`) with 2 decimal places (`"n/a"` if incomplete or zero).
+pub fn format_speedup_opt(blood_ns: Option<u64>, ffmpeg_ns: Option<u64>) -> str {
+    match (blood_ns, ffmpeg_ns) {
+        (.Some(b), .Some(f)) => {
+            if b == 0 || f == 0 {
+                return "n/a"
+            }
+            let ratio = f.to_f64() / b.to_f64()
+            "${format_fixed_2(ratio)}x"
+        },
+        _ => "n/a",
+    }
+}
+
+/// Compute PSNR from accumulated squared error `sum_sq` over `count` 8-bit samples.
+/// - For lossless mode (`is_lossless == true`): returns `"exact"` if `sum_sq == 0`, else `"mismatch"`.
+/// - For lossy mode (`is_lossless == false`): returns `"exact"` if `sum_sq == 0`, else `"<dB> dB"`.
+pub fn format_quality_from_sse(sum_sq: u64, count: u64, is_lossless: bool) -> str {
+    if count == 0 {
+        return "n/a"
+    }
+    if sum_sq == 0 {
+        return "exact"
+    }
+    if is_lossless {
+        return "mismatch"
+    }
+    let mse = sum_sq.to_f64() / count.to_f64()
+    if !std.f64.is_finite(mse) || mse <= 0.0 {
+        return "n/a"
+    }
+    let psnr = 10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    if !std.f64.is_finite(psnr) || psnr < 0.0 {
+        return "n/a"
+    }
+    "${format_fixed_2(psnr)} dB"
+}
+
+/// Accumulate squared differences between two equal-length byte slices.
+pub fn accumulate_sse_bytes(a: [u8], b: [u8]) -> u64 fails { Error } {
+    if a.len() != b.len() {
+        fail bench_err("raw decoded byte length mismatch (${a.len()} != ${b.len()})")
+    }
+    let sse: u64 = 0
+    let i: u64 = 0
+    while (i < a.len()) {
+        let av = a[i].to_i64()
+        let bv = b[i].to_i64()
+        let diff = av - bv
+        sse += (diff * diff).to_u64()
+        i += 1
+    }
+    sse
+}
