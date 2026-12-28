@@ -285,13 +285,22 @@ pub fn parse_generate_args(args: [str]) -> GenerateArgs fails { Error } {
     let _dims = fastconv.domain.Dimensions.from_wh(width, height) catch {
         _ => fail fx_err("dimensions ${width}x${height} must be in 1..=65535"),
     }
+    let duration_sec = duration_opt ?? DEFAULT_DURATION_SEC
+    let sample_rate = rate_opt ?? DEFAULT_SAMPLE_RATE
+    let only = only_opt ?? .All
+    if only == .All || only == .Wav {
+        let wav_bytes = sample_rate.to_u64() * duration_sec.to_u64() * 4u64
+        if wav_bytes > 512u64 * 1024u64 * 1024u64 {
+            fail fx_err("WAV fixture (${sample_rate}Hz x ${duration_sec}s stereo 16-bit) exceeds 512 MiB cap")
+        }
+    }
     GenerateArgs {
         out_dir: dir,
         width: width,
         height: height,
-        duration_sec: duration_opt ?? DEFAULT_DURATION_SEC,
-        sample_rate: rate_opt ?? DEFAULT_SAMPLE_RATE,
-        only: only_opt ?? .All,
+        duration_sec: duration_sec,
+        sample_rate: sample_rate,
+        only: only,
     }
 }
 

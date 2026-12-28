@@ -51,7 +51,7 @@ pub enum Action {
 
 /// Top-level usage text listing only implemented Phase 1 commands and formats.
 pub fn top_help() -> str {
-    "fastconv-bl 0.1.0\n\nUsage:\n  fastconv-bl probe <input>\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl help\n  fastconv-bl version\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pnm (pbm, pgm, ppm, pam), ico\n  Audio:  wav\n\nRun 'fastconv-bl <command> --help' for command-specific options.\n"
+    "fastconv-bl 0.1.0\n\nUsage:\n  fastconv-bl probe <input>\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl help\n  fastconv-bl version\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam (pnm input only), ico\n  Audio:  wav\n\nRun 'fastconv-bl <command> --help' for command-specific options.\n"
 }
 
 /// Dedicated help text for `fastconv-bl probe`.
@@ -61,7 +61,7 @@ pub fn probe_help() -> str {
 
 /// Dedicated help text for `fastconv-bl convert`.
 pub fn convert_help() -> str {
-    "Usage:\n  fastconv-bl convert <input> <output> [options]\n\nConvert between supported Phase 1 image formats or normalize WAV audio.\n\nOptions:\n  --to <fmt>            Override target format (otherwise inferred from output basename)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pnm, ico)\n  --threads <1..256>    Override worker thread count (defaults to host / BLOOD_THREADS)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  -h, --help            Show this help message\n\nOverwrite policy:\n  Refuses to overwrite an existing output file, symlink, or hardlink.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pnm (pbm, pgm, ppm, pam), ico\n  Audio:  wav\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
+    "Usage:\n  fastconv-bl convert <input> <output> [options]\n\nConvert between supported Phase 1 image formats or normalize WAV audio.\n\nOptions:\n  --to <fmt>            Override target format (otherwise inferred from output basename)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (defaults to host / BLOOD_THREADS)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  -h, --help            Show this help message\n\nOverwrite policy:\n  Refuses to overwrite an existing output file, symlink, or hardlink.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
 }
 
 /// Lowercase ASCII characters in `s` without affecting non-ASCII bytes.
@@ -337,7 +337,11 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     }
     let target_format = parse_phase1_target_format(target_token)?
     let pnm_subtype: fastconv.pipeline.PnmSubtype = if target_format == .Image(.Pnm) {
-        parse_pnm_subtype(target_token)
+        let sub = parse_pnm_subtype(target_token)
+        if sub == .Auto {
+            fail cli_err("generic 'pnm' target is ambiguous; specify one of: pbm, pgm, ppm, pam")
+        }
+        sub
     } else {
         .Auto
     }

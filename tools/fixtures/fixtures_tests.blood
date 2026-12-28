@@ -55,6 +55,7 @@ test "fixtures generate args defaults and validation" {
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--duration-sec", "0"])? }) is .Err(_)
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--sample-rate", "1000"])? }) is .Err(_)
     assert (try { parse_generate_args(["--out", "/tmp/fx", "--only", "flac"])? }) is .Err(_)
+    assert (try { parse_generate_args(["--out", "/tmp/fx", "--sample-rate", "192000", "--duration-sec", "1000"])? }) is .Err(_)
     // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
     assert parse_strict_u64("9", 5u64) == .None
     assert parse_strict_u64("5", 5u64) == .Some(5u64)

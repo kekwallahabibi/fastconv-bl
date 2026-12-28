@@ -173,12 +173,14 @@ priv fn decode_to_raw(
     input: str,
     raw_out: str,
     is_audio: bool,
+    preserve_alpha: bool,
 ) -> () needs { std.sys.Fs, std.sys.Process } fails { Error } {
     remove_quiet(raw_out)
     if is_audio {
         let _ = run_cmd("ffmpeg", ["-y", "-v", "error", "-xerror", "-i", input.clone(), "-f", "s16le", "-acodec", "pcm_s16le", raw_out.clone()], CMD_TIMEOUT_NS)?
     } else {
-        let _ = run_cmd("ffmpeg", ["-y", "-v", "error", "-xerror", "-i", input.clone(), "-f", "rawvideo", "-pix_fmt", "rgb24", raw_out.clone()], CMD_TIMEOUT_NS)?
+        let pix_fmt = if preserve_alpha { "rgba" } else { "rgb24" }
+        let _ = run_cmd("ffmpeg", ["-y", "-v", "error", "-xerror", "-i", input.clone(), "-f", "rawvideo", "-pix_fmt", pix_fmt, raw_out.clone()], CMD_TIMEOUT_NS)?
     }
 }
 
@@ -187,6 +189,7 @@ priv fn validate_output_media(
     expected_ref: fastconv.probe.ProbedMedia,
     expected_image_fmt: Option<fastconv.domain.ImageFormat>,
     is_audio: bool,
+    preserve_alpha: bool,
     ref_raw: str,
     tmp_raw: str,
     is_lossless: bool,
@@ -224,7 +227,7 @@ priv fn validate_output_media(
     }
     // External-oracle decodability check.
     let _ = run_cmd("ffmpeg", ["-v", "error", "-xerror", "-i", out_path.clone(), "-f", "null", "-"], CMD_TIMEOUT_NS)?
-    decode_to_raw(out_path, tmp_raw, is_audio)?
+    decode_to_raw(out_path, tmp_raw, is_audio, preserve_alpha)?
     let quality = if is_audio {
         compare_raw_exact(ref_raw, tmp_raw)?
     } else {
@@ -275,10 +278,10 @@ priv fn print_header(
 }
 
 priv struct SideResult {
-    samples_ns: Vec<u64>
-    last_bytes: u64
-    last_quality: str
-    error: Option<str>
+    priv samples_ns: Vec<u64>
+    priv last_bytes: u64
+    priv last_quality: str
+    priv error: Option<str>
 }
 
 priv fn run_one_side(
@@ -288,6 +291,7 @@ priv fn run_one_side(
     expected_ref: fastconv.probe.ProbedMedia,
     expected_image_fmt: Option<fastconv.domain.ImageFormat>,
     is_audio: bool,
+    preserve_alpha: bool,
     ref_raw: str,
     tmp_raw: str,
     is_lossless: bool,
@@ -315,7 +319,7 @@ priv fn run_one_side(
             },
         }
         let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
-        let val_res = try { validate_output_media(out_path, expected_ref, expected_image_fmt, is_audio, ref_raw, tmp_raw, is_lossless)? }
+        let val_res = try { validate_output_media(out_path, expected_ref, expected_image_fmt, is_audio, preserve_alpha, ref_raw, tmp_raw, is_lossless)? }
         remove_quiet(tmp_raw)
         match val_res {
             .Ok((bytes, quality)) => {
@@ -362,6 +366,7 @@ priv fn run_case(
     let name = c.name()
     let is_audio = c == .WavToWav
     let is_lossless = c.is_lossless()
+    let preserve_alpha = is_lossless && !is_audio
 
     let input_path: str = match c {
         .PngToBmp | .PngToJpgQ90 | .PngToQoi => std.path.join(args.fixtures_dir, "sample.png"),
@@ -382,7 +387,7 @@ priv fn run_case(
     }
     let ref_raw = std.path.join(run_dir, "${name}_ref.raw")
     let tmp_raw = std.path.join(run_dir, "${name}_out.raw")
-    decode_to_raw(input_path, ref_raw, is_audio) catch {
+    decode_to_raw(input_path, ref_raw, is_audio, preserve_alpha) catch {
         err => {
             std.sys.Stdio.eprintln("fastconv-bench: [$name] failed decoding reference: ${err.message}")
             remove_quiet(ref_raw)
@@ -411,6 +416,7 @@ priv fn run_case(
         expected_ref,
         expected_image_fmt,
         is_audio,
+        preserve_alpha,
         ref_raw,
         tmp_raw,
         is_lossless,
@@ -435,6 +441,7 @@ priv fn run_case(
                 expected_ref,
                 expected_image_fmt,
                 is_audio,
+                preserve_alpha,
                 ref_raw,
                 tmp_raw,
                 is_lossless,

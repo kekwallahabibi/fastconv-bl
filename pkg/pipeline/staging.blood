@@ -495,13 +495,39 @@ pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fa
         },
         .NoReplace => {
             let lnk = try { std.sys.Fs.link_os(temp_os, target_os)? }
-            match lnk {
-                .Ok(_) => cleanup_temp_quiet(temp_os),
+            let unlink_err: Option<std.sys.IoError> = match lnk {
+                .Ok(_) => match (try { std.sys.Fs.remove_os(temp_os)? }) {
+                    .Ok(_) => .None,
+                    .Err(err) => .Some(err),
+                },
                 .Err(err) => {
                     cleanup_temp_quiet(temp_os)
                     fail map_io_error(target_path, err)
                 },
             }
+            let parent_os = std.path.OsPath.from_str(parent_path)
+            let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+            if unlink_err is .Some(uerr) {
+                let msg = std.sys.IoKind.message(uerr.kind)
+                let detail = match dsync {
+                    .Ok(_) => "published target but failed removing staging hard link: $msg",
+                    .Err(derr) => "published target but failed removing staging hard link ($msg) and syncing parent dir (${std.sys.IoKind.message(derr.kind)})",
+                }
+                fail .PublishedUnsynced {
+                    path: target_path,
+                    kind: uerr.kind,
+                    detail: detail,
+                }
+            }
+            match dsync {
+                .Ok(_) => (),
+                .Err(err) => fail .PublishedUnsynced {
+                    path: target_path,
+                    kind: err.kind,
+                    detail: std.sys.IoKind.message(err.kind),
+                },
+            }
+            return
         },
     }
     let parent_os = std.path.OsPath.from_str(parent_path)

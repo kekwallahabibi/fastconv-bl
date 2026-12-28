@@ -109,6 +109,27 @@ priv fn write_file_exclusive_synced(path: str, data: [u8]) -> () needs { std.sys
 priv fn publish_staged(staged_path: str, final_path: str, out_dir: str) -> () needs { std.sys.Fs } fails { Error } {
     let src_os = std.path.OsPath.from_str(staged_path)
     let dst_os = std.path.OsPath.from_str(final_path)
+    // Preserve existing destination permissions per R-IO-03: refuse replacement when mode differs.
+    let dst_res = try { std.sys.Fs.stat_os(dst_os)? }
+    match dst_res {
+        .Ok(dst_st) => {
+            if dst_st.kind is .File && dst_st.mode != 0u16 {
+                let src_st = std.sys.Fs.stat_os(src_os) catch {
+                    err => fail fx_err("failed stating staged '$staged_path': ${std.sys.IoKind.message(err.kind)}"),
+                }
+                let dst_perms = dst_st.mode & 0o7777u16
+                let src_perms = src_st.mode & 0o7777u16
+                if src_st.mode != 0u16 && src_perms != dst_perms {
+                    fail fx_err("refusing to replace '$final_path': staged permissions differ from existing target")
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail fx_err("failed checking existing '$final_path': ${std.sys.IoKind.message(err.kind)}")
+            }
+        },
+    }
     std.sys.Fs.rename_os(src_os, dst_os) catch {
         err => fail fx_err("failed publishing '$final_path': ${std.sys.IoKind.message(err.kind)}"),
     }

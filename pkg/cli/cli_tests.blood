@@ -111,11 +111,11 @@ test "convert flag parsing supports before/after positionals and equals form" {
         },
         _ => assert false,
     }
-    let b = parse_cli(["convert", "a.bmp", "b.pnm", "--lossless", "--backend=auto", "--threads", "256"])?
+    let b = parse_cli(["convert", "a.bmp", "b.pam", "--lossless", "--backend=auto", "--threads", "256"])?
     match b {
         .Convert(c) => {
             assert c.target_format == .Image(.Pnm)
-            assert c.pnm_subtype == .Auto
+            assert c.pnm_subtype == .Pam
             assert c.lossless
             assert c.quality == .None
             assert c.threads == .Some(256u32)
@@ -123,6 +123,8 @@ test "convert flag parsing supports before/after positionals and equals form" {
         },
         _ => assert false,
     }
+    assert (try { parse_cli(["convert", "a.bmp", "b.pnm"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.bmp", "b.png", "--to", "pnm"])? }) is .Err(_)
     let pgm = parse_cli(["convert", "a.png", "b.pgm"])?
     match pgm {
         .Convert(c) => {
