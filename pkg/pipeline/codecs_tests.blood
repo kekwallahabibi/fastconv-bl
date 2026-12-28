@@ -807,7 +807,44 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         for _ in 0u64..4 { trunc_junk.push_byte(128u8) }
         trunc_junk.push_str("JUNK")
         trunc_junk.push_u32_le(4)
-        assert (try { convert_wav_bytes(trunc_junk.view_of(), .None, tag_budget, .None)? }) is .Err(.DecodeFailed { .. })
+        let tj_res = try { convert_wav_bytes(trunc_junk.view_of(), .None, tag_budget, .None)? }
+        match tj_res {
+            .Err(.DecodeFailed { reason, .. }) => assert reason == "truncated trailing WAV chunk body",
+            _ => assert false,
+        }
+
+        // RF64 ds64 override for JUNK chunk with 0xFFFFFFFF sentinel converts cleanly.
+        let rf_ov = std.bytes.Bytes.new()
+        rf_ov.push_str("RF64")
+        rf_ov.push_u32_le(0xFFFF_FFFFu32)
+        rf_ov.push_str("WAVE")
+        rf_ov.push_str("ds64")
+        rf_ov.push_u32_le(40u32)
+        rf_ov.push_u64_le(98u64)
+        rf_ov.push_u64_le(2u64)
+        rf_ov.push_u64_le(1u64)
+        rf_ov.push_u32_le(1u32)
+        rf_ov.push_str("JUNK")
+        rf_ov.push_u64_le(4u64)
+        rf_ov.push_str("JUNK")
+        rf_ov.push_u32_le(0xFFFF_FFFFu32)
+        let junk4: [u8; 4] = [1, 2, 3, 4]
+        rf_ov.push_bytes(junk4)
+        rf_ov.push_str("fmt ")
+        rf_ov.push_u32_le(16u32)
+        rf_ov.push_u16_le(1u16)
+        rf_ov.push_u16_le(1u16)
+        rf_ov.push_u32_le(8000u32)
+        rf_ov.push_u32_le(16000u32)
+        rf_ov.push_u16_le(2u16)
+        rf_ov.push_u16_le(16u16)
+        rf_ov.push_str("data")
+        rf_ov.push_u32_le(0xFFFF_FFFFu32)
+        let s2: [u8; 2] = [7, 0]
+        rf_ov.push_bytes(s2)
+        let rf_ov_out = convert_wav_bytes(rf_ov.view_of(), .None, tag_budget, .None)?
+        let rf_ov_r = fc.wav.WavReader.from_bytes(rf_ov_out.view_of())?
+        assert rf_ov_r.read_all_i16()? == [7i16]
 
         // WAV extensible speaker mask round-trips unchanged (e.g. 6-ch mask 0x60F).
         let w_hdr = std.bytes.Bytes.new()

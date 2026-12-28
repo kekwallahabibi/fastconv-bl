@@ -111,8 +111,14 @@ pub fn decode_ico_into(
             pb.release(dir_retained)
             let msg = std.text.show(err)
             if msg.contains("memory budget") || msg.contains("configured memory limit") {
+                // Embedded decoder workspace limit doesn't expose exact shortfall; never report required <= limit.
+                let min_over = match checked_add_u64(pb.limit(), 1u64) {
+                    .Some(v) => v,
+                    .None => MAX_SIGNED_LEN,
+                }
+                let reported_req = if req > pb.limit() { req } else { min_over }
                 fail .BudgetExceeded {
-                    required_bytes: req,
+                    required_bytes: reported_req,
                     limit_bytes: pb.limit(),
                     context: "ico entry decode",
                 }
