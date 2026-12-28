@@ -13,6 +13,7 @@ Workspace {
         "pkg/deps/fc-jpeg-dec",
         "pkg/deps/fc-jpeg-enc",
         "pkg/deps/fc-ico",
+        "pkg/deps/fc-resample",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

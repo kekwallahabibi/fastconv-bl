@@ -1,0 +1,781 @@
+namespace fc.resample
+
+priv const FFT_KAISER_BETA: f64 = 9.0
+priv const MAX_RADIX: u64 = 32
+priv const ACC_COMPACT_AFTER: u64 = 16_384
+priv const MAX_DFT_MATRIX_TAPS: u64 = 16_384
+priv const MAX_PLAN_STAGES: u64 = 16
+
+/// Double-precision complex value used by the mixed-radix FFT and WOLA engine.
+@derive(Copy)
+priv struct Cx {
+    re: f64
+    im: f64
+}
+
+priv fn cx_zero() -> Cx {
+    Cx { re: 0.0, im: 0.0 }
+}
+
+priv fn cx_add(a: Cx, b: Cx) -> Cx {
+    Cx { re: a.re + b.re, im: a.im + b.im }
+}
+
+priv fn cx_sub(a: Cx, b: Cx) -> Cx {
+    Cx { re: a.re - b.re, im: a.im - b.im }
+}
+
+priv fn cx_mul(a: Cx, b: Cx) -> Cx {
+    Cx {
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re,
+    }
+}
+
+priv fn resize_cx(mut v: Vec<Cx>, target: u64, fill: Cx) {
+    let cur = v.len()
+    if target <= cur {
+        v.truncate(target)
+        return
+    }
+    let extra = target - cur
+    v.reserve(extra)
+    let k: u64 = 0
+    while (k < extra) {
+        v.push(fill)
+        k += 1
+    }
+}
+
+/// One iterative butterfly stage over blocks of `radix * sub` samples.
+priv struct Stage {
+    radix: u64
+    sub: u64
+    twiddles: Vec<Cx>
+    dft: Vec<Cx>
+}
+
+/// Cached mixed-radix FFT plan with digit-reversal permutation and precomputed twiddles.
+priv struct FftPlan {
+    n: u64
+    inverse: bool
+    perm: Vec<u64>
+    stages: Vec<Stage>
+}
+
+priv fn fft_plan_new(n: u64, inverse: bool) -> FftPlan fails { Error } {
+    if n == 0 {
+        fail .UnsupportedFftLength
+    }
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    let factors = grouped_factors(n)
+    let flen = factors.len()
+    let suffix: Vec<u64> = Vec.filled(flen, 1)
+    if flen > 1 {
+        let s = flen - 1
+        while (s > 0) {
+            s -= 1
+            suffix[s] = std.u64.saturating_mul(suffix[s + 1], factors[s + 1])
+        }
+    }
+    let perm: Vec<u64> = Vec.filled(n, 0)
+    let i: u64 = 0
+    while (i < n) {
+        let tmp = i
+        let rev: u64 = 0
+        let s: u64 = 0
+        while (s < flen) {
+            let f = factors[s]
+            rev = std.u64.saturating_add(rev, std.u64.saturating_mul(tmp % f, suffix[s]))
+            tmp = tmp / f
+            s += 1
+        }
+        perm[i] = rev
+        i += 1
+    }
+    let stages: Vec<Stage> = Vec.with_capacity(flen)
+    let sub: u64 = 1
+    let idx = flen
+    while (idx > 0) {
+        idx -= 1
+        let radix = factors[idx]
+        if radix > MAX_RADIX {
+            fail .UnsupportedFftLength
+        }
+        let block = std.u64.checked_mul(radix, sub) catch {
+            std.Overflow => fail .UnsupportedFftLength,
+        }
+        let twiddles: Vec<Cx> = Vec.with_capacity(block)
+        let block_f = block.to_f64()
+        let r: u64 = 0
+        while (r < radix) {
+            let k1: u64 = 0
+            while (k1 < sub) {
+                let angle = sign * 2.0 * std.f64.PI * (r * k1).to_f64() / block_f
+                let (s_val, c_val) = std.f64.sin_cos(angle)
+                twiddles.push(Cx { re: c_val, im: s_val })
+                k1 += 1
+            }
+            r += 1
+        }
+        let dft: Vec<Cx> = if radix == 2 || radix == 4 {
+            Vec.new()
+        } else {
+            let matrix: Vec<Cx> = Vec.with_capacity(radix * radix)
+            let radix_f = radix.to_f64()
+            let r2: u64 = 0
+            while (r2 < radix) {
+                let k2: u64 = 0
+                while (k2 < radix) {
+                    let angle = sign * 2.0 * std.f64.PI * (r2 * k2).to_f64() / radix_f
+                    let (s_val, c_val) = std.f64.sin_cos(angle)
+                    matrix.push(Cx { re: c_val, im: s_val })
+                    k2 += 1
+                }
+                r2 += 1
+            }
+            matrix
+        }
+        stages.push(Stage {
+            radix: radix,
+            sub: sub,
+            twiddles: twiddles,
+            dft: dft,
+        })
+        sub = block
+    }
+    FftPlan {
+        n: n,
+        inverse: inverse,
+        perm: perm,
+        stages: stages,
+    }
+}
+
+priv fn smallest_prime_factor(n: u64) -> u64 {
+    if n % 2 == 0 {
+        return 2
+    }
+    let d: u64 = 3
+    while (d <= n / d) {
+        if n % d == 0 {
+            return d
+        }
+        d += 2
+    }
+    n
+}
+
+/// Prime factorization of `n` with pairs of 2s grouped to 4 and pairs of 3s grouped to 9.
+priv fn grouped_factors(mut_n: u64) -> Vec<u64> {
+    let n = mut_n
+    let primes: Vec<u64> = []
+    while (n > 1) {
+        let p = smallest_prime_factor(n)
+        primes.push(p)
+        n = n / p
+    }
+    let factors: Vec<u64> = []
+    let i: u64 = 0
+    let plen = primes.len()
+    while (i < plen) {
+        let p = primes[i]
+        if p == 2 || p == 3 {
+            let grouped: u64 = if p == 2 { 4 } else { 9 }
+            let count: u64 = 0
+            while (i < plen && primes[i] == p) {
+                count += 1
+                i += 1
+            }
+            while (count >= 2) {
+                factors.push(grouped)
+                count -= 2
+            }
+            if count == 1 {
+                factors.push(p)
+            }
+        } else {
+            factors.push(p)
+            i += 1
+        }
+    }
+    factors
+}
+
+/// Run a transform using `plan`, writing into reusable buffer `out` with reusable stage scratch.
+priv fn fft_into_with_scratch(
+    input: [Cx],
+    plan: FftPlan,
+    mut out: Vec<Cx>,
+    mut parts: Vec<Cx>,
+    mut vals: Vec<Cx>,
+) {
+    resize_cx(mut out, plan.n, cx_zero())
+    if plan.n == 0 {
+        return
+    }
+    let i: u64 = 0
+    while (i < plan.n) {
+        out[plan.perm[i]] = input[i]
+        i += 1
+    }
+    let out_len = out.len()
+    let si: u64 = 0
+    let slen = plan.stages.len()
+    while (si < slen) {
+        match plan.stages.get_view(si) {
+            .Some(stage) => {
+                let sbuf = out.slice_mut(0, out_len)
+                run_stage(mut sbuf, stage, plan.inverse, mut parts, mut vals)
+            },
+            .None => (),
+        }
+        si += 1
+    }
+    if plan.inverse {
+        let scale = 1.0 / plan.n.to_f64()
+        let j: u64 = 0
+        while (j < plan.n) {
+            let v = out[j]
+            out[j] = Cx { re: v.re * scale, im: v.im * scale }
+            j += 1
+        }
+    }
+}
+
+/// Run a transform using `plan`, writing into reusable buffer `out`.
+priv fn fft_into(input: [Cx], plan: FftPlan, mut out: Vec<Cx>) {
+    let parts: Vec<Cx> = Vec.filled(MAX_RADIX, cx_zero())
+    let vals: Vec<Cx> = Vec.filled(MAX_RADIX, cx_zero())
+    fft_into_with_scratch(input, plan, mut out, mut parts, mut vals)
+}
+
+priv fn run_stage(
+    mut buf_data: [Cx],
+    stage: view Stage,
+    inverse: bool,
+    mut parts: Vec<Cx>,
+    mut vals: Vec<Cx>,
+) {
+    let radix = stage.radix
+    let sub = stage.sub
+    let block = radix * sub
+    let total = buf_data.len()
+    if parts.len() < radix {
+        resize_cx(mut parts, radix, cx_zero())
+    }
+    if vals.len() < radix {
+        resize_cx(mut vals, radix, cx_zero())
+    }
+    let base: u64 = 0
+    while (base < total) {
+        let k1: u64 = 0
+        while (k1 < sub) {
+            let r: u64 = 0
+            while (r < radix) {
+                parts[r] = buf_data[base + r * sub + k1]
+                r += 1
+            }
+            vals[0] = parts[0]
+            let r2: u64 = 1
+            while (r2 < radix) {
+                vals[r2] = cx_mul(parts[r2], stage.twiddles[r2 * sub + k1])
+                r2 += 1
+            }
+            if radix == 2 {
+                buf_data[base + k1] = cx_add(vals[0], vals[1])
+                buf_data[base + k1 + sub] = cx_sub(vals[0], vals[1])
+            } else if radix == 4 {
+                let a0 = vals[0]
+                let a1 = vals[1]
+                let a2 = vals[2]
+                let a3 = vals[3]
+                let d02 = cx_sub(a0, a2)
+                let d13 = cx_sub(a1, a3)
+                let rot = if inverse {
+                    Cx { re: -d13.im, im: d13.re }
+                } else {
+                    Cx { re: d13.im, im: -d13.re }
+                }
+                buf_data[base + k1] = cx_add(cx_add(a0, a1), cx_add(a2, a3))
+                buf_data[base + k1 + sub] = cx_add(d02, rot)
+                buf_data[base + k1 + 2 * sub] = cx_sub(cx_add(a0, a2), cx_add(a1, a3))
+                buf_data[base + k1 + 3 * sub] = cx_sub(d02, rot)
+            } else {
+                let k2: u64 = 0
+                while (k2 < radix) {
+                    let acc = cx_zero()
+                    let r3: u64 = 0
+                    while (r3 < radix) {
+                        acc = cx_add(acc, cx_mul(vals[r3], stage.dft[r3 * radix + k2]))
+                        r3 += 1
+                    }
+                    buf_data[base + k1 + sub * k2] = acc
+                    k2 += 1
+                }
+            }
+            k1 += 1
+        }
+        base += block
+    }
+}
+
+priv fn is_smooth(val_in: u64) -> bool {
+    let value = val_in
+    if value == 0 {
+        return false
+    }
+    let primes: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
+    let i: u64 = 0
+    while (i < primes.len()) {
+        let p = primes[i]
+        while (value % p == 0) {
+            value = value / p
+        }
+        i += 1
+    }
+    value == 1
+}
+
+priv fn gcd(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while (b != 0) {
+        let r = a % b
+        a = b
+        b = r
+    }
+    if a == 0 { 1 } else { a }
+}
+
+priv fn try_candidate(p: u64, q: u64, k: u64) -> Option<(u64, u64)> {
+    let n_len = std.u64.checked_mul(q, k) catch {
+        std.Overflow => return .None,
+    }
+    let m_len = std.u64.checked_mul(p, k) catch {
+        std.Overflow => return .None,
+    }
+    if n_len < 8 || m_len < 8 || n_len > MAX_SEGMENT || m_len > MAX_SEGMENT {
+        return .None
+    }
+    if n_len % 2 != 0 || m_len % 2 != 0 {
+        return .None
+    }
+    if !is_smooth(n_len) || !is_smooth(m_len) {
+        return .None
+    }
+    .Some((n_len, m_len))
+}
+
+/// Select even 31-smooth segment lengths `(N, M)` with `M / N == to / from`.
+priv fn choose_sizes(from: u64, to: u64, chunk_size: u64) -> Option<(u64, u64)> {
+    let g = gcd(from, to)
+    let p = to / g
+    let q = from / g
+    if p == 0 || q == 0 || p > MAX_SEGMENT || q > MAX_SEGMENT {
+        return .None
+    }
+    let twice = std.u64.saturating_mul(chunk_size, 2)
+    let target = std.num.min(std.num.max(twice, 64), 8_192)
+    let ideal = target / q
+    let max_delta = std.num.max(std.u64.saturating_add(ideal, 512), 1_024)
+    let delta: u64 = 0
+    while (true) {
+        let up = std.u64.saturating_add(ideal, delta)
+        if up > 0 {
+            let res_up = try_candidate(p, q, up)
+            if res_up is .Some(_) {
+                return res_up
+            }
+        }
+        let down = std.u64.saturating_sub(ideal, delta)
+        if down > 0 {
+            let res_down = try_candidate(p, q, down)
+            if res_down is .Some(_) {
+                return res_down
+            }
+        }
+        if delta >= max_delta {
+            return .None
+        }
+        delta += 1
+    }
+    .None
+}
+
+/// Overlap-add FFT (WOLA) engine with offset-compacted history and accumulators.
+priv struct WolaEngine {
+    channels: u64
+    n_len: u64
+    m_len: u64
+    hop_in: i64
+    hop_out: i64
+    window_in: Vec<f64>
+    window_out: Vec<f64>
+    plan_fwd: FftPlan
+    plan_inv: FftPlan
+    den_weights: Vec<f64>
+    history: Vec<f32>
+    hist_base: u64
+    hist_start: i64
+    in_pos: i64
+    next_seg: i64
+    emitted_y: i64
+    ready_y: i64
+    acc_start_y: i64
+    acc_base: u64
+    numerator: Vec<Vec<f64>>
+    denominator: Vec<f64>
+    fft_out: Vec<Cx>
+    spectrum_buf: Vec<Cx>
+    resized_buf: Vec<Cx>
+    stage_parts: Vec<Cx>
+    stage_vals: Vec<Cx>
+    peak_bytes: u64
+}
+
+priv fn wola_new(channels: u64, n_len: u64, m_len: u64) -> WolaEngine fails { Error } {
+    let hop_in = u64_to_i64_sat(n_len / 2)
+    let hop_out = u64_to_i64_sat(m_len / 2)
+    let window_in = kaiser_window(n_len, FFT_KAISER_BETA)
+    let window_out = kaiser_window(m_len, FFT_KAISER_BETA)
+    let i0_beta = bessel_i0(FFT_KAISER_BETA)
+    let n_f = n_len.to_f64()
+    let m_f = m_len.to_f64()
+    let half_in = (n_f - 1.0) / 2.0
+    let scale_in = n_f / 2.0
+    let ratio_nm = n_f / m_f
+    let den_weights: Vec<f64> = Vec.with_capacity(m_len)
+    let i: u64 = 0
+    while (i < m_len) {
+        let t = (i.to_f64() * ratio_nm - half_in) / scale_in
+        den_weights.push(window_out[i] * kaiser_at(t, FFT_KAISER_BETA, i0_beta))
+        i += 1
+    }
+    let numerator: Vec<Vec<f64>> = Vec.with_capacity(channels)
+    let c: u64 = 0
+    while (c < channels) {
+        numerator.push(Vec.new())
+        c += 1
+    }
+    let plan_fwd = fft_plan_new(n_len, false)?
+    let plan_inv = fft_plan_new(m_len, true)?
+    WolaEngine {
+        channels: channels,
+        n_len: n_len,
+        m_len: m_len,
+        hop_in: hop_in,
+        hop_out: hop_out,
+        window_in: window_in,
+        window_out: window_out,
+        plan_fwd: plan_fwd,
+        plan_inv: plan_inv,
+        den_weights: den_weights,
+        history: Vec.new(),
+        hist_base: 0,
+        hist_start: 0,
+        in_pos: 0,
+        next_seg: 0,
+        emitted_y: -hop_out,
+        ready_y: -hop_out,
+        acc_start_y: -hop_out,
+        acc_base: 0,
+        numerator: numerator,
+        denominator: Vec.new(),
+        fft_out: Vec.with_capacity(std.num.max(n_len, m_len)),
+        spectrum_buf: Vec.with_capacity(n_len),
+        resized_buf: Vec.with_capacity(m_len),
+        stage_parts: Vec.filled(MAX_RADIX, cx_zero()),
+        stage_vals: Vec.filled(MAX_RADIX, cx_zero()),
+        peak_bytes: wola_peak_bytes(n_len, m_len, channels),
+    }
+}
+
+priv fn wola_tail_input_frames(e: WolaEngine) -> u64 {
+    i64_to_u64(std.i64.saturating_add(std.i64.saturating_mul(e.hop_in, 2), e.hop_out))
+}
+
+priv fn wola_working_set_bytes(e: WolaEngine) -> u64 {
+    e.peak_bytes
+}
+
+priv fn wola_process(
+    mut e: WolaEngine,
+    input: InterleavedOwned,
+    mut output: InterleavedOwned,
+    indexing: Option<Indexing>,
+) -> (u64, u64) fails { Error } {
+    if input.channels() != e.channels || output.channels() != e.channels {
+        fail .ChannelMismatch
+    }
+    let frames = input.frames()
+    let input_offset: u64 = match indexing {
+        .Some(idx) => idx.input_offset,
+        .None => 0,
+    }
+    let output_offset: u64 = match indexing {
+        .Some(idx) => idx.output_offset,
+        .None => 0,
+    }
+    let partial: u64 = match indexing {
+        .Some(idx) => idx.partial_len ?? frames,
+        .None => frames,
+    }
+    append_input_frames(
+        mut e.history,
+        input.as_view(),
+        e.channels,
+        frames,
+        input_offset,
+        partial,
+    )?
+    e.in_pos = std.i64.saturating_add(e.in_pos, u64_to_i64_sat(frames))
+    while (std.i64.saturating_mul(std.i64.saturating_add(e.next_seg, 1), e.hop_in) <= e.in_pos) {
+        let seg = e.next_seg
+        e.generate(seg)
+        e.next_seg = std.i64.saturating_add(e.next_seg, 1)
+    }
+    let capacity = std.u64.saturating_sub(output.frames(), output_offset)
+    let out_data = output.as_mut_slice()
+    let written: u64 = 0
+    while (written < capacity && e.emitted_y < e.ready_y) {
+        let index = i64_to_u64(std.i64.saturating_sub(e.emitted_y, e.acc_start_y))
+        let physical = std.u64.saturating_add(index, e.acc_base)
+        let den: f64 = if physical < e.denominator.len() { e.denominator[physical] } else { 0.0 }
+        let base = (output_offset + written) * e.channels
+        let ch: u64 = 0
+        while (ch < e.channels) {
+            let num: f64 = match e.numerator.get_view(ch) {
+                .Some(acc) => if physical < acc.len() { acc[physical] } else { 0.0 },
+                .None => 0.0,
+            }
+            let value: f64 = if den > 1e-12 { num / den } else { 0.0 }
+            out_data[base + ch] = value.to_f32()
+            ch += 1
+        }
+        e.emitted_y = std.i64.saturating_add(e.emitted_y, 1)
+        written += 1
+    }
+    e.prune_accumulators()
+    e.prune_history()
+    (frames, written)
+}
+
+priv fn WolaEngine.sample_at(e: WolaEngine, pos: i64, channel: u64) -> f64 {
+    if pos < e.hist_start {
+        return 0.0
+    }
+    let frame_delta = i64_to_u64(std.i64.saturating_sub(pos, e.hist_start))
+    let scaled = std.u64.checked_mul(frame_delta, e.channels) catch {
+        std.Overflow => return 0.0,
+    }
+    let with_ch = std.u64.checked_add(scaled, channel) catch {
+        std.Overflow => return 0.0,
+    }
+    let index = std.u64.checked_add(with_ch, e.hist_base) catch {
+        std.Overflow => return 0.0,
+    }
+    if index < e.history.len() { e.history[index].to_f64() } else { 0.0 }
+}
+
+priv fn WolaEngine.extend_accumulators(mut e: WolaEngine, y_end: i64) {
+    let logical_len = std.u64.saturating_sub(e.denominator.len(), e.acc_base)
+    let current_end = std.i64.saturating_add(e.acc_start_y, u64_to_i64_sat(logical_len))
+    if y_end <= current_end {
+        return
+    }
+    let extra = i64_to_u64(std.i64.saturating_sub(y_end, current_end))
+    let den_target = e.denominator.len() + extra
+    resize_f64(mut e.denominator, den_target, 0.0)
+    for acc in mut e.numerator {
+        let acc_target = acc.len() + extra
+        resize_f64(mut acc, acc_target, 0.0)
+    }
+}
+
+priv fn WolaEngine.generate(mut e: WolaEngine, segment: i64) {
+    let centre_in = std.i64.saturating_mul(segment, e.hop_in)
+    let y_start = std.i64.saturating_sub(std.i64.saturating_mul(segment, e.hop_out), e.hop_out)
+    let y_end = std.i64.saturating_add(std.i64.saturating_mul(segment, e.hop_out), e.hop_out)
+    e.extend_accumulators(y_end)
+    let scale = e.m_len.to_f64() / e.n_len.to_f64()
+    let half = std.num.min(e.n_len, e.m_len) / 2
+    let ch: u64 = 0
+    while (ch < e.channels) {
+        e.spectrum_buf.clear()
+        resize_cx(mut e.spectrum_buf, e.n_len, cx_zero())
+        let i: u64 = 0
+        while (i < e.n_len) {
+            let pos = std.i64.saturating_add(
+                std.i64.saturating_sub(centre_in, e.hop_in),
+                u64_to_i64_sat(i),
+            )
+            let sample = e.sample_at(pos, ch)
+            e.spectrum_buf[i] = Cx { re: sample * e.window_in[i], im: 0.0 }
+            i += 1
+        }
+        fft_into_with_scratch(
+            e.spectrum_buf.view_of(),
+            e.plan_fwd,
+            mut e.fft_out,
+            mut e.stage_parts,
+            mut e.stage_vals,
+        )
+        e.resized_buf.clear()
+        resize_cx(mut e.resized_buf, e.m_len, cx_zero())
+        let k: u64 = 0
+        while (k < half) {
+            e.resized_buf[k] = e.fft_out[k]
+            e.resized_buf[e.m_len - half + k] = e.fft_out[e.n_len - half + k]
+            k += 1
+        }
+        if e.m_len > e.n_len && e.n_len % 2 == 0 {
+            let nyquist = e.fft_out[e.n_len / 2]
+            let split = Cx { re: nyquist.re * 0.5, im: nyquist.im * 0.5 }
+            e.resized_buf[e.n_len / 2] = split
+            e.resized_buf[e.m_len - e.n_len / 2] = split
+        } else if e.n_len > e.m_len && e.m_len % 2 == 0 {
+            let folded = cx_add(e.fft_out[e.m_len / 2], e.fft_out[e.n_len - e.m_len / 2])
+            e.resized_buf[e.m_len / 2] = Cx { re: folded.re * 0.5, im: folded.im * 0.5 }
+        }
+        let s: u64 = 0
+        while (s < e.m_len) {
+            let v = e.resized_buf[s]
+            e.resized_buf[s] = Cx { re: v.re * scale, im: v.im * scale }
+            s += 1
+        }
+        fft_into_with_scratch(
+            e.resized_buf.view_of(),
+            e.plan_inv,
+            mut e.fft_out,
+            mut e.stage_parts,
+            mut e.stage_vals,
+        )
+        let num_slot = e.numerator.slice_mut(ch, ch + 1)
+        let m: u64 = 0
+        while (m < e.m_len) {
+            let pos_y = std.i64.saturating_add(y_start, u64_to_i64_sat(m))
+            let index = std.u64.saturating_add(
+                i64_to_u64(std.i64.saturating_sub(pos_y, e.acc_start_y)),
+                e.acc_base,
+            )
+            let value = e.fft_out[m].re * e.window_out[m]
+            if index < num_slot[0].len() {
+                num_slot[0][index] = num_slot[0][index] + value
+            }
+            if ch == 0 && index < e.denominator.len() {
+                e.denominator[index] = e.denominator[index] + e.den_weights[m]
+            }
+            m += 1
+        }
+        ch += 1
+    }
+    if segment >= 1 {
+        let ready = std.i64.saturating_mul(segment, e.hop_out)
+        if ready > e.ready_y {
+            e.ready_y = ready
+        }
+    }
+}
+
+priv fn WolaEngine.prune_accumulators(mut e: WolaEngine) {
+    let drop_n = i64_to_u64(std.i64.saturating_sub(e.emitted_y, e.acc_start_y))
+    if drop_n == 0 {
+        return
+    }
+    e.acc_base = std.u64.saturating_add(e.acc_base, drop_n)
+    e.acc_start_y = e.emitted_y
+    if e.acc_base < ACC_COMPACT_AFTER {
+        return
+    }
+    let count = std.num.min(e.acc_base, e.denominator.len())
+    for acc in e.numerator {
+        count = std.num.min(count, acc.len())
+    }
+    if count == 0 {
+        return
+    }
+    e.denominator.drop_front(count)
+    for acc in mut e.numerator {
+        let n = std.num.min(count, acc.len())
+        acc.drop_front(n)
+    }
+    e.acc_base = std.u64.saturating_sub(e.acc_base, count)
+    if e.denominator.is_empty() {
+        e.acc_base = 0
+    }
+}
+
+priv fn WolaEngine.prune_history(mut e: WolaEngine) {
+    let keep_from = std.i64.saturating_sub(std.i64.saturating_mul(e.next_seg, e.hop_in), e.hop_in)
+    prune_history(mut e.history, mut e.hist_base, mut e.hist_start, e.channels, keep_from)
+}
+
+priv fn plan_peak_bytes(n: u64) -> u64 {
+    let u64_sz = std.mem.size_of<u64>()
+    let cx_sz = std.mem.size_of<Cx>()
+    let stage_sz = std.mem.size_of<Stage>()
+    let perm_b = std.u64.saturating_mul(n, u64_sz)
+    let twid_b = std.u64.saturating_mul(std.u64.saturating_mul(n, 2), cx_sz)
+    let dft_b = std.u64.saturating_mul(MAX_DFT_MATRIX_TAPS, cx_sz)
+    let stages_b = std.u64.saturating_mul(MAX_PLAN_STAGES, stage_sz)
+    std.u64.saturating_add(
+        std.u64.saturating_add(perm_b, twid_b),
+        std.u64.saturating_add(dft_b, stages_b),
+    )
+}
+
+/// Upper bound on peak retained bytes of a `WolaEngine`.
+///
+/// Accounts for interleaved history plus compaction prefix and one hop of
+/// growth before compaction, per-channel numerator accumulators plus the full
+/// `acc_frames`-sized denominator (`acc_frames * (channels + 1) * 8`),
+/// `window_in`/`window_out`/`den_weights`, both FFT plans, and transform scratch.
+priv fn wola_peak_bytes(n_len: u64, m_len: u64, channels: u64) -> u64 {
+    let f32_sz = std.mem.size_of<f32>()
+    let f64_sz = std.mem.size_of<f64>()
+    let cx_sz = std.mem.size_of<Cx>()
+    let vec_sz = std.mem.size_of<Vec<f64>>()
+    let hop_in = n_len / 2
+    let hop_out = m_len / 2
+    let history_frames = std.u64.saturating_add(
+        std.u64.saturating_mul(hop_in, 3),
+        COMPACT_AFTER_ELEMENTS,
+    )
+    let acc_frames = std.u64.saturating_add(
+        std.u64.saturating_mul(hop_out, 5),
+        ACC_COMPACT_AFTER,
+    )
+    // Account for Vec.reserve 2x geometric doubling on retained history and on
+    // numerator/denominator accumulators so peak_bytes strictly bounds live
+    // capacity across all channel counts (including ch=1 and ch=8).
+    let history_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(std.u64.saturating_mul(history_frames, channels), f32_sz),
+        2,
+    )
+    let acc_b = std.u64.saturating_mul(
+        std.u64.saturating_mul(
+            std.u64.saturating_mul(acc_frames, std.u64.saturating_add(channels, 1)),
+            f64_sz,
+        ),
+        2,
+    )
+    let num_hdr_b = std.u64.saturating_mul(channels, vec_sz)
+    let win_b = std.u64.saturating_mul(
+        std.u64.saturating_add(n_len, std.u64.saturating_mul(m_len, 2)),
+        f64_sz,
+    )
+    let plans_b = std.u64.saturating_add(plan_peak_bytes(n_len), plan_peak_bytes(m_len))
+    let scratch_b = std.u64.saturating_add(
+        std.u64.saturating_mul(
+            std.u64.saturating_mul(std.u64.saturating_add(n_len, m_len), 2),
+            cx_sz,
+        ),
+        std.u64.saturating_mul(std.u64.saturating_mul(MAX_RADIX, 2), cx_sz),
+    )
+    let total = std.u64.saturating_add(history_b, acc_b)
+    total = std.u64.saturating_add(total, num_hdr_b)
+    total = std.u64.saturating_add(total, win_b)
+    total = std.u64.saturating_add(total, plans_b)
+    std.u64.saturating_add(total, scratch_b)
+}
