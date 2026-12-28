@@ -2,6 +2,7 @@ Workspace {
     members: [
         "pkg/domain",
         "pkg/probe",
+        "pkg/pipeline",
         "pkg/deps/fc-deflate",
         "pkg/deps/fc-png",
         "pkg/deps/fc-lzw",

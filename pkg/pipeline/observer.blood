@@ -1,0 +1,262 @@
+namespace fastconv.pipeline
+
+// Cooperative cancellation polling and strictly monotonic, cache-padded
+// progress tracking with pre-commit `< 100%` capping (`R-CORE-03`).
+
+/// Event emitted to optional progress recorders.
+@derive(Copy, Eq)
+pub enum ProgressEvent {
+    /// Monotonic progress update; pre-commit updates stay strictly `< 100%`.
+    Progress { completed: u64, total: Option<u64> },
+    /// Terminal event matching exact completion outcome.
+    Finished { ok: bool, cancelled: bool },
+}
+
+/// Terminal state values stored in `ProgressTracker.terminal`.
+priv const TERMINAL_RUNNING: u64 = 0
+priv const TERMINAL_OK: u64 = 1
+priv const TERMINAL_FAILED: u64 = 2
+priv const TERMINAL_CANCELLED: u64 = 3
+
+/// Internal synchronized state for `ProgressTracker` so completed updates and
+/// terminal transitions share one total order on both recording and non-recording trackers.
+priv struct ProgressState {
+    priv completed: u64
+    priv terminal: u64
+    priv recording: bool
+    priv events: Vec<ProgressEvent>
+}
+
+/// Shared, monotonic progress gate synchronized by one mutex-protected state cell
+/// plus a cache-padded atomic mirror for lock-free high-water reads.
+///
+/// The handle is `linear` because it owns `std.Shared` handles; call `share()`
+/// to pass an independent handle to another task and consume every handle with
+/// `close(move p)`.
+pub linear struct ProgressTracker {
+    priv state: std.sync.Shared<std.sync.Mutex<ProgressState>>
+    priv completed_atomic: std.sync.Shared<std.sync.CachePadded<std.sync.Atomic<u64>>>
+    priv terminal_atomic: std.sync.Shared<std.sync.CachePadded<std.sync.Atomic<u64>>>
+    priv total: u64
+}
+
+/// Create a tracker that tracks monotonic progress without retaining event history.
+pub fn ProgressTracker.new(total: u64) -> ProgressTracker {
+    let st = ProgressState {
+        completed: 0u64,
+        terminal: TERMINAL_RUNNING,
+        recording: false,
+        events: [],
+    }
+    ProgressTracker {
+        state: std.sync.Shared.new_mutex(move st),
+        completed_atomic: std.sync.Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(0u64))),
+        terminal_atomic: std.sync.Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(TERMINAL_RUNNING))),
+        total: total,
+    }
+}
+
+/// Create a tracker that also records every accepted `ProgressEvent` for inspection/UI tests.
+pub fn ProgressTracker.recording(total: u64) -> ProgressTracker {
+    let log: Vec<ProgressEvent> = []
+    let st = ProgressState {
+        completed: 0u64,
+        terminal: TERMINAL_RUNNING,
+        recording: true,
+        events: log,
+    }
+    ProgressTracker {
+        state: std.sync.Shared.new_mutex(move st),
+        completed_atomic: std.sync.Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(0u64))),
+        terminal_atomic: std.sync.Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(TERMINAL_RUNNING))),
+        total: total,
+    }
+}
+
+/// Mint an independent handle referring to the same shared progress state.
+pub fn ProgressTracker.share(p: ProgressTracker) -> ProgressTracker {
+    ProgressTracker {
+        state: p.state.share(),
+        completed_atomic: p.completed_atomic.share(),
+        terminal_atomic: p.terminal_atomic.share(),
+        total: p.total,
+    }
+}
+
+/// Release this handle's ownership of the shared progress state.
+pub fn ProgressTracker.close(move p: ProgressTracker) {
+    let ProgressTracker { state, completed_atomic, terminal_atomic, total: _ } = p
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move completed_atomic)
+    std.sync.Shared.release(move terminal_atomic)
+}
+
+/// Overflow-safe cap restricting pre-commit progress to at most 99% of `total`.
+/// For `total <= 2`, returns `0` so rounding can never display 100% before commit.
+pub fn pre_commit_capped(completed: u64, total: u64) -> u64 {
+    if total <= 2 {
+        return 0u64
+    }
+    let cap = (total / 100) * 99 + ((total % 100) * 99) / 100
+    if completed < cap { completed } else { cap }
+}
+
+/// Compute floor integer percent (`0..=99` pre-commit; `100` only when `completed >= total` and committed).
+/// Overflow-free for all `u64` inputs without requiring `u128`.
+pub fn progress_percent_floor(completed: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0u8
+    }
+    if completed >= total {
+        return 100u8
+    }
+    // Exact binary long-multiplication-and-division computing floor((completed * 100) / total).
+    // Invariant: 0 <= r < total and 0 <= out_r < total at every step, so (total - x) never underflows.
+    let q: u64 = 0
+    let r: u64 = completed
+    let out_q: u64 = 0
+    let out_r: u64 = 0
+    let weight: u64 = 100
+    while (weight > 0) {
+        if (weight & 1) == 1 {
+            if r >= total - out_r {
+                out_q += 1
+                out_r = r - (total - out_r)
+            } else {
+                out_r += r
+            }
+            out_q += q
+        }
+        weight = weight >> 1
+        if weight > 0 {
+            q = q + q
+            if r >= total - r {
+                q += 1
+                r = r - (total - r)
+            } else {
+                r = r + r
+            }
+        }
+    }
+    if out_q > 99 { 99u8 } else { out_q.to_u8() }
+}
+
+/// Current monotonic high-water completed count.
+pub fn ProgressTracker.completed(p: ProgressTracker) -> u64 {
+    p.completed_atomic.with { cp => cp.value.load(std.sync.Ordering.Acquire) }
+}
+
+/// Configured total work units (`0` means indeterminate).
+pub fn ProgressTracker.total(p: ProgressTracker) -> u64 {
+    p.total
+}
+
+/// Record a strictly increasing pre-commit progress update (capped at 99% when `total > 0`).
+/// Serialized with terminal transitions on both recording and non-recording trackers.
+pub fn ProgressTracker.report_before_commit(p: ProgressTracker, value: u64) {
+    let fast_done = p.terminal_atomic.with { cp => cp.value.load(std.sync.Ordering.Acquire) }
+    if fast_done != TERMINAL_RUNNING {
+        return
+    }
+    let clamped = if p.total > 0 {
+        pre_commit_capped(value, p.total)
+    } else {
+        value
+    }
+    let total_opt: Option<u64> = if p.total > 0 { .Some(p.total) } else { .None }
+    std.sync.Shared.with_mutex(p.state, |mut st| {
+        if st.terminal == TERMINAL_RUNNING && clamped > st.completed {
+            st.completed = clamped
+            p.completed_atomic.with { cp => cp.value.store(clamped, std.sync.Ordering.Release) }
+            if st.recording {
+                st.events.push(.Progress { completed: clamped, total: total_opt })
+            }
+        }
+    })
+}
+
+priv fn record_terminal(p: ProgressTracker, state: u64, ok: bool, cancelled: bool) {
+    std.sync.Shared.with_mutex(p.state, |mut st| {
+        if st.terminal != TERMINAL_RUNNING {
+            return
+        }
+        st.terminal = state
+        p.terminal_atomic.with { cp => cp.value.store(state, std.sync.Ordering.Release) }
+        if ok && p.total > 0 && p.total > st.completed {
+            st.completed = p.total
+            p.completed_atomic.with { cp => cp.value.store(p.total, std.sync.Ordering.Release) }
+            if st.recording {
+                st.events.push(.Progress { completed: p.total, total: .Some(p.total) })
+            }
+        }
+        if st.recording {
+            st.events.push(.Finished { ok: ok, cancelled: cancelled })
+        }
+    })
+}
+
+/// Publish terminal success AFTER atomic commit succeeds (advances completed to `total`).
+pub fn ProgressTracker.finish_ok(p: ProgressTracker) {
+    record_terminal(p, TERMINAL_OK, true, false)
+}
+
+/// Publish terminal failure (never reports `ok: true`).
+pub fn ProgressTracker.finish_failed(p: ProgressTracker) {
+    record_terminal(p, TERMINAL_FAILED, false, false)
+}
+
+/// Publish terminal cancellation (never reports `ok: true`).
+pub fn ProgressTracker.finish_cancelled(p: ProgressTracker) {
+    record_terminal(p, TERMINAL_CANCELLED, false, true)
+}
+
+/// Returns true if `finish_ok` won the terminal state transition.
+pub fn ProgressTracker.is_succeeded(p: ProgressTracker) -> bool {
+    p.terminal_atomic.with { cp => cp.value.load(std.sync.Ordering.Acquire) == TERMINAL_OK }
+}
+
+/// Returns true if `finish_cancelled` won the terminal state transition.
+pub fn ProgressTracker.is_cancelled_terminal(p: ProgressTracker) -> bool {
+    p.terminal_atomic.with { cp => cp.value.load(std.sync.Ordering.Acquire) == TERMINAL_CANCELLED }
+}
+
+/// Copy recorded events if this tracker was created with `ProgressTracker.recording`.
+pub fn ProgressTracker.snapshot_events(p: ProgressTracker) -> Vec<ProgressEvent> {
+    std.sync.Shared.with_mutex(p.state, |mut st| {
+        if !st.recording {
+            return []
+        }
+        let copy: Vec<ProgressEvent> = Vec.with_capacity(st.events.len())
+        for ev in st.events {
+            copy.push(ev)
+        }
+        copy
+    })
+}
+
+/// Poll an optional cooperative `CancelToken`, failing `.Cancelled` if set.
+pub fn check_cancelled(cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { Error } {
+    if cancel is .Some(tok) {
+        if tok.is_cancelled() {
+            fail .Cancelled
+        }
+    }
+}
+
+/// Report pre-commit progress through an optional tracker.
+pub fn report_pre_commit(progress: Option<view ProgressTracker>, completed: u64) {
+    if progress is .Some(p) {
+        p.report_before_commit(completed)
+    }
+}
+
+/// Report terminal outcome through an optional tracker matching `res`.
+pub fn finish_progress_for_error(progress: Option<view ProgressTracker>, err: Error) {
+    if progress is .Some(p) {
+        if err == .Cancelled {
+            p.finish_cancelled()
+        } else {
+            p.finish_failed()
+        }
+    }
+}

@@ -116,7 +116,16 @@ pub fn WavWriter.new_rf64(spec: WavSpec) -> (WavWriter, Vec<u8>) fails { Error }
 
 /// Create a new WAV writer for `spec` and `container`, returning the writer and initial header bytes.
 pub fn WavWriter.new_with_container(spec: WavSpec, container: ContainerFormat) -> (WavWriter, Vec<u8>) fails { Error } {
-    let (header, data_size_offset) = build_header(spec, container)?
+    WavWriter.new_with_container_and_mask(spec, container, .None)?
+}
+
+/// Create a new WAV writer for `spec`, `container`, and optional `WAVE_FORMAT_EXTENSIBLE` speaker mask.
+pub fn WavWriter.new_with_container_and_mask(
+    spec: WavSpec,
+    container: ContainerFormat,
+    mask: Option<u32>,
+) -> (WavWriter, Vec<u8>) fails { Error } {
+    let (header, data_size_offset) = build_header(spec, container, mask)?
     let header_len = header.len()
     let writer = WavWriter {
         spec: spec,

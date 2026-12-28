@@ -167,6 +167,8 @@ pub struct StreamInfo {
     pub sample_count: u64
     /// Bit alignment of valid sample bits inside the on-disk container.
     pub alignment: SampleAlignment
+    /// Speaker assignment mask from `WAVE_FORMAT_EXTENSIBLE`, or `.None` for plain `fmt `.
+    pub channel_mask: Option<u32>
 }
 
 /// Read a little-endian `u16` from two bytes.
@@ -595,8 +597,22 @@ priv fn channel_mask(channels: u16) -> u32 {
     mask
 }
 
+/// Return true when writing `spec` with optional speaker `mask` requires `WAVE_FORMAT_EXTENSIBLE`.
+pub fn requires_extensible_header(spec: WavSpec, mask: Option<u32>) -> bool {
+    spec.channels > 2 || spec.bits_per_sample > 16 || mask.is_some()
+}
+
+/// Exact initial header length in bytes (44, 68, 80, or 104) for `spec`, `container`, and optional `mask`.
+pub fn header_len_for(spec: WavSpec, container: ContainerFormat, mask: Option<u32>) -> u64 {
+    let extensible = requires_extensible_header(spec, mask)
+    match container {
+        .Riff => if extensible { 68 } else { 44 },
+        .Rf64 => if extensible { 104 } else { 80 },
+    }
+}
+
 /// Build the initial RIFF or RF64 header bytes along with the offset of the `data` size field.
-priv fn build_header(spec: WavSpec, container: ContainerFormat) -> (Vec<u8>, u64) fails { Error } {
+priv fn build_header(spec: WavSpec, container: ContainerFormat, mask: Option<u32>) -> (Vec<u8>, u64) fails { Error } {
     WavSpec.validate(spec)?
     let bytes_per_sample = WavSpec.bytes_per_sample(spec)
     let block_align_u32 = spec.channels.to_u32() * bytes_per_sample.to_u32()
@@ -609,8 +625,8 @@ priv fn build_header(spec: WavSpec, container: ContainerFormat) -> (Vec<u8>, u64
         fail .TooLarge
     }
     let byte_rate = byte_rate_u64.to_u32()
-    // Plain 16-byte PCMWAVEFORMAT is valid only for <= 2 channels and <= 16 bits.
-    let extensible = spec.channels > 2 || spec.bits_per_sample > 16
+    // Plain 16-byte PCMWAVEFORMAT is valid only for <= 2 channels, <= 16 bits, and default mask.
+    let extensible = requires_extensible_header(spec, mask)
     let cap: u64 = match container {
         .Riff => if extensible { 68 } else { 44 },
         .Rf64 => if extensible { 104 } else { 80 },
@@ -646,7 +662,7 @@ priv fn build_header(spec: WavSpec, container: ContainerFormat) -> (Vec<u8>, u64
         header.push_u16_le(bytes_per_sample * 8)
         header.push_u16_le(22)
         header.push_u16_le(spec.bits_per_sample)
-        header.push_u32_le(channel_mask(spec.channels))
+        header.push_u32_le(mask ?? channel_mask(spec.channels))
         push_subformat_guid(mut header, spec.sample_format)
     } else {
         header.push_u32_le(16)

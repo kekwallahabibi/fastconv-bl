@@ -10,6 +10,9 @@ priv struct Ds64Entry {
     size: u64
 }
 
+/// Conservative in-memory byte bound per `Ds64Entry` for caller budget admission.
+pub const MAX_DS64_ENTRY_BYTES: u64 = 32
+
 /// Internal state of the incremental `HeaderParser` state machine.
 @derive(Copy, Eq)
 priv enum ParseState {
@@ -74,6 +77,7 @@ pub struct HeaderParser {
     priv ds64_sample_count: u64
     priv ds64_entries_remaining: u64
     priv ds64_table: Vec<Ds64Entry>
+    priv max_table_bytes: Option<u64>
     priv has_fmt: bool
     priv fmt_channels: u16
     priv fmt_sample_rate: u32
@@ -81,6 +85,7 @@ pub struct HeaderParser {
     priv fmt_bytes_per_sample: u16
     priv fmt_bits: u16
     priv spec: Option<WavSpec>
+    priv channel_mask: Option<u32>
     priv info: Option<StreamInfo>
 }
 
@@ -109,6 +114,7 @@ pub fn HeaderParser.new() -> HeaderParser {
         ds64_sample_count: 0,
         ds64_entries_remaining: 0,
         ds64_table: [],
+        max_table_bytes: .None,
         has_fmt: false,
         fmt_channels: 0,
         fmt_sample_rate: 0,
@@ -116,6 +122,7 @@ pub fn HeaderParser.new() -> HeaderParser {
         fmt_bytes_per_sample: 0,
         fmt_bits: 0,
         spec: .None,
+        channel_mask: .None,
         info: .None,
     }
 }
@@ -124,6 +131,13 @@ pub fn HeaderParser.new() -> HeaderParser {
 pub fn HeaderParser.with_stream_len(stream_len: u64) -> HeaderParser {
     let p = HeaderParser.new()
     p.stream_len = .Some(stream_len)
+    p
+}
+
+/// Create a header parser bounded by a known total stream length and `ds64` table byte budget.
+pub fn HeaderParser.with_stream_len_and_budget(stream_len: u64, max_table_bytes: u64) -> HeaderParser {
+    let p = HeaderParser.with_stream_len(stream_len)
+    p.max_table_bytes = .Some(max_table_bytes)
     p
 }
 
@@ -367,6 +381,7 @@ priv fn process_chunk_header(mut p: HeaderParser) -> Option<StreamInfo> fails { 
             data_offset: p.pos,
             sample_count: resolved_size / frame_bytes,
             alignment: if p.is_extensible { .LeftAligned } else { .RightAligned },
+            channel_mask: p.channel_mask,
         }
         p.info = .Some(info)
         p.state = .Ready
@@ -426,6 +441,12 @@ priv fn process_ds64_fixed(mut p: HeaderParser) -> () fails { Error } {
     p.scratch_len = 0
 
     if table_len > 0 {
+        if p.max_table_bytes is .Some(lim) {
+            if table_len > lim / MAX_DS64_ENTRY_BYTES {
+                p.state = .Failed
+                fail .BufferLimitExceeded
+            }
+        }
         p.ds64_table = Vec.with_capacity<Ds64Entry>(table_len)
         p.ds64_entries_remaining = table_len
         p.state = .Ds64Entry
@@ -586,7 +607,9 @@ priv fn process_fmt_extensible(mut p: HeaderParser) -> () fails { Error } {
             fail err
         },
     }
+    let ch_mask = read_u32_le(s[4], s[5], s[6], s[7])
     p.spec = .Some(spec)
+    p.channel_mask = .Some(ch_mask)
     p.is_extensible = true
     p.has_fmt = true
     p.chunk_remaining -= FMT_EXTENSIBLE_BYTES

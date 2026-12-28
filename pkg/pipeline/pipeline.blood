@@ -1,0 +1,345 @@
+namespace fastconv.pipeline
+
+// Exhaustive `ExecutionPlan` CPU dispatcher (zero wildcards, zero silent CPU
+// fallback on GPU plans) and `std.tasks.par_for_chunks_mut` batch runner with
+// per-worker reusable `CodecScratch` buffers and bounded worker budgets.
+
+/// Execute one validated `ExecutionPlan` from `source_path` to `target_path`
+/// reusing caller-owned `scratch`. Covers all 10 `ExecutionPlan` variants
+/// exhaustively with zero `_ =>` wildcard.
+pub fn execute_plan_with_scratch(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    match plan.as_plan() {
+        .ImageCpu { source, target, compression } => {
+            convert_image_file_with_scratch(
+                source,
+                target,
+                compression,
+                source_path,
+                target_path,
+                budget,
+                cancel,
+                progress,
+                mut scratch,
+                staging_tag,
+            )?
+        },
+        .AudioCpu { codec, target } => {
+            if target != .Wav || codec != .Pcm {
+                let err: Error = .UnsupportedAudioConversion {
+                    reason: "Phase 1 CPU pipeline supports WAV PCM/float only",
+                }
+                finish_progress_for_error(progress, err)
+                fail err
+            }
+            convert_wav_file_with_scratch(
+                source_path,
+                target_path,
+                .None,
+                budget,
+                cancel,
+                progress,
+                mut scratch,
+                staging_tag,
+            )?
+        },
+        .ImageGpuHeic { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "GPU HEIC encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .Remux { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "container remux is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .VideoCpu { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "CPU video encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .VideoGpuZeroCopy { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "GPU zero-copy video encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .AnimationCpu { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "CPU animation encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .FramesCpu { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "CPU frame extraction is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .StackAnimationCpu { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "CPU stack animation encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+        .StackVideo { .. } => {
+            let err: Error = .UnsupportedPlan {
+                reason: "stack video encoding is not implemented in CPU pipeline",
+            }
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+}
+
+/// Execute one validated `ExecutionPlan` from `source_path` to `target_path`.
+pub fn execute_plan(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    execute_plan_with_scratch(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        0u64,
+    )?
+}
+
+/// One validated job submitted to `execute_batch`.
+pub struct BatchJob {
+    pub source_path: str
+    pub target_path: str
+    pub plan: fastconv.domain.ValidatedPlan
+}
+
+/// Per-job outcome returned in input order by `execute_batch`.
+@derive(Eq)
+pub enum BatchOutcome {
+    Pending,
+    Succeeded { bytes_written: u64 },
+    Failed { err: Error },
+}
+
+/// Summary of a completed batch execution with truthful executed worker count.
+pub struct BatchSummary {
+    pub outcomes: Vec<BatchOutcome>
+    pub succeeded: u64
+    pub failed: u64
+    pub cancelled: u64
+    pub effective_workers: u32
+}
+
+/// Derive a per-worker memory budget so concurrent workers share `budget.max_memory_bytes()`.
+pub fn per_worker_budget(
+    budget: fastconv.domain.ResourceBudget,
+    workers: u32,
+) -> fastconv.domain.ResourceBudget fails { fastconv.domain.Error } {
+    if workers <= 1 {
+        return budget
+    }
+    let w = workers.to_u64()
+    let max_mem = budget.max_memory_bytes() / w
+    let clamped_mem = if max_mem == 0 { 1u64 } else { max_mem }
+    let stream_cap = budget.streaming_video_cap_bytes() / w
+    let clamped_stream = if stream_cap == 0 {
+        1u64
+    } else if stream_cap > clamped_mem {
+        clamped_mem
+    } else {
+        stream_cap
+    }
+    fastconv.domain.ResourceBudget.from_limits(clamped_mem, clamped_stream, 1u32)?
+}
+
+/// Execute a batch of validated jobs using `std.tasks.par_for_chunks_mut`.
+///
+/// Splits jobs into at most `budget.max_workers()` contiguous chunks so
+/// `par_for_chunks_mut` never spawns more workers than `budget.max_workers()`,
+/// reusing one `CodecScratch` per worker chunk across all jobs in that chunk.
+/// Reports strictly monotonic pre-commit progress (`< 100%`) and publishes the
+/// terminal event only after all chunks finish.
+pub fn execute_batch(
+    jobs: [BatchJob],
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+) -> BatchSummary needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = jobs.len()
+    let outcomes: Vec<BatchOutcome> = Vec.filled(n, .Pending)
+    if n == 0 {
+        if progress is .Some(p) {
+            p.finish_ok()
+        }
+        return BatchSummary {
+            outcomes: outcomes,
+            succeeded: 0u64,
+            failed: 0u64,
+            cancelled: 0u64,
+            effective_workers: 0u32,
+        }
+    }
+
+    let max_w = budget.max_workers()
+    let avail_w = std.tasks.Tasks.width()
+    let desired_w: u64 = if max_w.to_u64() < n { max_w.to_u64() } else { n }
+    let capped_w_u64: u64 = if avail_w < desired_w { avail_w } else { desired_w }
+    let capped_w: u64 = if capped_w_u64 == 0 { 1u64 } else { capped_w_u64 }
+    let chunk_len = if capped_w == 1 || n == 1 {
+        n
+    } else {
+        match checked_div_ceil_u64(n, capped_w) {
+            .Some(v) => if v == 0 { 1u64 } else { v },
+            .None => n,
+        }
+    }
+    let actual_chunks_u64 = match checked_div_ceil_u64(n, chunk_len) {
+        .Some(v) => if v == 0 { 1u64 } else { v },
+        .None => 1u64,
+    }
+    let eff_w: u32 = actual_chunks_u64.to_u32()
+    let worker_budget = per_worker_budget(budget, eff_w) catch {
+        dom_err => {
+            let i: u64 = 0
+            while (i < n) {
+                outcomes[i] = .Failed { err: .InvalidDomain { err: dom_err } }
+                i += 1
+            }
+            if progress is .Some(p) {
+                p.finish_failed()
+            }
+            return BatchSummary {
+                outcomes: outcomes,
+                succeeded: 0u64,
+                failed: n,
+                cancelled: 0u64,
+                effective_workers: 0u32,
+            }
+        },
+    }
+    let completed = std.sync.Atomic.new(0u64)
+    let per_buf_budget = worker_budget.max_memory_bytes() / 5u64
+    let retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
+        DEFAULT_SCRATCH_RETAIN_BYTES
+    } else {
+        per_buf_budget
+    }
+
+    if eff_w == 1 || n == 1 {
+        let scratch = CodecScratch.new()
+        let i: u64 = 0
+        while (i < n) {
+            let job = jobs[i]
+            let res = try {
+                execute_plan_with_scratch(
+                    job.plan,
+                    job.source_path,
+                    job.target_path,
+                    worker_budget,
+                    cancel,
+                    .None,
+                    mut scratch,
+                    i,
+                )?
+            }
+            match res {
+                .Ok(bytes) => outcomes[i] = .Succeeded { bytes_written: bytes },
+                .Err(err) => outcomes[i] = .Failed { err: err },
+            }
+            scratch.reset_for_next(retain_cap)
+            let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
+            report_pre_commit(progress, done)
+            i += 1
+        }
+    } else {
+        let out_slice = outcomes.slice_mut(0, n)
+        std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, |chunk_idx, mut chunk| {
+            let base = chunk_idx * chunk_len
+            let scratch = CodecScratch.new()
+            let k: u64 = 0
+            while (k < chunk.len()) {
+                let job_idx = base + k
+                let job = jobs[job_idx]
+                let res = try {
+                    execute_plan_with_scratch(
+                        job.plan,
+                        job.source_path,
+                        job.target_path,
+                        worker_budget,
+                        cancel,
+                        .None,
+                        mut scratch,
+                        job_idx,
+                    )?
+                }
+                match res {
+                    .Ok(bytes) => chunk[k] = .Succeeded { bytes_written: bytes },
+                    .Err(err) => chunk[k] = .Failed { err: err },
+                }
+                scratch.reset_for_next(retain_cap)
+                let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
+                report_pre_commit(progress, done)
+                k += 1
+            }
+        })
+    }
+
+    let succeeded: u64 = 0
+    let failed: u64 = 0
+    let cancelled: u64 = 0
+    for item in outcomes {
+        match item {
+            .Succeeded { .. } => succeeded += 1,
+            .Failed { err } => {
+                if err == .Cancelled {
+                    cancelled += 1
+                } else {
+                    failed += 1
+                }
+            },
+            .Pending => failed += 1,
+        }
+    }
+    if progress is .Some(p) {
+        if cancelled > 0 && succeeded == 0 && failed == 0 {
+            p.finish_cancelled()
+        } else if failed > 0 || cancelled > 0 {
+            p.finish_failed()
+        } else {
+            p.finish_ok()
+        }
+    }
+    BatchSummary {
+        outcomes: outcomes,
+        succeeded: succeeded,
+        failed: failed,
+        cancelled: cancelled,
+        effective_workers: eff_w,
+    }
+}

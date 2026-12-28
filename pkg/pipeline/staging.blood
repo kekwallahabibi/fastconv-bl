@@ -1,0 +1,553 @@
+namespace fastconv.pipeline
+
+// Exclusive, crash-safe atomic staging files (`linear struct StagingTarget`)
+// and single-handle bounded positional file reads (`R-MEM-03`, `R-IO-03`).
+//
+// Permission preservation contract (owner-only `0o600`):
+// `std.sys.Fs` provides `open_mode_os(path, how, mode)` at creation time but
+// does not expose `fchmod` (and `std.os.Libc` is intentionally excluded from
+// `fastconv.pipeline`). New files are created exclusively with POSIX mode
+// `0o600` (owner-only, masked by `umask`). Before replacing an existing regular
+// file whose POSIX `mode` differs from `0o600`, `reserve` rejects with
+// `.PermissionDenied` rather than silently narrowing permissions or exposing
+// partial writes at wider permissions. Virtual filesystems reporting `mode == 0`
+// are unaffected.
+//
+// Parent-dir sync / durability: `commit` calls `std.sys.Fs.sync(fd, .Data)`
+// before `close` and `std.sys.Fs.sync_dir_os(parent)` after `rename_os`.
+// Note: Blood 0.0.23's `std.sys.Fs` does not expose parent-dir-fd-relative
+// `renameat`/`unlinkat` without `std.os.Libc`; callers needing directory-swap
+// resistance across untrusted ancestors must provide an external directory-fd
+// layer outside `fastconv.pipeline`'s `caps: [.Fs, .Scheduler]`.
+//
+// Short staging names (`.fc-<pid>-<serial>-<tag>.tmp`) omit the destination
+// basename so a 255-byte target filename can never overflow `NAME_MAX`.
+
+priv const STAGING_MAX_ATTEMPTS: u64 = 64
+priv const STAGING_MODE_OWNER_ONLY: u32 = 0o600
+priv const IO_CHUNK_BYTES: u64 = 65536
+
+/// Split a path string into `(parent, leaf)` without slicing across UTF-8 boundaries.
+priv fn split_parent_leaf(path: str) -> (str, str) {
+    let n = path.len()
+    let end = n
+    while (end > 1 && path.byte(end - 1) == '/') {
+        end -= 1
+    }
+    let idx = end
+    let found = false
+    while (idx > 0) {
+        idx -= 1
+        if path.byte(idx) == '/' {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return ("", path[0..end].clone())
+    }
+    let leaf = path[(idx + 1)..end].clone()
+    let parent_end = idx
+    while (parent_end > 1 && path.byte(parent_end - 1) == '/') {
+        parent_end -= 1
+    }
+    let parent = if parent_end == 0 {
+        "/"
+    } else {
+        path[0..parent_end].clone()
+    }
+    (parent, leaf)
+}
+
+/// Build a sibling path in `parent` for `temp_name`.
+priv fn join_sibling(parent: str, temp_name: str) -> str {
+    if parent.is_empty() {
+        temp_name.clone()
+    } else if parent == "/" {
+        "/$temp_name"
+    } else {
+        "$parent/$temp_name"
+    }
+}
+
+/// Format the short exclusive sibling temp name (independent of target basename length).
+priv fn format_temp_name(pid: i32, serial: u64, tag: u64) -> str {
+    ".fc-$pid-$serial-$tag.tmp"
+}
+
+/// Validate that `target_path` is non-empty, NUL-free, and names a concrete file leaf.
+priv fn validate_target_path(target_path: str) -> (str, str) fails { Error } {
+    if target_path.is_empty() {
+        fail .InvalidInput { reason: "staging target path is empty" }
+    }
+    let target_os = std.path.OsPath.from_str(target_path)
+    if target_os.has_nul() {
+        fail .InvalidInput { reason: "staging target path contains NUL byte" }
+    }
+    if target_path.byte(target_path.len() - 1) == '/' {
+        fail .InvalidInput { reason: "staging target path '$target_path' is missing a file name" }
+    }
+    let (parent, leaf) = split_parent_leaf(target_path)
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail .InvalidInput { reason: "staging target path '$target_path' is missing a file name" }
+    }
+    (parent, leaf)
+}
+
+/// Remove an invocation-owned staging temp file on rollback without masking root errors.
+priv fn cleanup_temp_quiet(temp_os: std.path.OsPath) needs { std.sys.Fs } {
+    let rm_res = try { std.sys.Fs.remove_os(temp_os)? }
+    match rm_res {
+        .Ok(_) => (),
+        .Err(rm_err) => {
+            let _ = rm_err
+        },
+    }
+}
+
+/// Write `data` at `offset` via `write_at`, retrying interrupts, polling `cancel`,
+/// and failing on zero-byte writes.
+priv fn write_slice_retry(
+    fd: std.os.Fd,
+    offset: u64,
+    data: [u8],
+    path: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let total = data.len()
+    let sent: u64 = 0
+    let cur_off = offset
+    while (sent < total) {
+        check_cancelled(cancel)?
+        let res = try {
+            std.sys.Fs.write_at(fd, cur_off, data[sent..total])?
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Io {
+                        path: path.clone(),
+                        kind: .BrokenPipe,
+                        detail: "zero-byte write to staging file",
+                    }
+                }
+                sent += n
+                cur_off = match checked_add_u64(cur_off, n) {
+                    .Some(v) => v,
+                    .None => fail .Io {
+                        path: path.clone(),
+                        kind: .Invalid,
+                        detail: "staging file offset overflow",
+                    },
+                }
+            },
+            .Err(err) => {
+                if std.sys.IoKind.is_interrupted(err.kind) {
+                    continue
+                }
+                fail map_io_error(path, err)
+            },
+        }
+    }
+}
+
+/// Linear handle owning an exclusively created sibling staging file.
+///
+/// Must be explicitly consumed by `commit(move s)`, `commit_if(move s, cancel)`,
+/// or `abort(move s)`. Any write/flush/cancel/close/rename error closes the
+/// descriptor and unlinks only this invocation's temp file, leaving pre-existing
+/// targets untouched and never leaving orphan `.tmp` files.
+pub linear struct StagingTarget {
+    priv parent_path: str
+    priv temp_path: str
+    priv target_path: str
+    priv fd: std.os.Fd
+    priv bytes_written: u64
+    priv poisoned: bool
+}
+
+/// Reject replacing an existing regular file whose POSIX mode cannot be preserved
+/// as `0o600` without `fchmod` in `std.sys.Fs`.
+priv fn check_existing_target_mode(target_path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let target_os = std.path.OsPath.from_str(target_path)
+    let st_res = try { std.sys.Fs.stat_os(target_os)? }
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .File && st.mode != 0u16 {
+                let perms = st.mode & 0o7777u16
+                if perms != 0o600u16 {
+                    fail .Io {
+                        path: target_path.clone(),
+                        kind: .Denied,
+                        detail: "cannot preserve existing target permissions without fchmod in std.sys.Fs",
+                    }
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail map_io_error(target_path, err)
+            }
+        },
+    }
+}
+
+/// Reserve a unique staging file beside `target_path` with mode `0o600`.
+/// When `ensure_parent_dir` is true, creates missing parent directories first
+/// (callers must complete input validation beforehand per `R-IO-04`).
+pub fn StagingTarget.reserve(
+    target_path: str,
+    tag: u64,
+    ensure_parent_dir: bool,
+) -> StagingTarget needs { std.sys.Fs } fails { Error } {
+    let (parent, leaf) = validate_target_path(target_path)?
+    if ensure_parent_dir && !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail map_io_error(parent, err),
+        }
+    }
+    check_existing_target_mode(target_path)?
+    let (pid, seed_nonce) = std.sys.Fs.temp_seed(leaf)
+    let attempt: u64 = 0
+    while (attempt < STAGING_MAX_ATTEMPTS) {
+        let serial = seed_nonce ^ std.sync.next_unique_id()
+        let temp_name = format_temp_name(pid, serial, tag)
+        let candidate = join_sibling(parent, temp_name)
+        let res = reserve_at_exact_path(parent, candidate, target_path)
+        match res {
+            .Ok(st) => return st,
+            .Err(.StagingExhausted { .. }) => {
+                attempt += 1
+                continue
+            },
+            .Err(err) => fail err,
+        }
+    }
+    fail .StagingExhausted { path: target_path.clone() }
+}
+
+/// Internal helper attempting exclusive `ReadWriteCreateNew` (`0o600`) at one exact temp path.
+/// Returns `.StagingExhausted` specifically when `AlreadyExists` occurs so callers can retry.
+priv fn reserve_at_exact_path(
+    parent_path: str,
+    temp_path: str,
+    target_path: str,
+) -> std.Result<StagingTarget, Error> needs { std.sys.Fs } {
+    let temp_os = std.path.OsPath.from_str(temp_path)
+    let open_res = try { std.sys.Fs.open_mode_os(temp_os, .ReadWriteCreateNew, STAGING_MODE_OWNER_ONLY)? }
+    match open_res {
+        .Ok(fd) => .Ok(StagingTarget {
+            parent_path: parent_path.clone(),
+            temp_path: temp_path.clone(),
+            target_path: target_path.clone(),
+            fd: fd,
+            bytes_written: 0u64,
+            poisoned: false,
+        }),
+        .Err(err) => {
+            if err.kind == .Exists {
+                .Err(.StagingExhausted { path: temp_path.clone() })
+            } else {
+                .Err(map_io_error(temp_path, err))
+            }
+        },
+    }
+}
+
+/// Reserve a staging target using a deterministic sequence of candidate temp names
+/// (used by unit tests to prove symlink-at-temp rejection and retry logic).
+priv fn reserve_with_candidates(
+    target_path: str,
+    candidates: [str],
+    ensure_parent_dir: bool,
+) -> StagingTarget needs { std.sys.Fs } fails { Error } {
+    let (parent, _leaf) = validate_target_path(target_path)?
+    if ensure_parent_dir && !parent.is_empty() && parent != "/" {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail map_io_error(parent, err),
+        }
+    }
+    check_existing_target_mode(target_path)?
+    for cand in candidates {
+        let full = join_sibling(parent, cand)
+        match reserve_at_exact_path(parent, full, target_path) {
+            .Ok(st) => return st,
+            .Err(.StagingExhausted { .. }) => continue,
+            .Err(err) => fail err,
+        }
+    }
+    fail .StagingExhausted { path: target_path.clone() }
+}
+
+/// Path of the exclusively reserved sibling temp file.
+pub fn StagingTarget.temp_path(s: StagingTarget) -> view str from { s } {
+    s.temp_path
+}
+
+/// Destination path that `commit` will publish over atomically.
+pub fn StagingTarget.target_path(s: StagingTarget) -> view str from { s } {
+    s.target_path
+}
+
+/// Total payload bytes written to the staging descriptor so far.
+pub fn StagingTarget.bytes_written(s: StagingTarget) -> u64 {
+    s.bytes_written
+}
+
+/// Write all of `data` to the staging descriptor in bounded chunks (`<= 64 KiB`),
+/// polling `cancel` between chunks and interrupted retries.
+pub fn StagingTarget.write_all(
+    mut s: StagingTarget,
+    data: [u8],
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if s.poisoned {
+        fail .Io {
+            path: s.target_path.clone(),
+            kind: .Invalid,
+            detail: "staging handle is poisoned by an earlier write error",
+        }
+    }
+    let total = data.len()
+    let pos: u64 = 0
+    while (pos < total) {
+        let c_res = try { check_cancelled(cancel)? }
+        match c_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                s.poisoned = true
+                fail err
+            },
+        }
+        let rem = total - pos
+        let step = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
+        let slice = data[pos..(pos + step)]
+        let wr = try { write_slice_retry(s.fd, s.bytes_written, slice, s.temp_path, cancel)? }
+        match wr {
+            .Ok(_) => (),
+            .Err(err) => {
+                s.poisoned = true
+                fail err
+            },
+        }
+        s.bytes_written = match checked_add_u64(s.bytes_written, step) {
+            .Some(v) => v,
+            .None => {
+                s.poisoned = true
+                fail .Io {
+                    path: s.temp_path.clone(),
+                    kind: .Invalid,
+                    detail: "staging file offset overflow",
+                }
+            },
+        }
+        pos += step
+    }
+}
+
+/// Append `data` into reusable `scratch`, flushing to disk whenever `scratch` fills past 64 KiB.
+pub fn StagingTarget.write_buffered(
+    mut s: StagingTarget,
+    data: [u8],
+    mut scratch: std.bytes.Bytes,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if s.poisoned {
+        fail .Io {
+            path: s.target_path.clone(),
+            kind: .Invalid,
+            detail: "staging handle is poisoned by an earlier write error",
+        }
+    }
+    let c_res = try { check_cancelled(cancel)? }
+    match c_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            s.poisoned = true
+            fail err
+        },
+    }
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    let cur = scratch.len()
+    if cur > 0 && (n >= IO_CHUNK_BYTES || cur > IO_CHUNK_BYTES - n) {
+        s.flush_buf(mut scratch, cancel)?
+    }
+    if n >= IO_CHUNK_BYTES {
+        s.write_all(data, cancel)?
+        return
+    }
+    scratch.push_bytes(data)
+}
+
+/// Flush any buffered bytes remaining in `scratch` and clear it for reuse.
+pub fn StagingTarget.flush_buf(
+    mut s: StagingTarget,
+    mut scratch: std.bytes.Bytes,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if s.poisoned {
+        fail .Io {
+            path: s.target_path.clone(),
+            kind: .Invalid,
+            detail: "staging handle is poisoned by an earlier write error",
+        }
+    }
+    if scratch.len() == 0 {
+        return
+    }
+    let res = try { s.write_all(scratch.view_of(), cancel)? }
+    scratch.clear()
+    res?
+}
+
+/// Sync and close the staging descriptor (surfacing sync/close errors), atomically rename
+/// over `target_path`, and sync the parent directory. Cleans up `temp_os` if poisoned,
+/// sync/close fails, or rename fails.
+pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fails { Error } {
+    let StagingTarget { parent_path, temp_path, target_path, fd, bytes_written: _, poisoned } = s
+    let temp_os = std.path.OsPath.from_str(temp_path)
+    if poisoned {
+        std.sys.Fs.close_quiet(move fd)
+        cleanup_temp_quiet(temp_os)
+        fail .Io {
+            path: target_path,
+            kind: .Invalid,
+            detail: "staging handle is poisoned by an earlier write error",
+        }
+    }
+    let sync_res = try { std.sys.Fs.sync(fd, .Stable)? }
+    match sync_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            cleanup_temp_quiet(temp_os)
+            fail map_io_error(temp_path, err)
+        },
+    }
+    let close_res = try { std.sys.Fs.close(move fd)? }
+    match close_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_temp_quiet(temp_os)
+            fail map_io_error(temp_path, err)
+        },
+    }
+    let target_os = std.path.OsPath.from_str(target_path)
+    let ren = try { std.sys.Fs.rename_os(temp_os, target_os)? }
+    match ren {
+        .Ok(_) => (),
+        .Err(err) => {
+            // Only remove the file this invocation exclusively reserved; do not mask rename failure.
+            cleanup_temp_quiet(temp_os)
+            fail map_io_error(target_path, err)
+        },
+    }
+    let parent_os = std.path.OsPath.from_str(parent_path)
+    let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+    match dsync {
+        .Ok(_) => (),
+        .Err(err) => fail .PublishedUnsynced {
+            path: target_path,
+            kind: err.kind,
+            detail: std.sys.IoKind.message(err.kind),
+        },
+    }
+}
+
+/// Pre-commit cancellation gate: aborts (close + unlink temp) and fails `.Cancelled`
+/// if `cancel` is already set before rename. Never fails `.Cancelled` after rename succeeds.
+pub fn StagingTarget.commit_if(
+    move s: StagingTarget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let cancelled = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    if cancelled {
+        StagingTarget.abort(move s)
+        fail .Cancelled
+    }
+    StagingTarget.commit(move s)?
+}
+
+/// Close the staging descriptor and remove the invocation-owned temp file.
+pub fn StagingTarget.abort(move s: StagingTarget) needs { std.sys.Fs } {
+    let StagingTarget { parent_path: _, temp_path, target_path: _, fd, bytes_written: _, poisoned: _ } = s
+    std.sys.Fs.close_quiet(move fd)
+    cleanup_temp_quiet(std.path.OsPath.from_str(temp_path))
+}
+
+/// Read a regular file through a single `ReadNonBlockNoFollow` descriptor into
+/// reusable `out` using a `LIMIT + 1` cap (`R-MEM-03`), retrying `EINTR`, checking
+/// `stat_fd` is `.File`, and polling `cancel` between chunks.
+pub fn read_file_bounded(
+    path: str,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+    cancel: Option<std.tasks.CancelToken>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    out.clear()
+    check_cancelled(cancel)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => fail map_io_error(path, err),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        err => fail map_io_error(path, err),
+    }
+    if !(st.kind is .File) {
+        fail .InvalidInput { reason: "source '$path' is not a regular file" }
+    }
+    let total: u64 = 0
+    loop {
+        check_cancelled(cancel)?
+        if total == max_bytes {
+            let probe = std.bytes.Bytes.with_capacity(1u64)
+            let p_res = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? }
+            match p_res {
+                .Ok(got) => {
+                    if got > 0 {
+                        let req = if max_bytes < std.u64.MAX { max_bytes + 1 } else { max_bytes }
+                        fail .BudgetExceeded {
+                            required_bytes: req,
+                            limit_bytes: max_bytes,
+                            context: "read_file_bounded '$path'",
+                        }
+                    }
+                    return total
+                },
+                .Err(err) => {
+                    if std.sys.IoKind.is_interrupted(err.kind) {
+                        continue
+                    }
+                    fail map_io_error(path, err)
+                },
+            }
+        }
+        let rem = max_bytes - total
+        let step = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
+        let read_res = try { std.sys.Fs.read_at(fd, total, step, mut out)? }
+        match read_res {
+            .Ok(got) => {
+                if got == 0 {
+                    return total
+                }
+                if got > rem {
+                    fail .BudgetExceeded {
+                        required_bytes: max_bytes + 1,
+                        limit_bytes: max_bytes,
+                        context: "read_file_bounded '$path'",
+                    }
+                }
+                total += got
+            },
+            .Err(err) => {
+                if std.sys.IoKind.is_interrupted(err.kind) {
+                    continue
+                }
+                fail map_io_error(path, err)
+            },
+        }
+    }
+}

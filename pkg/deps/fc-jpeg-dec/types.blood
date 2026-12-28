@@ -49,6 +49,7 @@ pub struct DecoderOptions {
     priv out_colorspace: Option<ColorSpace>
     priv max_width: Option<u64>
     priv max_height: Option<u64>
+    priv max_memory_bytes: Option<u64>
     priv strict: bool
 }
 
@@ -58,6 +59,7 @@ pub fn DecoderOptions.default() -> DecoderOptions {
         out_colorspace: .None,
         max_width: .None,
         max_height: .None,
+        max_memory_bytes: .None,
         strict: false,
     }
 }
@@ -75,6 +77,11 @@ pub fn DecoderOptions.set_max_width(options: DecoderOptions, width: u64) -> Deco
 /// Reject frames taller than `height` pixels with `Error.Limit`.
 pub fn DecoderOptions.set_max_height(options: DecoderOptions, height: u64) -> DecoderOptions {
     DecoderOptions { max_height: .Some(height), ..options }
+}
+
+/// Reject frames whose unified decode memory (coeffs + component planes + output) exceeds `bytes`.
+pub fn DecoderOptions.set_max_memory_bytes(options: DecoderOptions, bytes: u64) -> DecoderOptions {
+    DecoderOptions { max_memory_bytes: .Some(bytes), ..options }
 }
 
 /// Enable strict mode: truncated entropy data, missing/bad restart markers,

@@ -1282,16 +1282,20 @@ priv fn trim_pam_ws(slice: [u8]) -> [u8] {
     slice[lo..hi]
 }
 
-priv fn parse_pam_tupltype(path: str, raw: [u8]) -> (u64, bool) fails { Error } {
+priv fn parse_pam_tupltype(path: str, raw: [u8]) -> (u64, bool, bool) fails { Error } {
     let t = trim_pam_ws(raw)
-    if slice_eq_ascii(t, "BLACKANDWHITE") || slice_eq_ascii(t, "GRAYSCALE") {
-        (1u64, false)
-    } else if slice_eq_ascii(t, "BLACKANDWHITE_ALPHA") || slice_eq_ascii(t, "GRAYSCALE_ALPHA") {
-        (2u64, true)
+    if slice_eq_ascii(t, "BLACKANDWHITE") {
+        (1u64, false, true)
+    } else if slice_eq_ascii(t, "GRAYSCALE") {
+        (1u64, false, false)
+    } else if slice_eq_ascii(t, "BLACKANDWHITE_ALPHA") {
+        (2u64, true, true)
+    } else if slice_eq_ascii(t, "GRAYSCALE_ALPHA") {
+        (2u64, true, false)
     } else if slice_eq_ascii(t, "RGB") {
-        (3u64, false)
+        (3u64, false, false)
     } else if slice_eq_ascii(t, "RGB_ALPHA") {
-        (4u64, true)
+        (4u64, true, false)
     } else {
         fail .InvalidImage { path: path.clone(), reason: "unsupported PAM TUPLTYPE" }
     }
@@ -1314,7 +1318,7 @@ priv fn probe_pam_header(
     let height: Option<u64> = .None
     let depth: Option<u64> = .None
     let maxval: Option<u64> = .None
-    let tuple_info: Option<(u64, bool)> = .None
+    let tuple_info: Option<(u64, bool, bool)> = .None
     let endhdr = false
     let n = buf.len()
     while (pos < n) {
@@ -1413,7 +1417,7 @@ priv fn probe_pam_header(
     if mv < 1 || mv > 65535 {
         fail .InvalidImage { path: path.clone(), reason: "invalid PAM MAXVAL $mv (expected 1..=65535)" }
     }
-    let .Some((expected_depth, has_alpha)) = tuple_info else {
+    let .Some((expected_depth, has_alpha, requires_maxval_one)) = tuple_info else {
         fail .InvalidImage {
             path: path.clone(),
             reason: "PAM header requires TUPLTYPE to determine tuple semantics and alpha",
@@ -1421,6 +1425,9 @@ priv fn probe_pam_header(
     }
     if d != expected_depth {
         fail .InvalidImage { path: path.clone(), reason: "PAM TUPLTYPE does not match DEPTH $d" }
+    }
+    if requires_maxval_one && mv != 1 {
+        fail .InvalidImage { path: path.clone(), reason: "PAM BLACKANDWHITE and BLACKANDWHITE_ALPHA require MAXVAL 1" }
     }
     let dims = pnm_checked_dims(path, w, h)?
     let sample_bytes: u64 = if mv > 255 { 2 } else { 1 }

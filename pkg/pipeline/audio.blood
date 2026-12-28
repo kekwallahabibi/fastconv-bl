@@ -1,0 +1,596 @@
+namespace fastconv.pipeline
+
+// Pure-Blood WAV <-> WAV conversion pipeline built on `fc.wav` (`WavReader`,
+// linear `WavWriter`, `I16Writer` chunked batching, and `PatchPlan`).
+//
+// Supports 8/16/24/32-bit integer PCM and 32-bit IEEE float across both RIFF
+// and RF64 containers with preflight peak-budget accounting, cooperative
+// cancellation across sample chunks, and monotonic pre-commit progress.
+
+priv const WAV_CHUNK_SAMPLES: u64 = 4096
+
+priv fn wav_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "wav", reason: reason.clone() }
+}
+
+priv fn wav_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "wav", reason: reason.clone() }
+}
+
+/// Convert a WAV (RIFF or RF64) byte slice into a normalized WAV byte buffer inside
+/// `scratch.encoded`, preserving sample format, channels, sample rate, bit depth,
+/// and any `WAVE_FORMAT_EXTENSIBLE` speaker assignment mask.
+///
+/// Pass `container_override: .Some(.Rf64)` to force RF64 framing; `.None` preserves
+/// the source container (and auto-promotes to RF64 when the actual emitted RIFF size
+/// `header_len + payload_len + pad_len - 8` exceeds `u32.MAX`).
+pub fn convert_wav_bytes_with_scratch(
+    source_path: str,
+    target_path: str,
+    data: [u8],
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    convert_wav_bytes_inner(
+        source_path,
+        target_path,
+        data,
+        container_override,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        false,
+    )?
+}
+
+priv fn tag4_eq_bytes(data: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    data[off] == c0 && data[off + 1] == c1 && data[off + 2] == c2 && data[off + 3] == c3
+}
+
+priv fn read_u32_le_bytes(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() |
+    (data[off + 1].to_u64() << 8) |
+    (data[off + 2].to_u64() << 16) |
+    (data[off + 3].to_u64() << 24)
+}
+
+priv fn read_u64_le_bytes(data: [u8], off: u64) -> u64 {
+    read_u32_le_bytes(data, off) | (read_u32_le_bytes(data, off + 4) << 32)
+}
+
+/// Resolve an RF64 `0xFFFFFFFF` chunk size sentinel from the `ds64` override table
+/// starting at `ds64_body_off` (zero allocations).
+priv fn lookup_ds64_override(
+    data: [u8],
+    ds64_body_off: u64,
+    ds64_body_len: u64,
+    c0: u8,
+    c1: u8,
+    c2: u8,
+    c3: u8,
+) -> Option<u64> {
+    if ds64_body_len < 28 || ds64_body_off + 28 > data.len() {
+        return .None
+    }
+    let table_len = read_u32_le_bytes(data, ds64_body_off + 24)
+    let avail = ds64_body_len - 28
+    if table_len > avail / 12 {
+        return .None
+    }
+    let i: u64 = 0
+    while (i < table_len) {
+        let entry_off = ds64_body_off + 28 + i * 12
+        if entry_off + 12 > data.len() {
+            return .None
+        }
+        if tag4_eq_bytes(data, entry_off, c0, c1, c2, c3) {
+            return .Some(read_u64_le_bytes(data, entry_off + 4))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reject WAV streams containing metadata/tag chunks (before or after `data`) that
+/// the Phase 1 PCM-normalizing writer does not preserve (`R-CODEC-05`).
+priv fn reject_unpreserved_wav_chunks(
+    source_path: str,
+    data: [u8],
+    info: fc.wav.StreamInfo,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    if data.len() < 12 {
+        return
+    }
+    let pos: u64 = 12
+    let end = data.len()
+    let chunks_seen: u64 = 0
+    let ds64_body_off: u64 = 0
+    let ds64_body_len: u64 = 0
+    let has_ds64 = false
+    while (pos + 8 <= end) {
+        if (chunks_seen & 4095) == 0 {
+            check_cancelled(cancel)?
+        }
+        chunks_seen += 1
+        let is_fmt = tag4_eq_bytes(data, pos, 'f', 'm', 't', ' ')
+        let is_ds64 = tag4_eq_bytes(data, pos, 'd', 's', '6', '4')
+        let is_data = tag4_eq_bytes(data, pos, 'd', 'a', 't', 'a')
+        let is_junk = tag4_eq_bytes(data, pos, 'J', 'U', 'N', 'K')
+        let is_pad = tag4_eq_bytes(data, pos, 'P', 'A', 'D', ' ')
+        let is_fact = tag4_eq_bytes(data, pos, 'f', 'a', 'c', 't')
+        let raw_size = read_u32_le_bytes(data, pos + 4)
+        let chunk_size = if is_data && info.container == .Rf64 && pos + 8 == info.data_offset {
+            info.data_len
+        } else if info.container == .Rf64 && raw_size == 0xFFFF_FFFFu64 {
+            if !has_ds64 {
+                fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 chunk")
+            }
+            match lookup_ds64_override(data, ds64_body_off, ds64_body_len, data[pos], data[pos + 1], data[pos + 2], data[pos + 3]) {
+                .Some(ov) => ov,
+                .None => fail wav_decode_err(source_path, "RF64 chunk uses 0xFFFFFFFF size without ds64 override"),
+            }
+        } else {
+            raw_size
+        }
+        if is_ds64 && info.container == .Rf64 && !has_ds64 {
+            ds64_body_off = pos + 8
+            ds64_body_len = chunk_size
+            has_ds64 = true
+        }
+        if !is_fmt && !is_ds64 && !is_data && !is_junk && !is_pad && !is_fact {
+            let t0 = data[pos]
+            let t1 = data[pos + 1]
+            let t2 = data[pos + 2]
+            let t3 = data[pos + 3]
+            let tag_bytes: [u8; 4] = [t0, t1, t2, t3]
+            let tag_label = std.text.from_utf8_lossy(tag_bytes)
+            fail .UnsupportedAudioConversion {
+                reason: "WAV '$source_path' contains metadata chunk '$tag_label' which CPU pipeline cannot preserve",
+            }
+        }
+        let body_start = pos + 8
+        if chunk_size > end - body_start {
+            fail wav_decode_err(source_path, "truncated trailing WAV chunk body")
+        }
+        let padded = match checked_add_u64(chunk_size, chunk_size & 1) {
+            .Some(v) => v,
+            .None => fail wav_decode_err(source_path, "WAV chunk size overflows"),
+        }
+        pos = match checked_add_u64(body_start, padded) {
+            .Some(v) => v,
+            .None => fail wav_decode_err(source_path, "WAV chunk offset overflows"),
+        }
+    }
+}
+
+priv fn convert_wav_bytes_inner(
+    source_path: str,
+    target_path: str,
+    data: [u8],
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    input_aliases_scratch: bool,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let pb = PeakBudget.from_budget(budget)
+    admit_conversion_scratch(mut pb, scratch, data.len(), input_aliases_scratch, "wav conversion")?
+
+    let reader = fc.wav.WavReader.from_bytes_with_limit(data, pb.remaining()) catch {
+        err => {
+            if err == .BufferLimitExceeded {
+                // Distinguish hard format cap (> 1024 ds64 entries) from caller budget exhaustion.
+                let over_format_cap = data.len() >= 48 &&
+                    tag4_eq_bytes(data, 12, 'd', 's', '6', '4') &&
+                    read_u32_le_bytes(data, 44) > 1024u64
+                if !over_format_cap {
+                    fail .BudgetExceeded {
+                        required_bytes: pb.live() + pb.remaining() + 1,
+                        limit_bytes: pb.limit(),
+                        context: "wav ds64 table '$source_path'",
+                    }
+                }
+            }
+            fail wav_decode_err(source_path, fc.wav.error_message(err))
+        },
+    }
+    let info = reader.info()
+    reject_unpreserved_wav_chunks(source_path, data, info, cancel)?
+    let spec = info.spec
+    if info.block_align == 0 {
+        fail wav_decode_err(source_path, "WAV block_align is zero")
+    }
+    let data_end = match checked_add_u64(info.data_offset, info.data_len) {
+        .Some(v) => v,
+        .None => fail wav_decode_err(source_path, "WAV data offset + length overflows"),
+    }
+    if data_end > data.len() {
+        fail wav_decode_err(source_path, "WAV data payload truncated ($data_end > ${data.len()})")
+    }
+    if (info.data_len % info.block_align.to_u64()) != 0 {
+        fail wav_decode_err(
+            source_path,
+            "WAV data_len (${info.data_len}) is not a multiple of block_align (${info.block_align})",
+        )
+    }
+    let ch = spec.channels.to_u64()
+    let src_sample_bytes = info.bytes_per_sample.to_u64()
+    let dst_sample_bytes = spec.bytes_per_sample().to_u64()
+    if ch == 0 || src_sample_bytes == 0 || dst_sample_bytes == 0 {
+        fail wav_decode_err(source_path, "WAV stream has zero channels or sample width")
+    }
+    let total_samples = match checked_mul_u64(info.sample_count, ch) {
+        .Some(v) => v,
+        .None => fail wav_decode_err(source_path, "WAV total sample count overflow"),
+    }
+    let out_data_bytes = match checked_mul_u64(total_samples, dst_sample_bytes) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV output data byte size overflow"),
+    }
+    let pad_reserve: u64 = if (out_data_bytes & 1) == 1 { 1 } else { 0 }
+    let riff_header_len = fc.wav.header_len_for(spec, .Riff, info.channel_mask)
+    let riff_payload_plus_pad = match checked_add_u64(out_data_bytes, pad_reserve) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV output total size overflow"),
+    }
+    let riff_size = match checked_add_u64(riff_header_len - 8, riff_payload_plus_pad) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV RIFF size overflow"),
+    }
+    let exceeds_riff = riff_size > std.u32.MAX_U64
+    let out_container: fc.wav.ContainerFormat = match container_override {
+        .Some(c) => {
+            if c == .Riff && exceeds_riff {
+                fail wav_encode_err(target_path, "WAV output exceeds 4 GiB RIFF limit; use RF64")
+            }
+            c
+        },
+        .None => {
+            if info.container == .Rf64 || exceeds_riff {
+                .Rf64
+            } else {
+                .Riff
+            }
+        },
+    }
+    let out_header_len = fc.wav.header_len_for(spec, out_container, info.channel_mask)
+    let projected_out = match checked_add_u64(out_header_len, riff_payload_plus_pad) {
+        .Some(v) => v,
+        .None => fail wav_encode_err(target_path, "WAV output total size overflow"),
+    }
+    let _ = reset_bytes_exact(mut scratch.encoded, projected_out, mut pb, "wav encode output")?
+
+    let i16_scratch_reserve: u64 = if spec.sample_format == .Int && spec.bits_per_sample == 16 && total_samples > 0 {
+        let hint_samples: u64 = if total_samples < WAV_CHUNK_SAMPLES { total_samples } else { WAV_CHUNK_SAMPLES }
+        let need = fc.wav.clamp_i16_buffer_bytes(hint_samples.to_u32())
+        let _ = pb.reserve(need, "wav i16 writer scratch")?
+        need
+    } else {
+        0u64
+    }
+
+    let _ = pb.reserve(out_header_len, "wav writer header") catch {
+        err => {
+            if i16_scratch_reserve > 0 {
+                pb.release(i16_scratch_reserve)
+            }
+            fail err
+        },
+    }
+    let (writer, header) = fc.wav.WavWriter.new_with_container_and_mask(spec, out_container, info.channel_mask) catch {
+        err => {
+            pb.release(out_header_len)
+            if i16_scratch_reserve > 0 {
+                pb.release(i16_scratch_reserve)
+            }
+            fail wav_encode_err(target_path, fc.wav.error_message(err))
+        },
+    }
+    scratch.encoded.push_bytes(header.view_of())
+    pb.release(out_header_len)
+
+    let written_samples: u64 = 0
+    if spec.sample_format == .Float {
+        while (written_samples < total_samples) {
+            if (written_samples % WAV_CHUNK_SAMPLES) == 0 {
+                let c_res = try { check_cancelled(cancel)? }
+                match c_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        fc.wav.WavWriter.abort(move writer)
+                        fail err
+                    },
+                }
+                report_pre_commit(progress, written_samples)
+            }
+            let s_res = try { reader.next_f32()? }
+            let opt_s = match s_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_decode_err(source_path, fc.wav.error_message(err))
+                },
+            }
+            let .Some(sample) = opt_s else { break }
+            let w_res = try { fc.wav.WavWriter.write_sample_f32(mut writer, sample, mut scratch.encoded)? }
+            match w_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_encode_err(target_path, fc.wav.error_message(err))
+                },
+            }
+            written_samples += 1
+        }
+    } else if spec.bits_per_sample == 8 {
+        while (written_samples < total_samples) {
+            if (written_samples % WAV_CHUNK_SAMPLES) == 0 {
+                let c_res = try { check_cancelled(cancel)? }
+                match c_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        fc.wav.WavWriter.abort(move writer)
+                        fail err
+                    },
+                }
+                report_pre_commit(progress, written_samples)
+            }
+            let s_res = try { reader.next_u8()? }
+            let opt_s = match s_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_decode_err(source_path, fc.wav.error_message(err))
+                },
+            }
+            let .Some(sample) = opt_s else { break }
+            let w_res = try { fc.wav.WavWriter.write_sample_u8(mut writer, sample, mut scratch.encoded)? }
+            match w_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_encode_err(target_path, fc.wav.error_message(err))
+                },
+            }
+            written_samples += 1
+        }
+    } else if spec.bits_per_sample == 16 {
+        // Chunked I16Writer reuses WavWriter's internal scratch buffer across blocks.
+        while (written_samples < total_samples) {
+            let c_res = try { check_cancelled(cancel)? }
+            match c_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail err
+                },
+            }
+            let rem = total_samples - written_samples
+            let batch = if rem < WAV_CHUNK_SAMPLES { rem } else { WAV_CHUNK_SAMPLES }
+            let iw = fc.wav.WavWriter.take_i16_writer(mut writer, batch.to_u32())
+            let k: u64 = 0
+            while (k < batch) {
+                let s_res = try { reader.next_i16()? }
+                let opt_s = match s_res {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        fc.wav.I16Writer.cancel(move iw, mut writer)
+                        fc.wav.WavWriter.abort(move writer)
+                        fail wav_decode_err(source_path, fc.wav.error_message(err))
+                    },
+                }
+                let .Some(sample) = opt_s else { break }
+                let bw_res = try { fc.wav.I16Writer.write_sample(mut iw, sample)? }
+                match bw_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        fc.wav.I16Writer.cancel(move iw, mut writer)
+                        fc.wav.WavWriter.abort(move writer)
+                        fail wav_encode_err(target_path, fc.wav.error_message(err))
+                    },
+                }
+                k += 1
+            }
+            let fl_res = try { fc.wav.I16Writer.flush_into(move iw, mut writer, mut scratch.encoded)? }
+            match fl_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_encode_err(target_path, fc.wav.error_message(err))
+                },
+            }
+            written_samples += k
+            report_pre_commit(progress, written_samples)
+            if k == 0 {
+                break
+            }
+        }
+    } else {
+        // 24-bit and 32-bit integer PCM (honoring RightAligned / LeftAligned containers).
+        while (written_samples < total_samples) {
+            if (written_samples % WAV_CHUNK_SAMPLES) == 0 {
+                let c_res = try { check_cancelled(cancel)? }
+                match c_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        fc.wav.WavWriter.abort(move writer)
+                        fail err
+                    },
+                }
+                report_pre_commit(progress, written_samples)
+            }
+            let s_res = try { reader.next_i32()? }
+            let opt_s = match s_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_decode_err(source_path, fc.wav.error_message(err))
+                },
+            }
+            let .Some(sample) = opt_s else { break }
+            let w_res = try { fc.wav.WavWriter.write_sample_i32(mut writer, sample, mut scratch.encoded)? }
+            match w_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.WavWriter.abort(move writer)
+                    fail wav_encode_err(target_path, fc.wav.error_message(err))
+                },
+            }
+            written_samples += 1
+        }
+    }
+
+    if written_samples != total_samples {
+        fc.wav.WavWriter.abort(move writer)
+        fail wav_decode_err(source_path, "truncated WAV sample payload ($written_samples != $total_samples)")
+    }
+    let plan = fc.wav.WavWriter.finalize_into(move writer, mut scratch.encoded) catch {
+        err => fail wav_encode_err(target_path, fc.wav.error_message(err)),
+    }
+    plan.total_bytes
+}
+
+/// Convert a WAV (RIFF or RF64) byte slice into an owned WAV byte vector.
+pub fn convert_wav_bytes(
+    data: [u8],
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    let _len = convert_wav_bytes_with_scratch(
+        "<memory>",
+        "<memory>",
+        data,
+        container_override,
+        budget,
+        cancel,
+        .None,
+        mut scratch,
+    )?
+    std.bytes.Bytes.into_vec(move scratch.encoded)
+}
+
+/// Convert a WAV file atomically via single-handle bounded read and `0o600` `StagingTarget`.
+pub fn convert_wav_file_with_scratch(
+    source_path: str,
+    target_path: str,
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let work_cap = scratch.work_retained_bytes() catch {
+        err => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    if work_cap >= budget.max_memory_bytes() {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap,
+            limit_bytes: budget.max_memory_bytes(),
+            context: "wav retained scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_cap = budget.max_memory_bytes() - work_cap
+    if scratch.input.cap() > read_cap {
+        let err: Error = .BudgetExceeded {
+            required_bytes: work_cap + scratch.input.cap(),
+            limit_bytes: budget.max_memory_bytes(),
+            context: "wav retained input scratch",
+        }
+        finish_progress_for_error(progress, err)
+        fail err
+    }
+    let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
+    match read_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let conv_res = try {
+        convert_wav_bytes_inner(
+            source_path,
+            target_path,
+            scratch.input.view_of(),
+            container_override,
+            budget,
+            cancel,
+            progress,
+            mut scratch,
+            true,
+        )?
+    }
+    let out_len = match conv_res {
+        .Ok(n) => n,
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let staging_res = try { StagingTarget.reserve(target_path, staging_tag, true)? }
+    let staging = match staging_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let wr_res = try { staging.write_all(scratch.encoded.view_of(), cancel)? }
+    match wr_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            StagingTarget.abort(move staging)
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let com_res = try { StagingTarget.commit_if(move staging, cancel)? }
+    match com_res {
+        .Ok(_) => {
+            if progress is .Some(p) {
+                p.finish_ok()
+            }
+            out_len
+        },
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+}
+
+/// Convert a WAV file atomically with freshly allocated scratch buffers.
+pub fn convert_wav_file(
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    convert_wav_file_with_scratch(
+        source_path,
+        target_path,
+        .None,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        0u64,
+    )?
+}

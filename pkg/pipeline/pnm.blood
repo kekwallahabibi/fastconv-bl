@@ -1,0 +1,775 @@
+namespace fastconv.pipeline
+
+// Pure-Blood Netpbm (P1..P6) and PAM (P7) decoder and encoder with direct
+// row-streaming into reusable `Bytes` buffers and symmetric header validation
+// matching `fastconv.probe` (including strict `MAXVAL == 1` for PAM
+// `BLACKANDWHITE` and `BLACKANDWHITE_ALPHA`).
+
+priv const MAX_PNM_HEADER_BYTES: u64 = 64 * 1024
+
+priv fn pnm_decode_err(path: str, reason: str) -> Error {
+    .DecodeFailed { path: path.clone(), format: "pnm", reason: reason.clone() }
+}
+
+priv fn pnm_encode_err(path: str, reason: str) -> Error {
+    .EncodeFailed { path: path.clone(), format: "pnm", reason: reason.clone() }
+}
+
+priv fn is_pnm_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0B || b == 0x0C
+}
+
+priv fn is_pam_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0x0B || b == 0x0C || b == '\r'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn trim_pam_ws(slice: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = slice.len()
+    while (lo < hi && is_pam_ws(slice[lo])) { lo += 1 }
+    while (hi > lo && is_pam_ws(slice[hi - 1])) { hi -= 1 }
+    slice[lo..hi]
+}
+
+priv fn slice_eq_ascii(slice: [u8], text: str) -> bool {
+    if slice.len() != text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while (i < slice.len()) {
+        if slice[i] != text.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn skip_pnm_ws_comments(buf: [u8], mut pos: u64) {
+    let n = buf.len()
+    while (pos < n) {
+        let b = buf[pos]
+        if is_pnm_ws(b) {
+            pos += 1
+            continue
+        }
+        if b == '#' {
+            while (pos < n) {
+                let cb = buf[pos]
+                pos += 1
+                if cb == '\n' {
+                    break
+                }
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_pnm_number(buf: [u8], mut pos: u64) -> Option<u64> {
+    let n = buf.len()
+    let start = pos
+    let value: u64 = 0
+    while (pos < n && is_ascii_digit(buf[pos])) {
+        let digit = (buf[pos] - '0').to_u64()
+        let mul10 = match checked_mul_u64(value, 10) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        value = match checked_add_u64(mul10, digit) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos += 1
+    }
+    if pos > start { .Some(value) } else { .None }
+}
+
+priv fn parse_exact_pam_number(raw: [u8]) -> Option<u64> {
+    let trimmed = trim_pam_ws(raw)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let pos: u64 = 0
+    let val = parse_pnm_number(trimmed, mut pos)?
+    if pos == trimmed.len() { .Some(val) } else { .None }
+}
+
+priv fn consume_binary_separator(buf: [u8], mut pos: u64) -> bool {
+    if pos >= buf.len() {
+        return false
+    }
+    let b = buf[pos]
+    if b == '#' {
+        while (pos < buf.len()) {
+            let cb = buf[pos]
+            pos += 1
+            if cb == '\n' {
+                return true
+            }
+        }
+        return false
+    }
+    if is_pnm_ws(b) {
+        pos += 1
+        return true
+    }
+    false
+}
+
+/// Zero-alloc sample scaler converting `0..=maxval` to rounded `0..=255`.
+priv fn scale_pnm_sample(value: u64, maxval: u64) -> u8 {
+    if maxval == 255 {
+        return value.to_u8()
+    }
+    if maxval == 1 {
+        return if value == 0 { 0u8 } else { 255u8 }
+    }
+    let scaled = (value * 255 + maxval / 2) / maxval
+    if scaled > 255 { 255u8 } else { scaled.to_u8() }
+}
+
+@derive(Copy, Eq)
+priv struct PnmHeader {
+    priv kind: u8
+    priv width: u32
+    priv height: u32
+    priv depth: u64
+    priv maxval: u64
+    priv data_offset: u64
+    priv is_blackandwhite: bool
+}
+
+priv fn parse_pam_tupltype(path: str, raw: [u8]) -> (u64, bool) fails { Error } {
+    let t = trim_pam_ws(raw)
+    if slice_eq_ascii(t, "BLACKANDWHITE") {
+        (1u64, true)
+    } else if slice_eq_ascii(t, "GRAYSCALE") {
+        (1u64, false)
+    } else if slice_eq_ascii(t, "BLACKANDWHITE_ALPHA") {
+        (2u64, true)
+    } else if slice_eq_ascii(t, "GRAYSCALE_ALPHA") {
+        (2u64, false)
+    } else if slice_eq_ascii(t, "RGB") {
+        (3u64, false)
+    } else if slice_eq_ascii(t, "RGB_ALPHA") {
+        (4u64, false)
+    } else {
+        fail pnm_decode_err(path, "unsupported PAM TUPLTYPE")
+    }
+}
+
+priv fn parse_pam_header(path: str, data: [u8]) -> PnmHeader fails { Error } {
+    let limit = if data.len() > MAX_PNM_HEADER_BYTES { MAX_PNM_HEADER_BYTES } else { data.len() }
+    let pos: u64 = if limit >= 4 && data[0] == 'P' && data[1] == '7' && data[2] == '\r' && data[3] == '\n' {
+        4
+    } else if limit >= 3 && data[0] == 'P' && data[1] == '7' && data[2] == '\n' {
+        3
+    } else {
+        fail pnm_decode_err(path, "invalid PAM signature (expected P7\\n)")
+    }
+
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    let depth: Option<u64> = .None
+    let maxval: Option<u64> = .None
+    let tuple_info: Option<(u64, bool)> = .None
+    let endhdr = false
+
+    while (pos < limit) {
+        let eol = pos
+        let found_nl = false
+        while (eol < limit) {
+            if data[eol] == '\n' {
+                found_nl = true
+                break
+            }
+            eol += 1
+        }
+        if !found_nl {
+            break
+        }
+        let line_end = if eol > pos && data[eol - 1] == '\r' { eol - 1 } else { eol }
+        let line = trim_pam_ws(data[pos..line_end])
+        pos = eol + 1
+        if line.len() == 0 || line[0] == '#' {
+            continue
+        }
+        let split: u64 = 0
+        while (split < line.len() && !is_pam_ws(line[split])) { split += 1 }
+        let key = line[0..split]
+        let rest = line[split..line.len()]
+        if slice_eq_ascii(key, "WIDTH") {
+            if width.is_some() { fail pnm_decode_err(path, "duplicate PAM WIDTH key") }
+            let .Some(v) = parse_exact_pam_number(rest) else {
+                fail pnm_decode_err(path, "invalid PAM WIDTH value")
+            }
+            width = .Some(v)
+        } else if slice_eq_ascii(key, "HEIGHT") {
+            if height.is_some() { fail pnm_decode_err(path, "duplicate PAM HEIGHT key") }
+            let .Some(v) = parse_exact_pam_number(rest) else {
+                fail pnm_decode_err(path, "invalid PAM HEIGHT value")
+            }
+            height = .Some(v)
+        } else if slice_eq_ascii(key, "DEPTH") {
+            if depth.is_some() { fail pnm_decode_err(path, "duplicate PAM DEPTH key") }
+            let .Some(v) = parse_exact_pam_number(rest) else {
+                fail pnm_decode_err(path, "invalid PAM DEPTH value")
+            }
+            depth = .Some(v)
+        } else if slice_eq_ascii(key, "MAXVAL") {
+            if maxval.is_some() { fail pnm_decode_err(path, "duplicate PAM MAXVAL key") }
+            let .Some(v) = parse_exact_pam_number(rest) else {
+                fail pnm_decode_err(path, "invalid PAM MAXVAL value")
+            }
+            maxval = .Some(v)
+        } else if slice_eq_ascii(key, "TUPLTYPE") {
+            if tuple_info.is_some() { fail pnm_decode_err(path, "duplicate PAM TUPLTYPE key") }
+            tuple_info = .Some(parse_pam_tupltype(path, rest)?)
+        } else if slice_eq_ascii(key, "ENDHDR") {
+            if trim_pam_ws(rest).len() > 0 {
+                fail pnm_decode_err(path, "unexpected trailing tokens on PAM ENDHDR line")
+            }
+            endhdr = true
+            break
+        } else {
+            fail pnm_decode_err(path, "unknown PAM header key")
+        }
+    }
+
+    if !endhdr {
+        fail pnm_decode_err(path, "PAM header is missing ENDHDR")
+    }
+    let .Some(w64) = width else { fail pnm_decode_err(path, "PAM header is missing WIDTH") }
+    let .Some(h64) = height else { fail pnm_decode_err(path, "PAM header is missing HEIGHT") }
+    let .Some(d) = depth else { fail pnm_decode_err(path, "PAM header is missing DEPTH") }
+    let .Some(mv) = maxval else { fail pnm_decode_err(path, "PAM header is missing MAXVAL") }
+    if w64 == 0 || w64 > MAX_DIMENSION.to_u64() || h64 == 0 || h64 > MAX_DIMENSION.to_u64() {
+        fail pnm_decode_err(path, "PAM dimensions ${w64}x${h64} outside 1..=$MAX_DIMENSION")
+    }
+    if d < 1 || d > 4 {
+        fail pnm_decode_err(path, "invalid PAM DEPTH $d (expected 1..=4)")
+    }
+    if mv < 1 || mv > 65535 {
+        fail pnm_decode_err(path, "invalid PAM MAXVAL $mv (expected 1..=65535)")
+    }
+    let .Some((expected_depth, is_bw)) = tuple_info else {
+        fail pnm_decode_err(path, "PAM header requires TUPLTYPE")
+    }
+    if d != expected_depth {
+        fail pnm_decode_err(path, "PAM TUPLTYPE does not match DEPTH $d")
+    }
+    if is_bw && mv != 1 {
+        fail pnm_decode_err(path, "PAM BLACKANDWHITE and BLACKANDWHITE_ALPHA require MAXVAL 1")
+    }
+    let _pixels = validate_image_dims(w64.to_u32(), h64.to_u32(), path, "pnm")?
+    PnmHeader {
+        kind: '7',
+        width: w64.to_u32(),
+        height: h64.to_u32(),
+        depth: d,
+        maxval: mv,
+        data_offset: pos,
+        is_blackandwhite: is_bw,
+    }
+}
+
+priv fn parse_pnm_header(path: str, data: [u8]) -> PnmHeader fails { Error } {
+    if data.len() < 3 || data[0] != 'P' {
+        fail pnm_decode_err(path, "invalid or truncated PNM magic")
+    }
+    let variant = data[1]
+    if variant == '7' {
+        return parse_pam_header(path, data)?
+    }
+    if variant < '1' || variant > '6' {
+        fail pnm_decode_err(path, "unsupported PNM magic variant")
+    }
+    if !is_pnm_ws(data[2]) && data[2] != '#' {
+        fail pnm_decode_err(path, "missing whitespace after PNM magic")
+    }
+    let pos: u64 = 2
+    skip_pnm_ws_comments(data, mut pos)
+    let .Some(w64) = parse_pnm_number(data, mut pos) else {
+        fail pnm_decode_err(path, "missing or invalid PNM width")
+    }
+    skip_pnm_ws_comments(data, mut pos)
+    let .Some(h64) = parse_pnm_number(data, mut pos) else {
+        fail pnm_decode_err(path, "missing or invalid PNM height")
+    }
+    if w64 == 0 || w64 > MAX_DIMENSION.to_u64() || h64 == 0 || h64 > MAX_DIMENSION.to_u64() {
+        fail pnm_decode_err(path, "PNM dimensions ${w64}x${h64} outside 1..=$MAX_DIMENSION")
+    }
+    let _pixels = validate_image_dims(w64.to_u32(), h64.to_u32(), path, "pnm")?
+    let maxval: u64 = 1
+    if variant != '1' && variant != '4' {
+        skip_pnm_ws_comments(data, mut pos)
+        let .Some(mv) = parse_pnm_number(data, mut pos) else {
+            fail pnm_decode_err(path, "missing or invalid PNM maxval")
+        }
+        if mv < 1 || mv > 65535 {
+            fail pnm_decode_err(path, "invalid PNM maxval $mv (expected 1..=65535)")
+        }
+        maxval = mv
+    }
+    if variant == '4' || variant == '5' || variant == '6' {
+        if !consume_binary_separator(data, mut pos) {
+            fail pnm_decode_err(path, "binary PNM header must end with one whitespace byte")
+        }
+    }
+    let depth: u64 = if variant == '3' || variant == '6' { 3 } else { 1 }
+    PnmHeader {
+        kind: variant,
+        width: w64.to_u32(),
+        height: h64.to_u32(),
+        depth: depth,
+        maxval: maxval,
+        data_offset: pos,
+        is_blackandwhite: false,
+    }
+}
+
+/// Decode any Netpbm image (P1..P6 or P7 PAM) into reusable `out`, enforcing `pb`
+/// before allocating output storage.
+pub fn decode_pnm_into(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let hdr = parse_pnm_header(path, data)?
+    let format: PixelFormat = match hdr.depth {
+        1 => .Gray8,
+        2 => .GrayAlpha8,
+        3 => .Rgb8,
+        _ => .Rgba8,
+    }
+    let w = hdr.width.to_u64()
+    let h = hdr.height.to_u64()
+    let pixel_count = w * h
+    let out_len = checked_frame_bytes(hdr.width, hdr.height, hdr.depth, "pnm decode")?
+
+    let _reserved = reset_bytes_exact(mut out, out_len, mut pb, "pnm decode output")?
+    let pos = hdr.data_offset
+    let total = data.len()
+
+    match hdr.kind {
+        '1' => {
+            // ASCII PBM: 0 = white (255), 1 = black (0); supports spaced and packed tokens.
+            let produced: u64 = 0
+            while (produced < pixel_count) {
+                if (produced & 4095) == 0 { check_cancelled(cancel)? }
+                skip_pnm_ws_comments(data, mut pos)
+                if pos >= total {
+                    fail pnm_decode_err(path, "truncated ASCII PBM raster")
+                }
+                let start = pos
+                while (pos < total && !is_pnm_ws(data[pos]) && data[pos] != '#') {
+                    let b = data[pos]
+                    if b != '0' && b != '1' {
+                        fail pnm_decode_err(path, "invalid PBM bit token")
+                    }
+                    if produced < pixel_count {
+                        out.push_byte(if b == '1' { 0u8 } else { 255u8 })
+                        produced += 1
+                    }
+                    pos += 1
+                }
+                if pos == start {
+                    fail pnm_decode_err(path, "missing PBM bit token")
+                }
+            }
+        },
+        '4' => {
+            // Raw binary PBM: MSB-first, 8 pixels/byte, row-padded to byte boundary; 0=white, 1=black.
+            let row_bytes = match checked_div_ceil_u64(w, 8) {
+                .Some(v) => v,
+                .None => fail pnm_decode_err(path, "PBM row byte size overflow"),
+            }
+            let packed_bytes = match checked_mul_u64(row_bytes, h) {
+                .Some(v) => v,
+                .None => fail pnm_decode_err(path, "PBM raster size overflow"),
+            }
+            if pos > total || packed_bytes > total - pos {
+                fail pnm_decode_err(path, "truncated binary PBM raster")
+            }
+            let y: u64 = 0
+            while (y < h) {
+                if (y & 63) == 0 { check_cancelled(cancel)? }
+                let row_off = pos + y * row_bytes
+                let x: u64 = 0
+                while (x < w) {
+                    let byte_val = data[row_off + (x / 8)]
+                    let bit = (byte_val >> (7 - (x & 7).to_u8())) & 1u8
+                    out.push_byte(if bit == 1u8 { 0u8 } else { 255u8 })
+                    x += 1
+                }
+                y += 1
+            }
+        },
+        '2' | '3' => {
+            let samples = out_len
+            let i: u64 = 0
+            while (i < samples) {
+                if (i & 4095) == 0 { check_cancelled(cancel)? }
+                skip_pnm_ws_comments(data, mut pos)
+                let .Some(val) = parse_pnm_number(data, mut pos) else {
+                    fail pnm_decode_err(path, "missing or invalid ASCII PNM sample")
+                }
+                if pos < total && !is_pnm_ws(data[pos]) && data[pos] != '#' {
+                    fail pnm_decode_err(path, "invalid trailing byte in ASCII PNM sample")
+                }
+                if val > hdr.maxval {
+                    fail pnm_decode_err(path, "PNM sample $val exceeds maxval ${hdr.maxval}")
+                }
+                out.push_byte(scale_pnm_sample(val, hdr.maxval))
+                i += 1
+            }
+        },
+        '5' | '6' | '7' => {
+            let bps: u64 = if hdr.maxval >= 256 { 2 } else { 1 }
+            let raster_bytes = match checked_mul_u64(out_len, bps) {
+                .Some(v) => v,
+                .None => fail pnm_decode_err(path, "PNM raster byte size overflow"),
+            }
+            if pos > total || raster_bytes > total - pos {
+                fail pnm_decode_err(path, "truncated binary PNM/PAM raster")
+            }
+            if bps == 1 && hdr.maxval == 255 {
+                out.push_bytes(data[pos..(pos + out_len)])
+            } else if bps == 1 {
+                let i: u64 = 0
+                while (i < out_len) {
+                    if (i & 4095) == 0 { check_cancelled(cancel)? }
+                    let val = data[pos + i].to_u64()
+                    if val > hdr.maxval {
+                        fail pnm_decode_err(path, "PNM sample $val exceeds maxval ${hdr.maxval}")
+                    }
+                    out.push_byte(scale_pnm_sample(val, hdr.maxval))
+                    i += 1
+                }
+            } else {
+                let i: u64 = 0
+                while (i < out_len) {
+                    if (i & 4095) == 0 { check_cancelled(cancel)? }
+                    let off = pos + i * 2
+                    let val = ((data[off].to_u64() << 8) | data[off + 1].to_u64())
+                    if val > hdr.maxval {
+                        fail pnm_decode_err(path, "PNM 16-bit sample $val exceeds maxval ${hdr.maxval}")
+                    }
+                    out.push_byte(scale_pnm_sample(val, hdr.maxval))
+                    i += 1
+                }
+            }
+        },
+        _ => fail pnm_decode_err(path, "unsupported PNM format"),
+    }
+
+    FrameMeta { width: hdr.width, height: hdr.height, format: format }
+}
+
+/// Encode an 8-bit frame into canonical binary Netpbm/PAM inside reusable `out`:
+/// `Gray8` -> `P5`, `Rgb8` -> `P6`, `GrayAlpha8` -> `P7 GRAYSCALE_ALPHA`, `Rgba8` -> `P7 RGB_ALPHA`.
+pub fn encode_pnm_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    match meta.format {
+        .Gray8 => encode_pgm_p5_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Rgb8 => encode_ppm_p6_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .GrayAlpha8 | .Rgba8 => encode_pam_p7_into(path, pixels, meta, mut out, mut pb, cancel)?,
+    }
+}
+
+/// Encode `Gray8` pixels as binary `P5` PGM (`maxval 255`).
+pub fn encode_pgm_p5_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Gray8 {
+        fail pnm_encode_err(path, "P5 PGM requires Gray8 pixels")
+    }
+    let expected = meta.byte_len("pgm p5 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let hdr = "P5\n${meta.width} ${meta.height}\n255\n"
+    let total = match checked_add_u64(hdr.len(), expected) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P5 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p5 encode")?
+    out.push_str(hdr)
+    out.push_bytes(pixels)
+}
+
+/// Encode `Rgb8` pixels as binary `P6` PPM (`maxval 255`).
+pub fn encode_ppm_p6_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Rgb8 {
+        fail pnm_encode_err(path, "P6 PPM requires Rgb8 pixels")
+    }
+    let expected = meta.byte_len("ppm p6 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let hdr = "P6\n${meta.width} ${meta.height}\n255\n"
+    let total = match checked_add_u64(hdr.len(), expected) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P6 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p6 encode")?
+    out.push_str(hdr)
+    out.push_bytes(pixels)
+}
+
+/// Encode any 8-bit frame as binary `P7` PAM (`MAXVAL 255`).
+pub fn encode_pam_p7_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    let expected = meta.byte_len("pam p7 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let (depth, tuple_type) = match meta.format {
+        .Gray8 => (1u64, "GRAYSCALE"),
+        .GrayAlpha8 => (2u64, "GRAYSCALE_ALPHA"),
+        .Rgb8 => (3u64, "RGB"),
+        .Rgba8 => (4u64, "RGB_ALPHA"),
+    }
+    let hdr = "P7\nWIDTH ${meta.width}\nHEIGHT ${meta.height}\nDEPTH $depth\nMAXVAL 255\nTUPLTYPE $tuple_type\nENDHDR\n"
+    let total = match checked_add_u64(hdr.len(), expected) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P7 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p7 encode")?
+    out.push_str(hdr)
+    out.push_bytes(pixels)
+}
+
+/// Encode bilevel `Gray8` pixels (`0` or `255`) as ASCII `P1` PBM (`0`=white, `1`=black).
+pub fn encode_pbm_p1_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Gray8 {
+        fail pnm_encode_err(path, "P1 PBM requires bilevel Gray8 pixels")
+    }
+    let expected = meta.byte_len("pbm p1 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let hdr = "P1\n${meta.width} ${meta.height}\n"
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let body_bytes = match checked_mul_u64(h, w * 2) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P1 output size overflow"),
+    }
+    let total = match checked_add_u64(hdr.len(), body_bytes) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P1 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p1 encode")?
+    out.push_str(hdr)
+    let y: u64 = 0
+    while (y < h) {
+        if (y & 63) == 0 { check_cancelled(cancel)? }
+        let x: u64 = 0
+        while (x < w) {
+            let v = pixels[y * w + x]
+            if v == 0 {
+                out.push_byte('1')
+            } else if v == 255 {
+                out.push_byte('0')
+            } else {
+                fail pnm_encode_err(path, "P1 PBM requires pixel value 0 or 255, got $v")
+            }
+            if x + 1 < w { out.push_byte(' ') } else { out.push_byte('\n') }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Encode bilevel `Gray8` pixels (`0` or `255`) as binary `P4` PBM (`0`=white, `1`=black).
+pub fn encode_pbm_p4_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Gray8 {
+        fail pnm_encode_err(path, "P4 PBM requires bilevel Gray8 pixels")
+    }
+    let expected = meta.byte_len("pbm p4 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let row_bytes = match checked_div_ceil_u64(w, 8) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P4 row size overflow"),
+    }
+    let body_bytes = match checked_mul_u64(row_bytes, h) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P4 output size overflow"),
+    }
+    let hdr = "P4\n${meta.width} ${meta.height}\n"
+    let total = match checked_add_u64(hdr.len(), body_bytes) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P4 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p4 encode")?
+    out.push_str(hdr)
+    let y: u64 = 0
+    while (y < h) {
+        if (y & 63) == 0 { check_cancelled(cancel)? }
+        let x: u64 = 0
+        while (x < w) {
+            let acc: u8 = 0
+            let bit: u64 = 0
+            while (bit < 8 && x + bit < w) {
+                let v = pixels[y * w + x + bit]
+                if v == 0 {
+                    acc = acc | (1u8 << (7 - bit.to_u8()))
+                } else if v != 255 {
+                    fail pnm_encode_err(path, "P4 PBM requires pixel value 0 or 255, got $v")
+                }
+                bit += 1
+            }
+            out.push_byte(acc)
+            x += 8
+        }
+        y += 1
+    }
+}
+
+/// Encode `Gray8` pixels as ASCII `P2` PGM (`maxval 255`).
+pub fn encode_pgm_p2_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Gray8 {
+        fail pnm_encode_err(path, "P2 PGM requires Gray8 pixels")
+    }
+    let expected = meta.byte_len("pgm p2 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let hdr = "P2\n${meta.width} ${meta.height}\n255\n"
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let max_body = match checked_mul_u64(expected, 4) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P2 output size overflow"),
+    }
+    let total = match checked_add_u64(hdr.len(), max_body) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P2 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p2 encode")?
+    out.push_str(hdr)
+    let y: u64 = 0
+    while (y < h) {
+        if (y & 63) == 0 { check_cancelled(cancel)? }
+        let x: u64 = 0
+        while (x < w) {
+            out.push_u64(pixels[y * w + x].to_u64())
+            if x + 1 < w { out.push_byte(' ') } else { out.push_byte('\n') }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Encode `Rgb8` pixels as ASCII `P3` PPM (`maxval 255`).
+pub fn encode_ppm_p3_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled(cancel)?
+    if meta.format != .Rgb8 {
+        fail pnm_encode_err(path, "P3 PPM requires Rgb8 pixels")
+    }
+    let expected = meta.byte_len("ppm p3 encode")?
+    if pixels.len() != expected {
+        fail pnm_encode_err(path, "pixel buffer length mismatch")
+    }
+    let hdr = "P3\n${meta.width} ${meta.height}\n255\n"
+    let w = meta.width.to_u64()
+    let h = meta.height.to_u64()
+    let max_body = match checked_mul_u64(expected, 4) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P3 output size overflow"),
+    }
+    let total = match checked_add_u64(hdr.len(), max_body) {
+        .Some(v) => v,
+        .None => fail pnm_encode_err(path, "P3 output size overflow"),
+    }
+    let _ = reset_bytes_exact(mut out, total, mut pb, "pnm p3 encode")?
+    out.push_str(hdr)
+    let y: u64 = 0
+    while (y < h) {
+        if (y & 63) == 0 { check_cancelled(cancel)? }
+        let x: u64 = 0
+        while (x < w) {
+            let off = (y * w + x) * 3
+            out.push_u64(pixels[off].to_u64())
+            out.push_byte(' ')
+            out.push_u64(pixels[off + 1].to_u64())
+            out.push_byte(' ')
+            out.push_u64(pixels[off + 2].to_u64())
+            if x + 1 < w { out.push_byte(' ') } else { out.push_byte('\n') }
+            x += 1
+        }
+        y += 1
+    }
+}

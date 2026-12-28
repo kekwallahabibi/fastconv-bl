@@ -713,6 +713,16 @@ priv fn latch_fatal(mut r: Reader, err: DecodingError) -> DecodingError {
     clone_decoding_error(err)
 }
 
+/// Return bytes retained by parsed pre-IDAT metadata (palette/tRNS) on this reader.
+pub fn Reader.metadata_bytes(r: Reader) -> u64 {
+    metadata_bytes(r.info)
+}
+
+/// Update the remaining memory limit before decoding frames (e.g. after reserving caller output).
+pub fn Reader.set_limits(mut r: Reader, limits: Limits) {
+    r.limits = limits
+}
+
 /// Return a zero-copy view of parsed header metadata.
 pub fn Reader.info(r: Reader) -> view Info from { r } {
     r.info
