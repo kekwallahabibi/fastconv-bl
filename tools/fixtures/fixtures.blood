@@ -93,7 +93,7 @@ pub fn parse_strict_u64(raw: str, max_val: u64) -> Option<u64> {
             return .None
         }
         let d = (b - '0').to_u64()
-        if val > (max_val - d) / 10u64 {
+        if d > max_val || val > (max_val - d) / 10u64 {
             return .None
         }
         val = val * 10u64 + d

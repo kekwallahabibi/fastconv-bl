@@ -211,6 +211,54 @@ test "staging real TempDir verifies 0o600 owner-only permissions and zero orphan
         for e in std.sys.Fs.list(base)? {
             assert !e.name.ends_with(".tmp")
         }
+
+        // Atomic NoReplace refuses competing publication and existing 0o600 files without modifying winner.
+        let p_nr = "$base/noreplace.bin"
+        let nr_a = StagingTarget.reserve_with_policy(p_nr, 10u64, false, .NoReplace)?
+        let nr_b = match (try { StagingTarget.reserve_with_policy(p_nr, 11u64, false, .NoReplace)? }) {
+            .Ok(s) => s,
+            .Err(err) => {
+                StagingTarget.abort(move nr_a)
+                fail err
+            },
+        }
+        let nr_a_res = try { write_and_commit_checked(move nr_a, std.bytes.of_str("winner").view_of())? }
+        match nr_a_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                StagingTarget.abort(move nr_b)
+                fail err
+            },
+        }
+        let nr_b_res = try { write_and_commit_checked(move nr_b, std.bytes.of_str("loser").view_of())? }
+        assert nr_b_res is .Err(.Io { kind: .Exists, .. })
+        assert std.sys.Fs.read_text(p_nr)? == "winner"
+        match (try { StagingTarget.reserve_with_policy(p_nr, 12u64, false, .NoReplace)? }) {
+            .Ok(st) => {
+                StagingTarget.abort(move st)
+                assert false
+            },
+            .Err(err) => assert err is .Io { kind: .Exists, .. },
+        }
+        for e in std.sys.Fs.list(base)? {
+            assert !e.name.ends_with(".tmp")
+        }
+    }
+}
+
+test "encode_pnm_subtype_into enforces requested Netpbm subtype strictly" {
+    provide { std.tasks.PoolTasks } {
+        let budget = fastconv.domain.ResourceBudget.from_limits(1024u64 * 1024u64, 1024u64 * 1024u64, 1u32)?
+        let pb = PeakBudget.from_budget(budget)
+        let rgb: [u8; 3] = [10, 20, 30]
+        let meta = FrameMeta { width: 1u32, height: 1u32, format: .Rgb8 }
+        let out = std.bytes.Bytes.new()
+        assert (try { encode_pnm_subtype_into("out.pgm", rgb, meta, .Pgm, mut out, mut pb, .None)? }) is .Err(.EncodeFailed { .. })
+        assert (try { encode_pnm_subtype_into("out.pbm", rgb, meta, .Pbm, mut out, mut pb, .None)? }) is .Err(.EncodeFailed { .. })
+        encode_pnm_subtype_into("out.ppm", rgb, meta, .Ppm, mut out, mut pb, .None)?
+        assert out.view_of()[0] == 'P' && out.view_of()[1] == '6'
+        encode_pnm_subtype_into("out.pam", rgb, meta, .Pam, mut out, mut pb, .None)?
+        assert out.view_of()[0] == 'P' && out.view_of()[1] == '7'
     }
 }
 

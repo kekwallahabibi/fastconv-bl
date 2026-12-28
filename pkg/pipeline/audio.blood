@@ -496,6 +496,31 @@ pub fn convert_wav_file_with_scratch(
     mut scratch: CodecScratch,
     staging_tag: u64,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_wav_file_with_policy(
+        source_path,
+        target_path,
+        container_override,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        .Replace,
+    )?
+}
+
+/// Convert a WAV file atomically with explicit `PublishPolicy`.
+pub fn convert_wav_file_with_policy(
+    source_path: str,
+    target_path: str,
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let work_cap = scratch.work_retained_bytes() catch {
         err => {
             finish_progress_for_error(progress, err)
@@ -549,7 +574,7 @@ pub fn convert_wav_file_with_scratch(
             fail err
         },
     }
-    let staging_res = try { StagingTarget.reserve(target_path, staging_tag, true)? }
+    let staging_res = try { StagingTarget.reserve_with_policy(target_path, staging_tag, true, publish_policy)? }
     let staging = match staging_res {
         .Ok(s) => s,
         .Err(err) => {

@@ -185,6 +185,7 @@ priv fn decode_to_raw(
 priv fn validate_output_media(
     out_path: str,
     expected_ref: fastconv.probe.ProbedMedia,
+    expected_image_fmt: Option<fastconv.domain.ImageFormat>,
     is_audio: bool,
     ref_raw: str,
     tmp_raw: str,
@@ -198,12 +199,23 @@ priv fn validate_output_media(
     }
     match (expected_ref, probed) {
         (.Image(exp), .Image(got)) => {
+            if expected_image_fmt is .Some(req_fmt) {
+                if got.format != req_fmt {
+                    let got_ext = fastconv.domain.image_extension(got.format)
+                    let req_ext = fastconv.domain.image_extension(req_fmt)
+                    fail bench_err("output format mismatch: got '$got_ext', expected '$req_ext'")
+                }
+            }
             if got.dimensions.width() != exp.dimensions.width() ||
                got.dimensions.height() != exp.dimensions.height() {
                 fail bench_err("output dimension mismatch: got ${got.dimensions.width()}x${got.dimensions.height()}, expected ${exp.dimensions.width()}x${exp.dimensions.height()}")
             }
         },
         (.Audio(exp), .Audio(got)) => {
+            if got.format != .Wav {
+                let got_ext = fastconv.domain.audio_extension(got.format)
+                fail bench_err("output audio format mismatch: got '$got_ext', expected 'wav'")
+            }
             if got.sample_rate != exp.sample_rate || got.channels != exp.channels {
                 fail bench_err("output audio mismatch: got ${got.sample_rate}Hz/${got.channels}ch, expected ${exp.sample_rate}Hz/${exp.channels}ch")
             }
@@ -242,7 +254,7 @@ priv fn ensure_bmp_fixture(
 priv fn print_header(
     fastconv_bin: str,
     ffmpeg_line: str,
-) -> () needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let hostname = std.sys.Env.hostname() catch {
         err => {
             std.sys.Stdio.eprintln("fastconv-bench: warning: failed reading hostname: ${std.sys.IoKind.message(err.kind)}")
@@ -259,7 +271,7 @@ priv fn print_header(
     let cpu = std.sys.Env.var("BLOOD_CPU") ?? "default (x86-64-v3)"
     let canonical = if is_canonical_host(hostname, ffmpeg_line) { "yes" } else { "no" }
     let hdr = "=== fastconv-bench 0.1.0 ===\nhost: $hostname\nblood: $blood_ver\nffmpeg: $ffmpeg_line\nBLOOD_CPU: $cpu\nprofile: external binary ($fastconv_bin)\nCANONICAL: $canonical\n\n"
-    let _ = write_stdout(hdr)
+    write_stdout(hdr)
 }
 
 priv struct SideResult {
@@ -274,6 +286,7 @@ priv fn run_one_side(
     cmd_args: [str],
     out_path: str,
     expected_ref: fastconv.probe.ProbedMedia,
+    expected_image_fmt: Option<fastconv.domain.ImageFormat>,
     is_audio: bool,
     ref_raw: str,
     tmp_raw: str,
@@ -302,7 +315,7 @@ priv fn run_one_side(
             },
         }
         let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
-        let val_res = try { validate_output_media(out_path, expected_ref, is_audio, ref_raw, tmp_raw, is_lossless)? }
+        let val_res = try { validate_output_media(out_path, expected_ref, expected_image_fmt, is_audio, ref_raw, tmp_raw, is_lossless)? }
         remove_quiet(tmp_raw)
         match val_res {
             .Ok((bytes, quality)) => {
@@ -377,13 +390,13 @@ priv fn run_case(
         },
     }
 
-    let (fc_ext, fc_extra, ff_args_opt): (str, Vec<str>, Option<Vec<str>>) = match c {
-        .PngToBmp => ("bmp", ["--to", "bmp"], .Some(["-c:v", "bmp"])),
-        .BmpToPng => ("png", ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
-        .PngToJpgQ90 => ("jpg", ["--to", "jpg", "--quality", "90"], .Some(["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p"])),
-        .JpgToPng => ("png", ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
-        .PngToQoi => ("qoi", ["--to", "qoi"], if has_ffmpeg_qoi { .Some(["-c:v", "qoi"]) } else { .None }),
-        .WavToWav => ("wav", ["--to", "wav"], .Some(["-c:a", "pcm_s16le"])),
+    let (fc_ext, expected_image_fmt, fc_extra, ff_args_opt): (str, Option<fastconv.domain.ImageFormat>, Vec<str>, Option<Vec<str>>) = match c {
+        .PngToBmp => ("bmp", .Some(.Bmp), ["--to", "bmp"], .Some(["-c:v", "bmp"])),
+        .BmpToPng => ("png", .Some(.Png), ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
+        .PngToJpgQ90 => ("jpg", .Some(.Jpeg), ["--to", "jpg", "--quality", "90"], .Some(["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p"])),
+        .JpgToPng => ("png", .Some(.Png), ["--to", "png"], .Some(["-c:v", "png", "-compression_level", "6"])),
+        .PngToQoi => ("qoi", .Some(.Qoi), ["--to", "qoi"], if has_ffmpeg_qoi { .Some(["-c:v", "qoi"]) } else { .None }),
+        .WavToWav => ("wav", .None, ["--to", "wav"], .Some(["-c:a", "pcm_s16le"])),
     }
 
     let fc_out = std.path.join(run_dir, "${name}_blood.$fc_ext")
@@ -396,6 +409,7 @@ priv fn run_case(
         fc_cmd,
         fc_out,
         expected_ref,
+        expected_image_fmt,
         is_audio,
         ref_raw,
         tmp_raw,
@@ -419,6 +433,7 @@ priv fn run_case(
                 ff_cmd,
                 ff_out,
                 expected_ref,
+                expected_image_fmt,
                 is_audio,
                 ref_raw,
                 tmp_raw,
@@ -447,8 +462,8 @@ priv fn run_case(
     }
     let quality_note = if c == .PngToJpgQ90 { " [note: fastconv q90 vs ffmpeg mjpeg -q:v 3 yuvj420p]" } else { "" }
     let report = "case=$name blood=${format_ms_opt(blood_med)} (${blood_res.last_bytes} B, ${blood_res.last_quality})$b_err_note | $ff_line$quality_note\n"
-    let _ = write_stdout(report)
-    ok
+    let wrote = write_stdout(report)
+    ok && wrote
 }
 
 priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -500,7 +515,9 @@ priv fn run_bench(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     defer { remove_tree_quiet(run_dir) }
 
-    print_header(args.fastconv_bin, ffmpeg_line)
+    if !print_header(args.fastconv_bin, ffmpeg_line) {
+        return 1
+    }
     let all_ok = true
     for c in args.cases {
         if !run_case(c, args, run_dir, has_ffmpeg_qoi) {

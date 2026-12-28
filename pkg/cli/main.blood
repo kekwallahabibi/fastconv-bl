@@ -46,7 +46,7 @@ priv fn run_convert(
             return 2
         },
     }
-    let host = fastconv.probe.probe_host() catch {
+    let host = fastconv.probe.probe_host_with_threads(args.threads) catch {
         err => {
             let msg = fastconv.probe.error_message(err)
             std.sys.Stdio.eprintln("fastconv-bl: $msg")
@@ -73,13 +73,14 @@ priv fn run_convert(
         },
     }
     let exec_res = try {
-        fastconv.pipeline.execute_plan(
+        fastconv.pipeline.execute_plan_noreplace(
             plan,
             args.input,
             args.output,
             budget,
             .None,
             .None,
+            args.pnm_subtype,
         )?
     }
     match exec_res {

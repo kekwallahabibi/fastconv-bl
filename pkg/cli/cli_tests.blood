@@ -59,6 +59,8 @@ test "parse_cli treats args[0] as first user argument" {
     assert parse_cli(["probe", "-h"])? == .HelpProbe
     assert parse_cli(["convert", "--help"])? == .HelpConvert
     assert parse_cli(["convert", "-h"])? == .HelpConvert
+    assert parse_cli(["convert", "in.png", "out.png", "--help"])? == .HelpConvert
+    assert parse_cli(["convert", "in.png", "out.png", "-h"])? == .HelpConvert
     assert parse_cli(["version"])? == .Version
     assert parse_cli(["-V"])? == .Version
     assert parse_cli(["--version"])? == .Version
@@ -113,6 +115,7 @@ test "convert flag parsing supports before/after positionals and equals form" {
     match b {
         .Convert(c) => {
             assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Auto
             assert c.lossless
             assert c.quality == .None
             assert c.threads == .Some(256u32)
@@ -120,6 +123,28 @@ test "convert flag parsing supports before/after positionals and equals form" {
         },
         _ => assert false,
     }
+    let pgm = parse_cli(["convert", "a.png", "b.pgm"])?
+    match pgm {
+        .Convert(c) => {
+            assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Pgm
+        },
+        _ => assert false,
+    }
+    let ppm_ov = parse_cli(["convert", "a.png", "b.pgm", "--to", "ppm"])?
+    match ppm_ov {
+        .Convert(c) => {
+            assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Ppm
+        },
+        _ => assert false,
+    }
+    // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
+    assert parse_strict_u64("9", 5u64) == .None
+    assert parse_strict_u64("5", 5u64) == .Some(5u64)
+    // `--help` after `--` is positional, and `--to --help` consumes `--help` as value.
+    assert (try { parse_cli(["convert", "--", "in.png", "--help"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "--to", "--help", "in.png", "out.png"])? }) is .Err(_)
     // Duplicate, missing value, unknown flag, extra positional.
     assert (try { parse_cli(["convert", "a.png", "b.png", "--to", "png", "--to", "bmp"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--quality"])? }) is .Err(_)

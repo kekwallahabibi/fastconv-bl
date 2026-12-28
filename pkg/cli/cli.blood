@@ -26,10 +26,16 @@ pub struct ConvertArgs {
     pub input: str
     pub output: str
     pub target_format: TargetFormat
+    pub pnm_subtype: fastconv.pipeline.PnmSubtype
     pub quality: Option<u8>
     pub lossless: bool
     pub threads: Option<u32>
     pub backend: fastconv.domain.BackendChoice
+}
+
+priv enum ConvertParse {
+    Help,
+    Args(ConvertArgs),
 }
 
 /// Parsed top-level CLI action (`std.os.args()[0]` is the first user argument).
@@ -138,7 +144,7 @@ pub fn parse_strict_u64(raw: str, max_val: u64) -> Option<u64> {
             return .None
         }
         let d = (b - '0').to_u64()
-        if val > (max_val - d) / 10u64 {
+        if d > max_val || val > (max_val - d) / 10u64 {
             return .None
         }
         val = val * 10u64 + d
@@ -208,8 +214,26 @@ priv fn take_flag_value(
     }
 }
 
+/// Extract the requested Netpbm subtype from a normalized format token.
+pub fn parse_pnm_subtype(raw: str) -> fastconv.pipeline.PnmSubtype {
+    match normalize_format_token(raw) {
+        "pbm" => .Pbm,
+        "pgm" => .Pgm,
+        "ppm" => .Ppm,
+        "pam" => .Pam,
+        _ => .Auto,
+    }
+}
+
 /// Parse `convert` arguments (after the leading `"convert"` token).
 pub fn parse_convert_args(args: [str]) -> ConvertArgs fails { Error } {
+    match parse_convert_action(args)? {
+        .Help => fail cli_err("unexpected help flag"),
+        .Args(cargs) => cargs,
+    }
+}
+
+priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     let pos: Vec<str> = []
     let to_raw: Option<str> = .None
     let quality: Option<u8> = .None
@@ -229,6 +253,12 @@ pub fn parse_convert_args(args: [str]) -> ConvertArgs fails { Error } {
         if !end_of_flags && arg.starts_with("-") && arg != "-" {
             let (flag, inline_val) = split_flag_eq(arg)
             match flag {
+                "-h" | "--help" => {
+                    if inline_val.is_some() {
+                        fail cli_err("$flag does not take a value")
+                    }
+                    return .Help
+                },
                 "--to" => {
                     if to_raw.is_some() {
                         fail cli_err("duplicate flag --to")
@@ -306,16 +336,22 @@ pub fn parse_convert_args(args: [str]) -> ConvertArgs fails { Error } {
         },
     }
     let target_format = parse_phase1_target_format(target_token)?
+    let pnm_subtype: fastconv.pipeline.PnmSubtype = if target_format == .Image(.Pnm) {
+        parse_pnm_subtype(target_token)
+    } else {
+        .Auto
+    }
     let backend = backend_opt ?? .Auto
-    ConvertArgs {
+    .Args(ConvertArgs {
         input: input,
         output: output,
         target_format: target_format,
+        pnm_subtype: pnm_subtype,
         quality: quality,
         lossless: lossless,
         threads: threads,
         backend: backend,
-    }
+    })
 }
 
 /// Parse complete CLI argv (`std.os.args()`, where index 0 is the first user arg).
@@ -358,11 +394,9 @@ pub fn parse_cli(args: [str]) -> Action fails { Error } {
             }
             .Probe { input: args[1].clone() }
         },
-        "convert" => {
-            if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
-                return .HelpConvert
-            }
-            .Convert(parse_convert_args(args[1..args.len()])?)
+        "convert" => match parse_convert_action(args[1..args.len()])? {
+            .Help => .HelpConvert,
+            .Args(cargs) => .Convert(cargs),
         },
         other => fail cli_err("unknown command '$other' (run 'fastconv-bl --help' for usage)"),
     }

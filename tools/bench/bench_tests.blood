@@ -47,9 +47,16 @@ test "ffmpeg -encoders parsing checks V..... flags and exact name" {
 
 test "canonical host gate requires SCHWARZBAER2 and ffmpeg n9.1" {
     assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1 Copyright (c) FFmpeg")
+    assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1-1-gabcdef Copyright (c) FFmpeg")
+    assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1.0 Copyright (c) FFmpeg")
+    assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.10 Copyright (c) FFmpeg")
+    assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version 6.1.1 (built with n9.1)")
     assert !is_canonical_host("botop2-MD", "ffmpeg version n9.1 Copyright (c) FFmpeg")
     assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version 6.1.1-3ubuntu5 Copyright")
     assert !is_canonical_host("botop1-HP", "ffmpeg version 6.1.1")
+    // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
+    assert parse_strict_u64("9", 5u64) == .None
+    assert parse_strict_u64("5", 5u64) == .Some(5u64)
 }
 
 test "bench CLI parsing covers help, version, defaults, reps, and cases CSV" {

@@ -163,7 +163,7 @@ pub fn parse_strict_u64(raw: str, max_val: u64) -> Option<u64> {
             return .None
         }
         let d = (b - '0').to_u64()
-        if val > (max_val - d) / 10u64 {
+        if d > max_val || val > (max_val - d) / 10u64 {
             return .None
         }
         val = val * 10u64 + d
@@ -352,9 +352,37 @@ pub fn ffmpeg_has_video_encoder(encoders_stdout: str, encoder_name: str) -> bool
     false
 }
 
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 /// Return true ONLY for canonical benchmark placement (`SCHWARZBAER2` + `ffmpeg n9.1`).
+/// Compares the exact token following `version` so e.g. `n9.10` is rejected.
 pub fn is_canonical_host(hostname: str, ffmpeg_version_line: str) -> bool {
-    hostname.trim() == "SCHWARZBAER2" && ffmpeg_version_line.contains("n9.1")
+    if hostname.trim() != "SCHWARZBAER2" {
+        return false
+    }
+    let n = ffmpeg_version_line.len()
+    let i: u64 = 0
+    let prev_was_version = false
+    while (i < n) {
+        while (i < n && is_ascii_ws(ffmpeg_version_line.byte(i))) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while (i < n && !is_ascii_ws(ffmpeg_version_line.byte(i))) {
+            i += 1
+        }
+        let tok = ffmpeg_version_line[start..i]
+        if prev_was_version {
+            return tok == "n9.1" || tok.starts_with("n9.1-") || tok.starts_with("n9.1.")
+        }
+        prev_was_version = tok == "version"
+    }
+    false
 }
 
 /// Compute the median of a complete sample slice in nanoseconds (`.None` if empty).
