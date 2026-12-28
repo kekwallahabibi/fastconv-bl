@@ -117,7 +117,6 @@ pub fn Indexing.with_partial_len(idx: Indexing, len: u64) -> Indexing {
 pub struct SincInterpolationParameters {
     pub sinc_len: u64
     pub f_cutoff: Option<f32>
-    pub oversampling_factor: u64
 }
 
 /// Default sinc parameters: 256 total taps (128 per side), automatic cutoff.
@@ -125,7 +124,6 @@ pub fn SincInterpolationParameters.default() -> SincInterpolationParameters {
     SincInterpolationParameters {
         sinc_len: 256,
         f_cutoff: .None,
-        oversampling_factor: 128,
     }
 }
 
@@ -267,7 +265,7 @@ pub fn Fft.new(
             let params = SincInterpolationParameters.default()
             let _ = kernel_layout(ratio, 1.0, params)?
             let chunk_out = output_frames_for(chunk_size, ratio, 2)?
-            let engine = sinc_new(ratio, 1.0, params, chunk_size, nbr_channels)?
+            let engine = sinc_new(ratio, 1.0, params, chunk_size, nbr_channels, chunk_out)?
             Fft {
                 engine: .Sinc { engine: engine },
                 chunk_in: chunk_size,
@@ -310,6 +308,10 @@ pub fn Fft.peak_bytes(
 }
 
 /// Process one input buffer into `output`, returning `(input_frames_consumed, output_frames_written)`.
+///
+/// Writes at most `output_frames_max()` frames per call. If the engine's bounded
+/// pending buffer is full, fewer than `input.frames()` may be consumed; drain
+/// ready output before supplying more input.
 pub fn Fft.process_into_buffer(
     mut r: Fft,
     input: InterleavedOwned,
@@ -412,6 +414,7 @@ pub fn Async.new_sinc(
         parameters,
         chunk_size,
         nbr_channels,
+        out_max,
     )?
     Async {
         engine: engine,
@@ -448,6 +451,10 @@ pub fn Async.peak_bytes(
 }
 
 /// Process one input buffer into `output`, returning `(input_frames_consumed, output_frames_written)`.
+///
+/// Writes at most `output_frames_max()` frames per call. If the engine's bounded
+/// pending buffer is full, fewer than `input.frames()` may be consumed; drain
+/// ready output before supplying more input.
 pub fn Async.process_into_buffer(
     mut r: Async,
     input: InterleavedOwned,
@@ -677,13 +684,16 @@ priv fn prune_history(
     if keep_from <= hist_start {
         return
     }
-    let drop_frames = i64_to_u64(std.i64.saturating_sub(keep_from, hist_start))
+    let avail_samples = std.u64.saturating_sub(history.len(), hist_base)
+    let avail_frames = avail_samples / channels
+    let wanted_frames = i64_to_u64(std.i64.saturating_sub(keep_from, hist_start))
+    let drop_frames = std.num.min(wanted_frames, avail_frames)
     let drop_samples = std.u64.saturating_mul(drop_frames, channels)
     if drop_samples == 0 {
         return
     }
     hist_base = std.u64.saturating_add(hist_base, drop_samples)
-    hist_start = keep_from
+    hist_start = std.i64.saturating_add(hist_start, u64_to_i64_sat(drop_frames))
     if hist_base >= COMPACT_AFTER_ELEMENTS {
         let count = std.num.min(hist_base, history.len())
         if count > 0 {

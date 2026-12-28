@@ -31,6 +31,8 @@ priv struct SincEngine {
     taps: u64
     half: i64
     tap_lo: i64
+    out_max: u64
+    max_pending_frames: u64
 }
 
 priv fn sinc_new(
@@ -39,11 +41,14 @@ priv fn sinc_new(
     parameters: SincInterpolationParameters,
     chunk: u64,
     channels: u64,
+    out_max: u64,
 ) -> SincEngine fails { Error } {
     let layout = kernel_layout(ratio, max_rel_ratio, parameters)?
     let cutoff = layout.0
     let radius = layout.1
     let peak = sinc_peak_bytes(radius, chunk, channels)
+    let support = std.u64.saturating_mul(std.f64.ceil(radius).to_u64(), 2)
+    let max_pending_frames = std.u64.saturating_add(chunk, support)
     let i0_beta = bessel_i0(SINC_KAISER_BETA)
     let intervals_f = WINDOW_TABLE_INTERVALS.to_f64()
     let window_table: Vec<f64> = Vec.with_capacity(WINDOW_TABLE_INTERVALS + 1)
@@ -75,6 +80,8 @@ priv fn sinc_new(
         taps: 0,
         half: 0,
         tap_lo: 0,
+        out_max: out_max,
+        max_pending_frames: max_pending_frames,
     }
     engine.build_polyphase()
     engine
@@ -151,27 +158,33 @@ priv fn sinc_process(
         .Some(idx) => idx.partial_len ?? frames,
         .None => frames,
     }
-    append_input_frames(
-        mut e.history,
-        input.as_view(),
-        e.channels,
-        frames,
-        input_offset,
-        partial,
-    )?
-    e.in_pos = std.i64.saturating_add(e.in_pos, u64_to_i64_sat(frames))
+    let pending = i64_to_u64(std.i64.saturating_sub(e.in_pos, e.hist_start))
+    let avail_in = std.u64.saturating_sub(e.max_pending_frames, pending)
+    let consume = std.num.min(frames, avail_in)
+    if consume > 0 {
+        append_input_frames(
+            mut e.history,
+            input.as_view(),
+            e.channels,
+            consume,
+            input_offset,
+            partial,
+        )?
+        e.in_pos = std.i64.saturating_add(e.in_pos, u64_to_i64_sat(consume))
+    }
     e.rebuild_planar()
     let capacity = std.u64.saturating_sub(output.frames(), output_offset)
+    let out_limit = std.num.min(capacity, e.out_max)
     let out_data = output.as_mut_slice()
     let written: u64 = 0
-    while (written < capacity) {
+    while (written < out_limit) {
         if !e.try_emit(mut out_data, output_offset + written) {
             break
         }
         written += 1
     }
     e.prune()
-    (frames, written)
+    (consume, written)
 }
 
 priv fn SincEngine.rebuild_planar(mut e: SincEngine) {
@@ -355,7 +368,7 @@ priv fn SincEngine.prune(mut e: SincEngine) {
     if !std.f64.is_finite(keep_f) {
         return
     }
-    let keep = f64_to_i64_sat(keep_f)
+    let keep = std.num.min(f64_to_i64_sat(keep_f), e.in_pos)
     prune_history(mut e.history, mut e.hist_base, mut e.hist_start, e.channels, keep)
 }
 

@@ -690,7 +690,6 @@ test "channel mismatch validation and peak bytes parity" {
         let bp = SincInterpolationParameters {
             sinc_len: 256,
             f_cutoff: .Some(bad_cutoffs[ci]),
-            oversampling_factor: 128,
         }
         assert (try { Async.new_sinc(1.0, 1.0, bp, 4_096, 1, .Input)? }) is .Err(.InvalidCutoff)
         assert (try { Async.peak_bytes(1.0, 1.0, bp, 4_096, 1)? }) is .Err(.InvalidCutoff)
@@ -699,7 +698,6 @@ test "channel mismatch validation and peak bytes parity" {
     let bad_len = SincInterpolationParameters {
         sinc_len: 1,
         f_cutoff: .None,
-        oversampling_factor: 128,
     }
     assert (try { Async.new_sinc(1.0, 1.0, bad_len, 4_096, 1, .Input)? }) is .Err(.InvalidSincLength)
     assert (try { Async.peak_bytes(1.0, 1.0, bad_len, 4_096, 1)? }) is .Err(.InvalidSincLength)
@@ -887,4 +885,173 @@ test "steady state reuse does not grow heap allocations per chunk" {
     }
     let fafter = std.perf.heap_allocs()
     assert fafter == fbefore
+}
+
+test "fft enforces output_frames_max per call and retains backlog" {
+    let r = Fft.new(48_000, 48_000, 1_024, 1, .Both)?
+    let chunk = r.input_frames_next()
+    let out_max = r.output_frames_max()
+    assert out_max == 1_024
+    let in1_data: Vec<f32> = Vec.filled(chunk, 0.25)
+    let in2_data: Vec<f32> = Vec.filled(chunk, 0.75)
+    let in1 = make_owned(move in1_data, 1, chunk)?
+    let in2 = make_owned(move in2_data, 1, chunk)?
+    let big_out = InterleavedOwned.zeros(1, out_max * 2)?
+    let (c1, w1) = r.process_into_buffer(in1, mut big_out, .None)?
+    assert c1 == chunk
+    assert w1 == 0
+    let (c2, w2) = r.process_into_buffer(in2, mut big_out, .None)?
+    assert c2 == chunk
+    assert w2 == out_max
+    let empty = InterleavedOwned.zeros(1, 0)?
+    let (c3, w3) = r.process_into_buffer(empty, mut big_out, .None)?
+    assert c3 == 0
+    assert w3 == out_max
+}
+
+test "fft downsampling at output nyquist has flat half-band response" {
+    let frames: u64 = 16_384
+    let input: Vec<f32> = Vec.with_capacity(frames)
+    let i: u64 = 0
+    while (i < frames) {
+        // cos(pi * n / 2) sits exactly at output Nyquist for 48 kHz -> 24 kHz.
+        let v = std.f64.cos(std.f64.PI * i.to_f64() * 0.5)
+        input.push(v.to_f32())
+        i += 1
+    }
+    let (out, _) = resample_fft_track(input.view_of(), 1, 48_000, 24_000)?
+    let start = out.len() / 4
+    let end = out.len() / 2
+    let r = rms_f32(out.view_of()[start..end])
+    // In WOLA the 0.5 folded Nyquist bin produces a flat 0.5 (-6 dB) envelope
+    // with zero window-boundary ripple; 1.0 modulates to ~0.86 RMS / >1.1 peak.
+    assert std.f64.abs(r - 0.5) < 1e-3
+    let peak: f64 = 0.0
+    let j = start
+    while (j < end) {
+        let a = std.f64.abs(out[j].to_f64())
+        if a > peak {
+            peak = a
+        }
+        j += 1
+    }
+    assert std.f64.abs(peak - 0.5) < 1e-3
+}
+
+test "sinc prune clamps to received frames across compaction" {
+    let params = SincInterpolationParameters {
+        sinc_len: 2,
+        f_cutoff: .None,
+    }
+    let total: u64 = 66_000
+    let ramp: Vec<f32> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while (i < total) {
+        ramp.push((i % 997).to_f32())
+        i += 1
+    }
+    let target: u64 = 6_555
+    let r1 = Async.new_sinc(0.1, 0.01, params, 1, 1, .Input)?
+    let out1: Vec<f32> = []
+    let pos1: u64 = 0
+    while (out1.len() < target) {
+        let take = std.num.min(1, std.u64.saturating_sub(total, pos1))
+        let buf: Vec<f32> = Vec.filled(1, 0.0)
+        if take == 1 {
+            buf[0] = ramp[pos1]
+        }
+        let in_b = make_owned(move buf, 1, 1)?
+        let out_b = InterleavedOwned.zeros(1, r1.output_frames_max())?
+        let idx = Indexing.new().with_partial_len(take)
+        let (c, w) = r1.process_into_buffer(in_b, mut out_b, .Some(idx))?
+        assert c == 1
+        let d = out_b.take_data()
+        append_slice_f32(mut out1, d.view_of(), w)
+        pos1 += take
+    }
+    out1.truncate(target)
+
+    let r137 = Async.new_sinc(0.1, 0.01, params, 137, 1, .Input)?
+    let out137: Vec<f32> = []
+    let pos2: u64 = 0
+    while (out137.len() < target) {
+        let take = std.num.min(137, std.u64.saturating_sub(total, pos2))
+        let buf: Vec<f32> = Vec.filled(137, 0.0)
+        let k: u64 = 0
+        while (k < take) {
+            buf[k] = ramp[pos2 + k]
+            k += 1
+        }
+        let in_b = make_owned(move buf, 1, 137)?
+        let out_b = InterleavedOwned.zeros(1, r137.output_frames_max())?
+        let idx = Indexing.new().with_partial_len(take)
+        let (c, w) = r137.process_into_buffer(in_b, mut out_b, .Some(idx))?
+        assert c == 137
+        let d = out_b.take_data()
+        append_slice_f32(mut out137, d.view_of(), w)
+        pos2 += take
+    }
+    out137.truncate(target)
+    assert_bits_equal(out1.view_of(), out137.view_of())
+}
+
+test "zero capacity output bounds pending state in both engines" {
+    let params = SincInterpolationParameters.default()
+    let peak_a = Async.peak_bytes(1.0, 1.0, params, 256, 2)?
+    let ra = Async.new_sinc(1.0, 1.0, params, 256, 2, .Input)?
+    let in_a = InterleavedOwned.zeros(2, 256)?
+    let zero_out = InterleavedOwned.zeros(2, 0)?
+    let blocked_a = false
+    let i: u64 = 0
+    while (i < 16) {
+        let (c, w) = ra.process_into_buffer(in_a, mut zero_out, .None)?
+        assert w == 0
+        if c == 0 {
+            blocked_a = true
+        }
+        i += 1
+    }
+    assert blocked_a
+    assert sinc_live_bytes(ra.engine) < peak_a
+    let drain_a = InterleavedOwned.zeros(2, ra.output_frames_max())?
+    let (_, drained_wa) = ra.process_into_buffer(in_a, mut drain_a, .None)?
+    assert drained_wa > 0
+    let (resumed_ca, _) = ra.process_into_buffer(in_a, mut drain_a, .None)?
+    assert resumed_ca > 0
+
+    let peak_f = Fft.peak_bytes(44_100, 48_000, 1_024, 2)?
+    let rf = Fft.new(44_100, 48_000, 1_024, 2, .Both)?
+    let in_f = InterleavedOwned.zeros(2, rf.input_frames_next())?
+    let blocked_f = false
+    let j: u64 = 0
+    while (j < 24) {
+        let (c, w) = rf.process_into_buffer(in_f, mut zero_out, .None)?
+        assert w == 0
+        if c == 0 {
+            blocked_f = true
+        }
+        j += 1
+    }
+    assert blocked_f
+    let live_f: u64 = match rf.engine {
+        .Wola { engine } => wola_live_bytes(engine),
+        .Sinc { engine } => sinc_live_bytes(engine),
+    }
+    assert live_f < peak_f
+    let drain_f = InterleavedOwned.zeros(2, rf.output_frames_max())?
+    let drained_any = false
+    let resumed_cf = false
+    let k: u64 = 0
+    while (k < 4) {
+        let (c, w) = rf.process_into_buffer(in_f, mut drain_f, .None)?
+        if w > 0 {
+            drained_any = true
+        }
+        if c > 0 {
+            resumed_cf = true
+        }
+        k += 1
+    }
+    assert drained_any
+    assert resumed_cf
 }
