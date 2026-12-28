@@ -839,11 +839,15 @@ test "peak bytes bounds retained live heap past compaction" {
     let tr = Async.new_sinc(48_000.0 / 44_100.0, 1.0, params, 1, 1, .Input)?
     let tin = InterleavedOwned.zeros(1, 1)?
     let tout = InterleavedOwned.zeros(1, tr.output_frames_max())?
+    let t_written: u64 = 0
     let ti: u64 = 0
     while (ti < 66_200) {
-        let _ = tr.process_into_buffer(tin, mut tout, .None)?
+        let (tc, tw) = tr.process_into_buffer(tin, mut tout, .None)?
+        assert tc == 1
+        t_written += tw
         ti += 1
     }
+    assert t_written > 60_000
     assert tpeak > sinc_live_bytes(tr.engine)
 }
 

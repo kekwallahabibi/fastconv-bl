@@ -6,6 +6,7 @@ priv const WINDOW_TABLE_INTERVALS: u64 = 2_048
 priv const POLYPHASE_PHASES: u64 = 256
 priv const POLYPHASE_MAX_ENTRIES: u64 = 1_048_576
 priv const POLYPHASE_MAX_HALF: f64 = 8_192.0
+priv const SINC_PENDING_HEADROOM: u64 = 4
 
 /// Windowed-sinc engine shared by `Async` and the `Fft` non-smooth fallback.
 ///
@@ -48,7 +49,10 @@ priv fn sinc_new(
     let radius = layout.1
     let peak = sinc_peak_bytes(radius, chunk, channels)
     let support = std.u64.saturating_mul(std.f64.ceil(radius).to_u64(), 2)
-    let max_pending_frames = std.u64.saturating_add(chunk, support)
+    let max_pending_frames = std.u64.saturating_add(
+        std.u64.saturating_add(chunk, support),
+        SINC_PENDING_HEADROOM,
+    )
     let i0_beta = bessel_i0(SINC_KAISER_BETA)
     let intervals_f = WINDOW_TABLE_INTERVALS.to_f64()
     let window_table: Vec<f64> = Vec.with_capacity(WINDOW_TABLE_INTERVALS + 1)
@@ -441,10 +445,16 @@ priv fn sinc_peak_bytes(radius: f64, chunk: u64, channels: u64) -> u64 {
         .None => 0,
     }
     let history_frames = std.u64.saturating_add(
-        std.u64.saturating_add(std.u64.saturating_mul(chunk, 2), support),
+        std.u64.saturating_add(
+            std.u64.saturating_add(std.u64.saturating_mul(chunk, 2), support),
+            SINC_PENDING_HEADROOM,
+        ),
         COMPACT_AFTER_ELEMENTS,
     )
-    let planar_frames = std.u64.saturating_add(chunk, support)
+    let planar_frames = std.u64.saturating_add(
+        std.u64.saturating_add(chunk, support),
+        SINC_PENDING_HEADROOM,
+    )
     // Account for Vec.reserve 2x geometric doubling on retained buffers so
     // peak_bytes strictly bounds live capacity across all (chunk, ch) pairs.
     let history_b = std.u64.saturating_mul(

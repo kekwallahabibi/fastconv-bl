@@ -68,7 +68,8 @@ pub enum FixedAsync {
 ///
 /// When `partial_len` is `.Some(n)`, only `n` frames starting at `input_offset`
 /// are treated as real samples; all other input frames are treated as zeros
-/// while the stream position still advances by the full buffer frame count.
+/// while the stream position advances by the returned consumed frame count
+/// (the full buffer frame count when not backpressured).
 @derive(Copy, Eq)
 pub struct Indexing {
     pub input_offset: u64
@@ -311,7 +312,10 @@ pub fn Fft.peak_bytes(
 ///
 /// Writes at most `output_frames_max()` frames per call. If the engine's bounded
 /// pending buffer is full, fewer than `input.frames()` may be consumed; drain
-/// ready output before supplying more input.
+/// ready output and resubmit the unconsumed logical suffix `[consumed, frames)`
+/// with its padding preserved (shift `input_offset` left by `consumed` and
+/// shrink `partial_len` by any live frames already consumed, saturating at `0` —
+/// do not increase `input_offset`, which inserts leading zero-padding).
 pub fn Fft.process_into_buffer(
     mut r: Fft,
     input: InterleavedOwned,
@@ -454,7 +458,10 @@ pub fn Async.peak_bytes(
 ///
 /// Writes at most `output_frames_max()` frames per call. If the engine's bounded
 /// pending buffer is full, fewer than `input.frames()` may be consumed; drain
-/// ready output before supplying more input.
+/// ready output and resubmit the unconsumed logical suffix `[consumed, frames)`
+/// with its padding preserved (shift `input_offset` left by `consumed` and
+/// shrink `partial_len` by any live frames already consumed, saturating at `0` —
+/// do not increase `input_offset`, which inserts leading zero-padding).
 pub fn Async.process_into_buffer(
     mut r: Async,
     input: InterleavedOwned,
