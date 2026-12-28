@@ -1,0 +1,103 @@
+namespace fastconv.bench
+
+// Pure unit tests for `fastconv-bench` math, encoder preflight, canonical host
+// gating, and CLI parsing (`R-BUILD-04`).
+
+test "median and complete_median handle odd, even, empty, and incomplete sets" {
+    assert median_u64([]) == .None
+    assert median_u64([42u64]) == .Some(42u64)
+    assert median_u64([30u64, 10u64, 20u64]) == .Some(20u64)
+    assert median_u64([40u64, 10u64, 30u64, 20u64]) == .Some(25u64)
+    assert complete_median_u64([10u64, 20u64], 3u32) == .None
+    assert complete_median_u64([30u64, 10u64, 20u64], 3u32) == .Some(20u64)
+    assert format_ms_opt(.None) == "n/a"
+    assert format_ms_opt(.Some(12_500_000u64)) == "12.50 ms"
+    assert format_speedup_opt(.Some(10u64), .Some(25u64)) == "2.50x"
+    assert format_speedup_opt(.Some(10u64), .None) == "n/a"
+    assert format_speedup_opt(.Some(0u64), .Some(25u64)) == "n/a"
+}
+
+test "PSNR and lossless exactness formatting never emits 0.00 dB" {
+    assert format_quality_from_sse(0u64, 100u64, true) == "exact"
+    assert format_quality_from_sse(0u64, 100u64, false) == "exact"
+    assert format_quality_from_sse(4u64, 100u64, true) == "mismatch"
+    assert format_quality_from_sse(0u64, 0u64, false) == "n/a"
+    // mse = 1.0 -> 20 * log10(255) = 48.13 dB
+    assert format_quality_from_sse(100u64, 100u64, false) == "48.13 dB"
+    let a: [u8; 4] = [10, 20, 30, 40]
+    let b: [u8; 4] = [10, 22, 30, 39]
+    assert accumulate_sse_bytes(a, b)? == 5u64
+    let short_b: [u8; 3] = [10, 20, 30]
+    assert (try { accumulate_sse_bytes(a, short_b)? }) is .Err(_)
+}
+
+test "ffmpeg -encoders parsing checks V..... flags and exact name" {
+    let sample = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V..... qoi                  QOI (Quite OK Image) image\n VF...D png                  PNG (Portable Network Graphics) image\n"
+    assert ffmpeg_has_video_encoder(sample, "qoi")
+    assert ffmpeg_has_video_encoder(sample, "png")
+    assert !ffmpeg_has_video_encoder(sample, "qo")
+    assert !ffmpeg_has_video_encoder(sample, "qoi2")
+    assert !ffmpeg_has_video_encoder(sample, "Video")
+
+    let audio_only = " A..... qoi                  fake audio entry\n"
+    assert !ffmpeg_has_video_encoder(audio_only, "qoi")
+    let no_qoi = " V..... png                  PNG\n"
+    assert !ffmpeg_has_video_encoder(no_qoi, "qoi")
+}
+
+test "canonical host gate requires SCHWARZBAER2 and ffmpeg n9.1" {
+    assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1 Copyright (c) FFmpeg")
+    assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1-1-gabcdef Copyright (c) FFmpeg")
+    assert is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.1.0 Copyright (c) FFmpeg")
+    assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version n9.10 Copyright (c) FFmpeg")
+    assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version 6.1.1 (built with n9.1)")
+    assert !is_canonical_host("botop2-MD", "ffmpeg version n9.1 Copyright (c) FFmpeg")
+    assert !is_canonical_host("SCHWARZBAER2", "ffmpeg version 6.1.1-3ubuntu5 Copyright")
+    assert !is_canonical_host("botop1-HP", "ffmpeg version 6.1.1")
+    // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
+    assert parse_strict_u64("9", 5u64) == .None
+    assert parse_strict_u64("5", 5u64) == .Some(5u64)
+}
+
+test "bench CLI parsing covers help, version, defaults, reps, and cases CSV" {
+    assert parse_cli([])? == .HelpTop
+    assert parse_cli(["--help"])? == .HelpTop
+    assert parse_cli(["help", "run"])? == .HelpRun
+    assert parse_cli(["run", "--help"])? == .HelpRun
+    assert parse_cli(["run", "-h"])? == .HelpRun
+    assert parse_cli(["version"])? == .Version
+    assert parse_cli(["-V"])? == .Version
+    assert parse_cli(["--version"])? == .Version
+    assert top_help().contains("run")
+    assert run_help().contains("--fastconv-bin")
+    assert run_help().contains("--fixtures")
+    assert run_help().contains("--reps")
+
+    let a = parse_cli(["run", "--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx"])?
+    match a {
+        .Run(r) => {
+            assert r.fastconv_bin == "/tmp/fc"
+            assert r.fixtures_dir == "/tmp/fx"
+            assert r.work_dir == .None
+            assert r.reps == 3u32
+            assert r.cases.len() == 6u64
+        },
+        _ => assert false,
+    }
+    let b = parse_cli(["run", "--fastconv-bin=/tmp/fc", "--fixtures=/tmp/fx", "--work-dir", "/tmp/w", "--reps=5", "--cases", "png-to-bmp, wav-to-wav"])?
+    match b {
+        .Run(r) => {
+            assert r.work_dir == .Some("/tmp/w")
+            assert r.reps == 5u32
+            assert r.cases == [.PngToBmp, .WavToWav]
+        },
+        _ => assert false,
+    }
+    assert (try { parse_run_args(["--fixtures", "/tmp/fx"])? }) is .Err(_)
+    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc"])? }) is .Err(_)
+    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--reps", "0"])? }) is .Err(_)
+    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--reps", "21"])? }) is .Err(_)
+    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "png-to-bmp,png-to-bmp"])? }) is .Err(_)
+    assert (try { parse_run_args(["--fastconv-bin", "/tmp/fc", "--fixtures", "/tmp/fx", "--cases", "unknown"])? }) is .Err(_)
+    assert (try { parse_cli(["unknown"])? }) is .Err(_)
+}

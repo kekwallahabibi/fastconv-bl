@@ -1,28 +1,258 @@
 namespace fastconv.fixtures
 
-priv fn usage() -> str {
-    "fastconv-fixtures 0.1.0 (Phase 0 skeleton — generators arrive in Phase 1)\n\nUsage:\n  fastconv-fixtures help\n  fastconv-fixtures version\n"
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let res = try { std.sys.Stdio.write_out(text)? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("fastconv-fixtures: failed writing to stdout")
+            false
+        },
+    }
 }
 
-/// Fixture generator CLI skeleton.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+priv fn join_path(dir: str, name: str) -> str {
+    std.path.join(dir, name)
+}
+
+priv fn run_ffmpeg_image(
+    width: u32,
+    height: u32,
+    out_path: str,
+    codec_args: [str],
+) -> () needs { std.sys.Process } fails { Error } {
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-f", "lavfi",
+        "-i", "testsrc2=size=${width}x${height}:rate=1:duration=1",
+        "-frames:v", "1",
+    ]
+    for a in codec_args {
+        args.push(a.clone())
+    }
+    args.push(out_path.clone())
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 120_000_000_000,
+    }
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => fail fx_err("ffmpeg failed to run on '$path': ${std.sys.IoKind.message(kind)}"),
+        std.sys.Nonzero { output } => {
+            let err_txt = output.stderr.trim()
+            if err_txt.is_empty() {
+                fail fx_err("ffmpeg exited with status ${output.status} generating '$out_path'")
+            }
+            fail fx_err("ffmpeg error generating '$out_path': $err_txt")
+        },
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.remove_tree(path)? }
+    match res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn create_stage_dir(out_dir: str, leaf: str) -> str needs { std.sys.Fs } fails { Error } {
+    let (pid, seed_nonce) = std.sys.Fs.temp_seed(leaf)
+    let attempt: u64 = 0
+    while (attempt < 64u64) {
+        let serial = seed_nonce ^ std.sync.next_unique_id()
+        let stage_dir = join_path(out_dir, ".fc-fx-$pid-$serial")
+        let res = try { std.sys.Fs.create_dir_mode(stage_dir, 0o700u32)? }
+        match res {
+            .Ok(_) => return stage_dir,
+            .Err(err) => {
+                if err.kind == .Exists {
+                    attempt += 1
+                    continue
+                }
+                fail fx_err("failed creating staging dir '$stage_dir': ${std.sys.IoKind.message(err.kind)}")
+            },
+        }
+    }
+    fail fx_err("failed to allocate unique staging dir in '$out_dir'")
+}
+
+priv fn write_file_exclusive_synced(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNew, 0o600u32) catch {
+        err => fail fx_err("failed creating '$path': ${std.sys.IoKind.message(err.kind)}"),
+    }
+    let wr_res = try { std.sys.Fs.write_all(fd, data)? }
+    match wr_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail fx_err("failed writing '$path': ${std.sys.IoKind.message(err.kind)}")
+        },
+    }
+    let sync_res = try { std.sys.Fs.sync(fd, .Stable)? }
+    match sync_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail fx_err("failed syncing '$path': ${std.sys.IoKind.message(err.kind)}")
+        },
+    }
+    std.sys.Fs.close(move fd) catch {
+        err => fail fx_err("failed closing '$path': ${std.sys.IoKind.message(err.kind)}"),
+    }
+}
+
+priv fn publish_staged(staged_path: str, final_path: str, out_dir: str) -> () needs { std.sys.Fs } fails { Error } {
+    let src_os = std.path.OsPath.from_str(staged_path)
+    let dst_os = std.path.OsPath.from_str(final_path)
+    // Preserve existing destination permissions per R-IO-03: refuse replacement when mode differs.
+    let dst_res = try { std.sys.Fs.stat_os(dst_os)? }
+    match dst_res {
+        .Ok(dst_st) => {
+            if dst_st.kind is .File && dst_st.mode != 0u16 {
+                let src_st = std.sys.Fs.stat_os(src_os) catch {
+                    err => fail fx_err("failed stating staged '$staged_path': ${std.sys.IoKind.message(err.kind)}"),
+                }
+                let dst_perms = dst_st.mode & 0o7777u16
+                let src_perms = src_st.mode & 0o7777u16
+                if src_st.mode != 0u16 && src_perms != dst_perms {
+                    fail fx_err("refusing to replace '$final_path': staged permissions differ from existing target")
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail fx_err("failed checking existing '$final_path': ${std.sys.IoKind.message(err.kind)}")
+            }
+        },
+    }
+    std.sys.Fs.rename_os(src_os, dst_os) catch {
+        err => fail fx_err("failed publishing '$final_path': ${std.sys.IoKind.message(err.kind)}"),
+    }
+    let dir_os = std.path.OsPath.from_str(out_dir)
+    std.sys.Fs.sync_dir_os(dir_os) catch {
+        err => fail fx_err("failed syncing directory '$out_dir': ${std.sys.IoKind.message(err.kind)}"),
+    }
+}
+
+priv fn stage_report_and_publish(
+    staged_path: str,
+    final_path: str,
+    out_dir: str,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let st = std.sys.Fs.stat(staged_path) catch {
+        err => fail fx_err("failed to stat '$staged_path': ${std.sys.IoKind.message(err.kind)}"),
+    }
+    let media = fastconv.probe.probe_media(staged_path) catch {
+        err => fail fx_err("probe failed for '$staged_path': ${fastconv.probe.error_message(err)}"),
+    }
+    let summary = match media {
+        .Image(img) => {
+            let fmt = fastconv.domain.image_extension(img.format)
+            "image $fmt ${img.dimensions.width()}x${img.dimensions.height()}"
+        },
+        .Audio(aud) => {
+            let fmt = fastconv.domain.audio_extension(aud.format)
+            "audio $fmt ${aud.sample_rate}Hz ${aud.channels}ch ${aud.bits_per_sample}bit ${aud.sample_count}samples ${aud.duration_ms}ms"
+        },
+    }
+    publish_staged(staged_path, final_path, out_dir)?
+    let line = "generated $final_path (${st.len} bytes): $summary\n"
+    if !write_stdout(line) {
+        fail fx_err("failed writing report to stdout")
+    }
+}
+
+priv fn run_generate(args: GenerateArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(args.out_dir) catch {
+        err => {
+            std.sys.Stdio.eprintln("fastconv-fixtures: failed to create '${args.out_dir}': ${std.sys.IoKind.message(err.kind)}")
+            return 1
+        },
+    }
+    let stage_dir = create_stage_dir(args.out_dir, "fixtures") catch {
+        err => {
+            std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+            return 1
+        },
+    }
+    defer { remove_tree_quiet(stage_dir) }
+
+    let do_png = args.only == .All || args.only == .Png
+    let do_jpg = args.only == .All || args.only == .Jpg
+    let do_wav = args.only == .All || args.only == .Wav
+
+    if do_png {
+        let staged = join_path(stage_dir, "sample.png")
+        let final_p = join_path(args.out_dir, "sample.png")
+        let res = try {
+            run_ffmpeg_image(args.width, args.height, staged, ["-compression_level", "6"])?
+            stage_report_and_publish(staged, final_p, args.out_dir)?
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+    }
+    if do_jpg {
+        let staged = join_path(stage_dir, "sample.jpg")
+        let final_p = join_path(args.out_dir, "sample.jpg")
+        let res = try {
+            run_ffmpeg_image(args.width, args.height, staged, ["-q:v", "2"])?
+            stage_report_and_publish(staged, final_p, args.out_dir)?
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+    }
+    if do_wav {
+        let staged = join_path(stage_dir, "sample.wav")
+        let final_p = join_path(args.out_dir, "sample.wav")
+        let wav_bytes = synthesize_stereo_wav_bytes(args.sample_rate, args.duration_sec) catch {
+            err => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+        let res = try {
+            write_file_exclusive_synced(staged, wav_bytes.view_of())?
+            stage_report_and_publish(staged, final_p, args.out_dir)?
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+/// Fixture generator CLI entrypoint.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-        if args.len() > 1 {
-            std.sys.Stdio.eprintln("fastconv-fixtures: unexpected argument '${args[1]}'")
+    let action = parse_cli(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("fastconv-fixtures: ${err.message}")
             return 2
-        }
-        std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => return 1 }
-        return 0
+        },
     }
-    if args[0] == "version" || args[0] == "-V" || args[0] == "--version" {
-        if args.len() != 1 {
-            std.sys.Stdio.eprintln("fastconv-fixtures: unexpected argument '${args[1]}'")
-            return 2
-        }
-        std.sys.Stdio.write_out("fastconv-fixtures 0.1.0\n") catch { std.sys.IoError { .. } => return 1 }
-        return 0
+    match action {
+        .HelpTop => if write_stdout(top_help()) { 0 } else { 1 },
+        .HelpGenerate => if write_stdout(generate_help()) { 0 } else { 1 },
+        .Version => if write_stdout("fastconv-fixtures 0.1.0\n") { 0 } else { 1 },
+        .Generate(gargs) => run_generate(gargs),
     }
-    std.sys.Stdio.eprintln("fastconv-fixtures: unknown command '${args[0]}' (Phase 0 skeleton)")
-    2
 }

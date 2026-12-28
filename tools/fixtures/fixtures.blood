@@ -1,0 +1,448 @@
+namespace fastconv.fixtures
+
+// Pure argument parsing, scale validation, and deterministic pure-Blood stereo
+// PCM WAV synthesis (`fc.wav`) for `fastconv-fixtures`. Zero I/O, zero `needs`.
+
+pub const DEFAULT_WIDTH: u32 = 3840
+pub const DEFAULT_HEIGHT: u32 = 2160
+pub const DEFAULT_DURATION_SEC: u32 = 2
+pub const DEFAULT_SAMPLE_RATE: u32 = 48000
+priv const MAX_DURATION_SEC: u64 = 3600
+priv const MIN_SAMPLE_RATE: u64 = 8000
+priv const MAX_SAMPLE_RATE: u64 = 192000
+priv const WAV_BATCH_SAMPLES: u64 = 4096
+priv const LEFT_FREQ_HZ: f64 = 440.0
+priv const RIGHT_FREQ_HZ: f64 = 660.0
+priv const TONE_AMPLITUDE: f64 = 0.5
+
+/// Typed error for `fastconv-fixtures`.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+priv fn fx_err(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+/// Which fixture artifact(s) to generate.
+@derive(Copy, Eq)
+pub enum FixtureKind {
+    All,
+    Png,
+    Jpg,
+    Wav,
+}
+
+/// Validated arguments for `fastconv-fixtures generate`.
+@derive(Eq)
+pub struct GenerateArgs {
+    pub out_dir: str
+    pub width: u32
+    pub height: u32
+    pub duration_sec: u32
+    pub sample_rate: u32
+    pub only: FixtureKind
+}
+
+/// Parsed top-level command for `fastconv-fixtures`.
+@derive(Eq)
+pub enum Action {
+    HelpTop,
+    HelpGenerate,
+    Version,
+    Generate(GenerateArgs),
+}
+
+/// Top-level help text.
+pub fn top_help() -> str {
+    "fastconv-fixtures 0.1.0\n\nUsage:\n  fastconv-fixtures generate --out <dir> [options]\n  fastconv-fixtures help\n  fastconv-fixtures version\n\nGenerates deterministic test fixtures (PNG/JPEG via ffmpeg testsrc2; WAV in pure Blood via fc.wav).\nRun 'fastconv-fixtures generate --help' for options.\n"
+}
+
+/// Dedicated help text for `fastconv-fixtures generate`.
+pub fn generate_help() -> str {
+    "Usage:\n  fastconv-fixtures generate --out <dir> [options]\n\nOptions:\n  --out <dir>           Output directory (required; created if missing)\n  --scale <WxH>         Image resolution (default: 3840x2160)\n  --width <W>           Image width in pixels (cannot combine with --scale)\n  --height <H>          Image height in pixels (cannot combine with --scale)\n  --duration-sec <N>    WAV duration in seconds, 1..=3600 (default: 2)\n  --sample-rate <Hz>    WAV sample rate in Hz, 8000..=192000 (default: 48000)\n  --only <kind>         Generate png|jpg|wav|all (default: all)\n  -h, --help            Show this help message\n\nOutputs:\n  sample.png   Lossless PNG (-compression_level 6, testsrc2)\n  sample.jpg   JPEG (-q:v 2, testsrc2)\n  sample.wav   Deterministic dual-tone stereo 16-bit PCM WAV (L=440 Hz, R=660 Hz)\n"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parse a strict non-empty ASCII decimal `u64` within `max_val`.
+pub fn parse_strict_u64(raw: str, max_val: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if d > max_val || val > (max_val - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parse and validate `<W>x<H>` (accepting `x` or `X`).
+pub fn parse_scale(raw: str) -> (u32, u32) fails { Error } {
+    let s = raw.trim()
+    let sep_idx: Option<u64> = .None
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b == 'x' || b == 'X' {
+            if sep_idx.is_some() {
+                fail fx_err("invalid --scale '$raw' (expected WxH)")
+            }
+            sep_idx = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(pos) = sep_idx else {
+        fail fx_err("invalid --scale '$raw' (expected WxH)")
+    }
+    let w_str = s[0..pos]
+    let h_str = s[(pos + 1)..s.len()]
+    let .Some(w) = parse_strict_u64(w_str, 65535u64) else {
+        fail fx_err("invalid width in --scale '$raw'")
+    }
+    let .Some(h) = parse_strict_u64(h_str, 65535u64) else {
+        fail fx_err("invalid height in --scale '$raw'")
+    }
+    let dims = fastconv.domain.Dimensions.from_wh(w.to_u32(), h.to_u32()) catch {
+        _ => fail fx_err("dimensions in --scale '$raw' must be in 1..=65535"),
+    }
+    (dims.width(), dims.height())
+}
+
+/// Parse `--only` value.
+pub fn parse_only_kind(raw: str) -> FixtureKind fails { Error } {
+    match ascii_lower(raw.trim()) {
+        "all" => .All,
+        "png" => .Png,
+        "jpg" | "jpeg" => .Jpg,
+        "wav" => .Wav,
+        other => fail fx_err("invalid --only '$other' (expected png, jpg, wav, or all)"),
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    let idx = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0..idx].clone(), .Some(arg[(idx + 1)..arg.len()].clone()))
+}
+
+priv fn take_flag_value(
+    args: [str],
+    mut idx: u64,
+    flag_name: str,
+    inline_val: Option<str>,
+) -> str fails { Error } {
+    match inline_val {
+        .Some(v) => v.clone(),
+        .None => {
+            if idx + 1 >= args.len() {
+                fail fx_err("missing value for $flag_name")
+            }
+            idx += 1
+            args[idx].clone()
+        },
+    }
+}
+
+/// Parse `generate` arguments (after the leading `"generate"` token).
+pub fn parse_generate_args(args: [str]) -> GenerateArgs fails { Error } {
+    let out_dir: Option<str> = .None
+    let scale_wh: Option<(u32, u32)> = .None
+    let width_opt: Option<u32> = .None
+    let height_opt: Option<u32> = .None
+    let duration_opt: Option<u32> = .None
+    let rate_opt: Option<u32> = .None
+    let only_opt: Option<FixtureKind> = .None
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let arg = args[i]
+        if !arg.starts_with("-") {
+            fail fx_err("unexpected positional argument '$arg'")
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        match flag {
+            "--out" => {
+                if out_dir.is_some() {
+                    fail fx_err("duplicate flag --out")
+                }
+                let v = take_flag_value(args, mut i, "--out", inline_val)?
+                if v.trim().is_empty() {
+                    fail fx_err("--out must not be empty")
+                }
+                out_dir = .Some(v)
+            },
+            "--scale" => {
+                if scale_wh.is_some() {
+                    fail fx_err("duplicate flag --scale")
+                }
+                let v = take_flag_value(args, mut i, "--scale", inline_val)?
+                scale_wh = .Some(parse_scale(v)?)
+            },
+            "--width" => {
+                if width_opt.is_some() {
+                    fail fx_err("duplicate flag --width")
+                }
+                let v = take_flag_value(args, mut i, "--width", inline_val)?
+                let .Some(w) = parse_strict_u64(v, 65535u64) else {
+                    fail fx_err("invalid --width '$v' (expected 1..=65535)")
+                }
+                if w == 0 {
+                    fail fx_err("invalid --width '$v' (expected 1..=65535)")
+                }
+                width_opt = .Some(w.to_u32())
+            },
+            "--height" => {
+                if height_opt.is_some() {
+                    fail fx_err("duplicate flag --height")
+                }
+                let v = take_flag_value(args, mut i, "--height", inline_val)?
+                let .Some(h) = parse_strict_u64(v, 65535u64) else {
+                    fail fx_err("invalid --height '$v' (expected 1..=65535)")
+                }
+                if h == 0 {
+                    fail fx_err("invalid --height '$v' (expected 1..=65535)")
+                }
+                height_opt = .Some(h.to_u32())
+            },
+            "--duration-sec" => {
+                if duration_opt.is_some() {
+                    fail fx_err("duplicate flag --duration-sec")
+                }
+                let v = take_flag_value(args, mut i, "--duration-sec", inline_val)?
+                let .Some(d) = parse_strict_u64(v, MAX_DURATION_SEC) else {
+                    fail fx_err("invalid --duration-sec '$v' (expected 1..=$MAX_DURATION_SEC)")
+                }
+                if d == 0 {
+                    fail fx_err("invalid --duration-sec '$v' (expected 1..=$MAX_DURATION_SEC)")
+                }
+                duration_opt = .Some(d.to_u32())
+            },
+            "--sample-rate" => {
+                if rate_opt.is_some() {
+                    fail fx_err("duplicate flag --sample-rate")
+                }
+                let v = take_flag_value(args, mut i, "--sample-rate", inline_val)?
+                let .Some(sr) = parse_strict_u64(v, MAX_SAMPLE_RATE) else {
+                    fail fx_err("invalid --sample-rate '$v' (expected $MIN_SAMPLE_RATE..=$MAX_SAMPLE_RATE)")
+                }
+                if sr < MIN_SAMPLE_RATE {
+                    fail fx_err("invalid --sample-rate '$v' (expected $MIN_SAMPLE_RATE..=$MAX_SAMPLE_RATE)")
+                }
+                rate_opt = .Some(sr.to_u32())
+            },
+            "--only" => {
+                if only_opt.is_some() {
+                    fail fx_err("duplicate flag --only")
+                }
+                let v = take_flag_value(args, mut i, "--only", inline_val)?
+                only_opt = .Some(parse_only_kind(v)?)
+            },
+            _ => fail fx_err("unknown option '$flag'"),
+        }
+        i += 1
+    }
+
+    let .Some(dir) = out_dir else {
+        fail fx_err("generate requires --out <dir>")
+    }
+    if scale_wh.is_some() && (width_opt.is_some() || height_opt.is_some()) {
+        fail fx_err("--scale cannot be combined with --width or --height")
+    }
+    let (width, height): (u32, u32) = match scale_wh {
+        .Some(pair) => pair,
+        .None => {
+            if width_opt.is_some() != height_opt.is_some() {
+                fail fx_err("--width and --height must be provided together")
+            }
+            (width_opt ?? DEFAULT_WIDTH, height_opt ?? DEFAULT_HEIGHT)
+        },
+    }
+    let _dims = fastconv.domain.Dimensions.from_wh(width, height) catch {
+        _ => fail fx_err("dimensions ${width}x${height} must be in 1..=65535"),
+    }
+    let duration_sec = duration_opt ?? DEFAULT_DURATION_SEC
+    let sample_rate = rate_opt ?? DEFAULT_SAMPLE_RATE
+    let only = only_opt ?? .All
+    if only == .All || only == .Wav {
+        let wav_bytes = sample_rate.to_u64() * duration_sec.to_u64() * 4u64
+        if wav_bytes > 512u64 * 1024u64 * 1024u64 {
+            fail fx_err("WAV fixture (${sample_rate}Hz x ${duration_sec}s stereo 16-bit) exceeds 512 MiB cap")
+        }
+    }
+    GenerateArgs {
+        out_dir: dir,
+        width: width,
+        height: height,
+        duration_sec: duration_sec,
+        sample_rate: sample_rate,
+        only: only,
+    }
+}
+
+/// Parse top-level argv (`std.os.args()[0]` is the first user argument).
+pub fn parse_cli(args: [str]) -> Action fails { Error } {
+    if args.len() == 0 {
+        return .HelpTop
+    }
+    match args[0] {
+        "-h" | "--help" | "help" => {
+            if args.len() == 1 {
+                return .HelpTop
+            }
+            if args.len() == 2 && args[1] == "generate" {
+                return .HelpGenerate
+            }
+            fail fx_err("unexpected argument '${args[1]}'")
+        },
+        "-V" | "--version" | "version" => {
+            if args.len() != 1 {
+                fail fx_err("unexpected argument '${args[1]}'")
+            }
+            .Version
+        },
+        "generate" => {
+            if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+                return .HelpGenerate
+            }
+            .Generate(parse_generate_args(args[1..args.len()])?)
+        },
+        other => fail fx_err("unknown command '$other' (run 'fastconv-fixtures --help' for usage)"),
+    }
+}
+
+/// Convert a normalized sine sample in `[-1.0, 1.0]` to signed 16-bit PCM.
+priv fn sine_to_i16(phase_rad: f64) -> i16 fails { Error } {
+    let v = std.f64.sin(phase_rad) * TONE_AMPLITUDE * 32767.0
+    if !std.f64.is_finite(v) {
+        fail fx_err("synthesized audio sample is not finite")
+    }
+    let rounded = std.f64.round_ties_even(v)
+    if rounded > 32767.0 {
+        32767i16
+    } else if rounded < -32768.0 {
+        -32768i16
+    } else {
+        rounded.to_i32().to_i16()
+    }
+}
+
+/// Synthesize a deterministic dual-tone stereo 16-bit PCM WAV (L=440 Hz, R=660 Hz,
+/// amplitude 0.5) completely in pure Blood using `fc.wav`.
+pub fn synthesize_stereo_wav_bytes(sample_rate: u32, duration_sec: u32) -> Vec<u8> fails { Error } {
+    if sample_rate == 0 || duration_sec == 0 {
+        fail fx_err("sample_rate and duration_sec must be > 0")
+    }
+    let sr_u64 = sample_rate.to_u64()
+    let dur_u64 = duration_sec.to_u64()
+    let frames = std.u64.checked_mul(sr_u64, dur_u64) catch {
+        std.Overflow => fail fx_err("WAV frame count overflows u64"),
+    }
+    let total_samples = std.u64.checked_mul(frames, 2u64) catch {
+        std.Overflow => fail fx_err("WAV sample count overflows u64"),
+    }
+    let data_bytes = std.u64.checked_mul(total_samples, 2u64) catch {
+        std.Overflow => fail fx_err("WAV byte size overflows u64"),
+    }
+    if data_bytes > 512u64 * 1024u64 * 1024u64 {
+        fail fx_err("WAV fixture exceeds 512 MiB cap")
+    }
+    let spec = fc.wav.WavSpec.new(2u16, sample_rate, 16u16, .Int) catch {
+        err => fail fx_err(fc.wav.error_message(err)),
+    }
+    let (writer, header) = fc.wav.WavWriter.new(spec) catch {
+        err => fail fx_err(fc.wav.error_message(err)),
+    }
+    let out = std.bytes.Bytes.with_capacity(header.len() + data_bytes)
+    out.push_bytes(header.view_of())
+
+    let sr_f = sr_u64.to_f64()
+    let left_step = std.f64.TAU * LEFT_FREQ_HZ / sr_f
+    let right_step = std.f64.TAU * RIGHT_FREQ_HZ / sr_f
+
+    let frame_idx: u64 = 0
+    while (frame_idx < frames) {
+        let rem_frames = frames - frame_idx
+        let max_batch_frames = WAV_BATCH_SAMPLES / 2u64
+        let batch_frames = if rem_frames < max_batch_frames { rem_frames } else { max_batch_frames }
+        let iw = fc.wav.WavWriter.take_i16_writer(mut writer, (batch_frames * 2u64).to_u32())
+        let k: u64 = 0
+        while (k < batch_frames) {
+            let n_f = (frame_idx + k).to_f64()
+            let l_res = try { sine_to_i16(left_step * n_f)? }
+            let l_s = match l_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    fc.wav.I16Writer.cancel(move iw, mut writer)
+                    fc.wav.WavWriter.abort(move writer)
+                    fail err
+                },
+            }
+            let r_res = try { sine_to_i16(right_step * n_f)? }
+            let r_s = match r_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    fc.wav.I16Writer.cancel(move iw, mut writer)
+                    fc.wav.WavWriter.abort(move writer)
+                    fail err
+                },
+            }
+            let w1 = try { fc.wav.I16Writer.write_sample(mut iw, l_s)? }
+            match w1 {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.I16Writer.cancel(move iw, mut writer)
+                    fc.wav.WavWriter.abort(move writer)
+                    fail fx_err(fc.wav.error_message(err))
+                },
+            }
+            let w2 = try { fc.wav.I16Writer.write_sample(mut iw, r_s)? }
+            match w2 {
+                .Ok(_) => (),
+                .Err(err) => {
+                    fc.wav.I16Writer.cancel(move iw, mut writer)
+                    fc.wav.WavWriter.abort(move writer)
+                    fail fx_err(fc.wav.error_message(err))
+                },
+            }
+            k += 1
+        }
+        let fl_res = try { fc.wav.I16Writer.flush_into(move iw, mut writer, mut out)? }
+        match fl_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                fc.wav.WavWriter.abort(move writer)
+                fail fx_err(fc.wav.error_message(err))
+            },
+        }
+        frame_idx += batch_frames
+    }
+    let _plan = fc.wav.WavWriter.finalize_into(move writer, mut out) catch {
+        err => fail fx_err(fc.wav.error_message(err)),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

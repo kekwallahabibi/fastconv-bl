@@ -1024,13 +1024,17 @@ test "host probe parses cpuinfo/meminfo via MemFs and Env.Fixed and rejects inva
         assert info.recommended_budget.max_workers() == 4u32
     }
 
-    // Invalid BLOOD_THREADS="0" under Env.Fixed surfaces InvalidThreadsEnv.
+    // Invalid BLOOD_THREADS="0" under Env.Fixed surfaces InvalidThreadsEnv,
+    // while explicit CLI thread override bypasses the overridden env var.
     let bad_env = std.sys.EnvMap.from([("BLOOD_THREADS", "0")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move bad_env) } {
         std.sys.Fs.make_dir_all("/proc")?
         std.sys.write_text("/proc/cpuinfo", cpu_ok)?
         std.sys.write_text("/proc/meminfo", mem_ok)?
         assert (try { probe_host()? }) is .Err(.InvalidThreadsEnv { .. })
+        let ov = probe_host_with_threads(.Some(4u32))?
+        assert ov.threads_override == .Some(4u32)
+        assert ov.recommended_budget.max_workers() == 4u32
     }
 }
 

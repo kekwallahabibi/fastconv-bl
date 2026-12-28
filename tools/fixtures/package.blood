@@ -3,4 +3,9 @@ Package {
     version: "0.1.0"
     entry: "fastconv.fixtures.main"
     caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "fastconv.domain", caps: [] },
+        Dep { name: "fastconv.probe", caps: [.Fs, .Env] },
+        Dep { name: "fc.wav", caps: [] }
+    ]
 }

@@ -503,12 +503,40 @@ pub fn encode_image_into(
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.tasks.Tasks } fails { Error } {
+    encode_image_into_with_pnm(
+        target_format,
+        .Auto,
+        path,
+        pixels,
+        meta,
+        compression,
+        mut out,
+        mut row_scratch,
+        mut pb,
+        cancel,
+    )?
+}
+
+/// Encode an 8-bit frame to any supported Phase 1 image format into `out`,
+/// honoring an explicit `PnmSubtype` when `target_format == .Pnm`.
+pub fn encode_image_into_with_pnm(
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: PnmSubtype,
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     match target_format {
         .Png => encode_png_into(path, pixels, meta, compression, mut out, mut pb, cancel)?,
         .Jpeg => encode_jpeg_into(path, pixels, meta, compression, mut out, mut row_scratch, mut pb, cancel)?,
         .Bmp => encode_bmp_into(path, pixels, meta, mut out, mut pb, cancel)?,
         .Qoi => encode_qoi_into(path, pixels, meta, mut out, mut pb, cancel)?,
-        .Pnm => encode_pnm_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Pnm => encode_pnm_subtype_into(path, pixels, meta, pnm_subtype, mut out, mut pb, cancel)?,
         .Ico => encode_ico_into(path, pixels, meta, mut out, mut pb, cancel)?,
         other => fail .UnsupportedImageFormat { format: other, operation: "encode" },
     }
@@ -559,6 +587,7 @@ pub fn convert_image_bytes_with_scratch(
     convert_image_bytes_inner(
         source_format,
         target_format,
+        .Auto,
         compression,
         source_path,
         target_path,
@@ -574,6 +603,7 @@ pub fn convert_image_bytes_with_scratch(
 priv fn convert_image_bytes_inner(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: PnmSubtype,
     compression: fastconv.domain.ImageCompression,
     source_path: str,
     target_path: str,
@@ -602,8 +632,9 @@ priv fn convert_image_bytes_inner(
         cancel,
     )?
     report_pre_commit(progress, 1u64)
-    encode_image_into(
+    encode_image_into_with_pnm(
         target_format,
+        pnm_subtype,
         target_path,
         scratch.pixels.view_of(),
         meta,
@@ -653,6 +684,37 @@ pub fn convert_image_file_with_scratch(
     progress: Option<view ProgressTracker>,
     mut scratch: CodecScratch,
     staging_tag: u64,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_with_options(
+        source_format,
+        target_format,
+        .Auto,
+        compression,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        .Replace,
+    )?
+}
+
+/// Convert an image file atomically with explicit `PnmSubtype` and `PublishPolicy`.
+pub fn convert_image_file_with_options(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
     if !is_supported_image_format(source_format) {
@@ -707,6 +769,7 @@ pub fn convert_image_file_with_scratch(
         convert_image_bytes_inner(
             source_format,
             target_format,
+            pnm_subtype,
             compression,
             source_path,
             target_path,
@@ -725,7 +788,7 @@ pub fn convert_image_file_with_scratch(
             fail err
         },
     }
-    let staging_res = try { StagingTarget.reserve(target_path, staging_tag, true)? }
+    let staging_res = try { StagingTarget.reserve_with_policy(target_path, staging_tag, true, publish_policy)? }
     let staging = match staging_res {
         .Ok(s) => s,
         .Err(err) => {

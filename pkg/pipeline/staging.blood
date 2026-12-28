@@ -151,6 +151,15 @@ priv fn write_slice_retry(
     }
 }
 
+/// Publication policy for `StagingTarget.commit`.
+/// - `Replace`: atomically replace `target_path` via `rename_os` (enforcing `0o600` mode preservation).
+/// - `NoReplace`: atomically publish via `link_os` + unlink temp, failing `.Exists` if anything already exists.
+@derive(Copy, Eq)
+pub enum PublishPolicy {
+    Replace,
+    NoReplace,
+}
+
 /// Linear handle owning an exclusively created sibling staging file.
 ///
 /// Must be explicitly consumed by `commit(move s)`, `commit_if(move s, cancel)`,
@@ -164,6 +173,25 @@ pub linear struct StagingTarget {
     priv fd: std.os.Fd
     priv bytes_written: u64
     priv poisoned: bool
+    priv publish_policy: PublishPolicy
+}
+
+/// Fail immediately if anything already stands at `target_path` (no symlink follow).
+priv fn check_target_absent(target_path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let target_os = std.path.OsPath.from_str(target_path)
+    let st_res = try { std.sys.Fs.stat_os(target_os)? }
+    match st_res {
+        .Ok(_) => fail .Io {
+            path: target_path.clone(),
+            kind: .Exists,
+            detail: "output already exists (no-overwrite policy)",
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail map_io_error(target_path, err)
+            }
+        },
+    }
 }
 
 /// Reject replacing an existing regular file whose POSIX mode cannot be preserved
@@ -192,13 +220,14 @@ priv fn check_existing_target_mode(target_path: str) -> () needs { std.sys.Fs } 
     }
 }
 
-/// Reserve a unique staging file beside `target_path` with mode `0o600`.
+/// Reserve a unique staging file beside `target_path` with mode `0o600` and explicit `PublishPolicy`.
 /// When `ensure_parent_dir` is true, creates missing parent directories first
 /// (callers must complete input validation beforehand per `R-IO-04`).
-pub fn StagingTarget.reserve(
+pub fn StagingTarget.reserve_with_policy(
     target_path: str,
     tag: u64,
     ensure_parent_dir: bool,
+    policy: PublishPolicy,
 ) -> StagingTarget needs { std.sys.Fs } fails { Error } {
     let (parent, leaf) = validate_target_path(target_path)?
     if ensure_parent_dir && !parent.is_empty() && parent != "/" {
@@ -206,14 +235,17 @@ pub fn StagingTarget.reserve(
             err => fail map_io_error(parent, err),
         }
     }
-    check_existing_target_mode(target_path)?
+    match policy {
+        .Replace => check_existing_target_mode(target_path)?,
+        .NoReplace => check_target_absent(target_path)?,
+    }
     let (pid, seed_nonce) = std.sys.Fs.temp_seed(leaf)
     let attempt: u64 = 0
     while (attempt < STAGING_MAX_ATTEMPTS) {
         let serial = seed_nonce ^ std.sync.next_unique_id()
         let temp_name = format_temp_name(pid, serial, tag)
         let candidate = join_sibling(parent, temp_name)
-        let res = reserve_at_exact_path(parent, candidate, target_path)
+        let res = reserve_at_exact_path(parent, candidate, target_path, policy)
         match res {
             .Ok(st) => return st,
             .Err(.StagingExhausted { .. }) => {
@@ -226,12 +258,24 @@ pub fn StagingTarget.reserve(
     fail .StagingExhausted { path: target_path.clone() }
 }
 
+/// Reserve a unique staging file beside `target_path` with mode `0o600` (`.Replace` policy).
+/// When `ensure_parent_dir` is true, creates missing parent directories first
+/// (callers must complete input validation beforehand per `R-IO-04`).
+pub fn StagingTarget.reserve(
+    target_path: str,
+    tag: u64,
+    ensure_parent_dir: bool,
+) -> StagingTarget needs { std.sys.Fs } fails { Error } {
+    StagingTarget.reserve_with_policy(target_path, tag, ensure_parent_dir, .Replace)?
+}
+
 /// Internal helper attempting exclusive `ReadWriteCreateNew` (`0o600`) at one exact temp path.
 /// Returns `.StagingExhausted` specifically when `AlreadyExists` occurs so callers can retry.
 priv fn reserve_at_exact_path(
     parent_path: str,
     temp_path: str,
     target_path: str,
+    policy: PublishPolicy,
 ) -> std.Result<StagingTarget, Error> needs { std.sys.Fs } {
     let temp_os = std.path.OsPath.from_str(temp_path)
     let open_res = try { std.sys.Fs.open_mode_os(temp_os, .ReadWriteCreateNew, STAGING_MODE_OWNER_ONLY)? }
@@ -243,6 +287,7 @@ priv fn reserve_at_exact_path(
             fd: fd,
             bytes_written: 0u64,
             poisoned: false,
+            publish_policy: policy,
         }),
         .Err(err) => {
             if err.kind == .Exists {
@@ -270,7 +315,7 @@ priv fn reserve_with_candidates(
     check_existing_target_mode(target_path)?
     for cand in candidates {
         let full = join_sibling(parent, cand)
-        match reserve_at_exact_path(parent, full, target_path) {
+        match reserve_at_exact_path(parent, full, target_path, .Replace) {
             .Ok(st) => return st,
             .Err(.StagingExhausted { .. }) => continue,
             .Err(err) => fail err,
@@ -407,7 +452,7 @@ pub fn StagingTarget.flush_buf(
 /// over `target_path`, and sync the parent directory. Cleans up `temp_os` if poisoned,
 /// sync/close fails, or rename fails.
 pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fails { Error } {
-    let StagingTarget { parent_path, temp_path, target_path, fd, bytes_written: _, poisoned } = s
+    let StagingTarget { parent_path, temp_path, target_path, fd, bytes_written: _, poisoned, publish_policy } = s
     let temp_os = std.path.OsPath.from_str(temp_path)
     if poisoned {
         std.sys.Fs.close_quiet(move fd)
@@ -436,13 +481,53 @@ pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fa
         },
     }
     let target_os = std.path.OsPath.from_str(target_path)
-    let ren = try { std.sys.Fs.rename_os(temp_os, target_os)? }
-    match ren {
-        .Ok(_) => (),
-        .Err(err) => {
-            // Only remove the file this invocation exclusively reserved; do not mask rename failure.
-            cleanup_temp_quiet(temp_os)
-            fail map_io_error(target_path, err)
+    match publish_policy {
+        .Replace => {
+            let ren = try { std.sys.Fs.rename_os(temp_os, target_os)? }
+            match ren {
+                .Ok(_) => (),
+                .Err(err) => {
+                    // Only remove the file this invocation exclusively reserved; do not mask rename failure.
+                    cleanup_temp_quiet(temp_os)
+                    fail map_io_error(target_path, err)
+                },
+            }
+        },
+        .NoReplace => {
+            let lnk = try { std.sys.Fs.link_os(temp_os, target_os)? }
+            let unlink_err: Option<std.sys.IoError> = match lnk {
+                .Ok(_) => match (try { std.sys.Fs.remove_os(temp_os)? }) {
+                    .Ok(_) => .None,
+                    .Err(err) => .Some(err),
+                },
+                .Err(err) => {
+                    cleanup_temp_quiet(temp_os)
+                    fail map_io_error(target_path, err)
+                },
+            }
+            let parent_os = std.path.OsPath.from_str(parent_path)
+            let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+            if unlink_err is .Some(uerr) {
+                let msg = std.sys.IoKind.message(uerr.kind)
+                let detail = match dsync {
+                    .Ok(_) => "published target but failed removing staging hard link: $msg",
+                    .Err(derr) => "published target but failed removing staging hard link ($msg) and syncing parent dir (${std.sys.IoKind.message(derr.kind)})",
+                }
+                fail .PublishedUnsynced {
+                    path: target_path,
+                    kind: uerr.kind,
+                    detail: detail,
+                }
+            }
+            match dsync {
+                .Ok(_) => (),
+                .Err(err) => fail .PublishedUnsynced {
+                    path: target_path,
+                    kind: err.kind,
+                    detail: std.sys.IoKind.message(err.kind),
+                },
+            }
+            return
         },
     }
     let parent_os = std.path.OsPath.from_str(parent_path)

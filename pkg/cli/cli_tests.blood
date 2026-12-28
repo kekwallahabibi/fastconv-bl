@@ -1,0 +1,228 @@
+namespace fastconv.cli
+
+// Pure unit tests for `fastconv-bl` CLI parsing, normalization, help parity,
+// and plan validation (`R-CLI-01`, `R-CLI-02`).
+
+priv fn ascii_lower_for_test(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn check_no_forbidden_help_tokens(text: str) {
+    let lower = ascii_lower_for_test(text)
+    let forbidden: [str; 32] = [
+        "webp", "tiff", "jxl", "avif", "gif", "heic", "heif", "apng",
+        "flac", "opus", "ogg", "mp3", "aac", "m4a", "alac", "aiff",
+        "mp4", "mov", "mkv", "webm", "avi",
+        "nvenc", "vaapi", "qsv", "amf", "videotoolbox", "mediacodec", "cuda", "vulkan",
+        "--trim", "--speed", "--fps",
+    ]
+    for tok in forbidden {
+        assert !lower.contains(tok)
+    }
+}
+
+test "help texts match Phase 1 implemented surface only" {
+    check_no_forbidden_help_tokens(top_help())
+    check_no_forbidden_help_tokens(probe_help())
+    check_no_forbidden_help_tokens(convert_help())
+    assert top_help().contains("probe")
+    assert top_help().contains("convert")
+    assert top_help().contains("version")
+    assert top_help().contains("wav")
+    assert convert_help().contains("--to")
+    assert convert_help().contains("--quality")
+    assert convert_help().contains("--lossless")
+    assert convert_help().contains("--threads")
+    assert convert_help().contains("--backend cpu|auto")
+    assert convert_help().contains("Refuses to overwrite")
+}
+
+test "parse_cli treats args[0] as first user argument" {
+    assert parse_cli([])? == .HelpTop
+    assert parse_cli(["help"])? == .HelpTop
+    assert parse_cli(["-h"])? == .HelpTop
+    assert parse_cli(["--help"])? == .HelpTop
+    assert parse_cli(["help", "probe"])? == .HelpProbe
+    assert parse_cli(["help", "convert"])? == .HelpConvert
+    assert parse_cli(["probe", "--help"])? == .HelpProbe
+    assert parse_cli(["probe", "-h"])? == .HelpProbe
+    assert parse_cli(["convert", "--help"])? == .HelpConvert
+    assert parse_cli(["convert", "-h"])? == .HelpConvert
+    assert parse_cli(["convert", "in.png", "out.png", "--help"])? == .HelpConvert
+    assert parse_cli(["convert", "in.png", "out.png", "-h"])? == .HelpConvert
+    assert parse_cli(["version"])? == .Version
+    assert parse_cli(["-V"])? == .Version
+    assert parse_cli(["--version"])? == .Version
+    assert parse_cli(["probe", "sample.png"])? == .Probe { input: "sample.png" }
+
+    assert (try { parse_cli(["version", "extra"])? }) is .Err(_)
+    assert (try { parse_cli(["probe"])? }) is .Err(_)
+    assert (try { parse_cli(["probe", "a.png", "b.png"])? }) is .Err(_)
+    assert (try { parse_cli(["unknown"])? }) is .Err(_)
+    assert (try { parse_cli(["help", "bogus"])? }) is .Err(_)
+}
+
+test "extension and --to normalization handles trim, uppercase, leading dot, and dir dots" {
+    assert normalize_format_token("  .PNG  ") == "png"
+    assert normalize_format_token("JpEg") == "jpeg"
+    assert normalize_format_token("..png") == ".png"
+
+    assert extract_basename_extension("/tmp/dir.png/output") == .None
+    assert extract_basename_extension("/tmp/dir.jpg/out.BMP") == .Some("bmp")
+    assert extract_basename_extension("/tmp/.hidden") == .None
+    assert extract_basename_extension("/tmp/file.") == .None
+    assert extract_basename_extension("track.WAV") == .Some("wav")
+    assert extract_basename_extension("icon.ico/") == .None
+
+    let a = parse_cli(["convert", "in.png", "/tmp/dir.jpg/out", "--to", " .PnG "])?
+    match a {
+        .Convert(c) => {
+            assert c.input == "in.png"
+            assert c.output == "/tmp/dir.jpg/out"
+            assert c.target_format == .Image(.Png)
+        },
+        _ => assert false,
+    }
+    assert (try { parse_cli(["convert", "in.png", "/tmp/dir.jpg/out"])? }) is .Err(_)
+}
+
+test "convert flag parsing supports before/after positionals and equals form" {
+    let a = parse_cli(["convert", "--threads=4", "--backend", "cpu", "in.png", "out.jpg", "--quality=90"])?
+    match a {
+        .Convert(c) => {
+            assert c.input == "in.png"
+            assert c.output == "out.jpg"
+            assert c.target_format == .Image(.Jpeg)
+            assert c.quality == .Some(90u8)
+            assert !c.lossless
+            assert c.threads == .Some(4u32)
+            assert c.backend == .Cpu
+        },
+        _ => assert false,
+    }
+    let b = parse_cli(["convert", "a.bmp", "b.pam", "--lossless", "--backend=auto", "--threads", "256"])?
+    match b {
+        .Convert(c) => {
+            assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Pam
+            assert c.lossless
+            assert c.quality == .None
+            assert c.threads == .Some(256u32)
+            assert c.backend == .Auto
+        },
+        _ => assert false,
+    }
+    assert (try { parse_cli(["convert", "a.bmp", "b.pnm"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.bmp", "b.png", "--to", "pnm"])? }) is .Err(_)
+    let pgm = parse_cli(["convert", "a.png", "b.pgm"])?
+    match pgm {
+        .Convert(c) => {
+            assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Pgm
+        },
+        _ => assert false,
+    }
+    let ppm_ov = parse_cli(["convert", "a.png", "b.pgm", "--to", "ppm"])?
+    match ppm_ov {
+        .Convert(c) => {
+            assert c.target_format == .Image(.Pnm)
+            assert c.pnm_subtype == .Ppm
+        },
+        _ => assert false,
+    }
+    // `parse_strict_u64` rejects digits > max_val without unsigned underflow.
+    assert parse_strict_u64("9", 5u64) == .None
+    assert parse_strict_u64("5", 5u64) == .Some(5u64)
+    // `--help` after `--` is positional, and `--to --help` consumes `--help` as value.
+    assert (try { parse_cli(["convert", "--", "in.png", "--help"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "--to", "--help", "in.png", "out.png"])? }) is .Err(_)
+    // Duplicate, missing value, unknown flag, extra positional.
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--to", "png", "--to", "bmp"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--quality"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--bogus"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "c.png"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--lossless=true"])? }) is .Err(_)
+}
+
+test "convert rejects GPU backends, invalid quality/threads, and Phase 2+ formats" {
+    let bad_backends: [str; 9] = ["nvenc", "vaapi", "qsv", "amf", "videotoolbox", "mediacodec", "gpu", "cuda", "vulkan"]
+    for b in bad_backends {
+        assert (try { parse_backend(b)? }) is .Err(_)
+    }
+    assert parse_backend("CPU")? == .Cpu
+    assert parse_backend(" auto ")? == .Auto
+
+    assert (try { parse_cli(["convert", "a.png", "b.jpg", "--quality", "101"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.jpg", "--quality", "-1"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.jpg", "--quality", "abc"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.jpg", "--lossless", "--quality", "80"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.bmp", "--threads", "0"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.bmp", "--threads", "257"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.bmp", "--threads", "999"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.bmp", "--threads", "two"])? }) is .Err(_)
+
+    let phase2: [str; 12] = ["webp", "tiff", "jxl", "avif", "gif", "heic", "flac", "opus", "mp3", "mp4", "mkv", "webm"]
+    for fmt in phase2 {
+        assert (try { parse_phase1_target_format(fmt)? }) is .Err(_)
+    }
+}
+
+test "build_conversion_plan delegates domain legality and rejects cross-family conversions" {
+    let dims = fastconv.domain.Dimensions.from_wh(16u32, 16u32)?
+    let img_media: fastconv.probe.ProbedMedia = .Image(fastconv.probe.ProbedImage {
+        format: .Png,
+        dimensions: dims,
+        has_alpha: false,
+        is_animated: false,
+    })
+    let aud_media: fastconv.probe.ProbedMedia = .Audio(fastconv.probe.ProbedAudio {
+        format: .Wav,
+        container: .Riff,
+        sample_format: .Int,
+        sample_rate: 48000u32,
+        channels: 2u16,
+        bits_per_sample: 16u16,
+        block_align: 4u16,
+        data_offset: 44u64,
+        data_len: 192000u64,
+        sample_count: 48000u64,
+        duration_ms: 1000u64,
+    })
+    let c_png_to_bmp = parse_convert_args(["a.png", "b.bmp", "--lossless"])?
+    let p1 = build_conversion_plan(img_media, c_png_to_bmp)?
+    assert p1.as_plan() is .ImageCpu { source: .Png, target: .Bmp, compression: .Lossless }
+
+    let c_png_to_jpg_ll = parse_convert_args(["a.png", "b.jpg", "--lossless"])?
+    assert (try { build_conversion_plan(img_media, c_png_to_jpg_ll)? }) is .Err(_)
+
+    let c_png_to_bmp_q = parse_convert_args(["a.png", "b.bmp", "--quality", "80"])?
+    assert (try { build_conversion_plan(img_media, c_png_to_bmp_q)? }) is .Err(_)
+
+    let c_img_to_wav = parse_convert_args(["a.png", "b.wav"])?
+    assert (try { build_conversion_plan(img_media, c_img_to_wav)? }) is .Err(_)
+
+    let c_wav_to_png = parse_convert_args(["a.wav", "b.png"])?
+    assert (try { build_conversion_plan(aud_media, c_wav_to_png)? }) is .Err(_)
+
+    let c_wav_q = parse_convert_args(["a.wav", "b.wav", "--quality", "90"])?
+    assert (try { build_conversion_plan(aud_media, c_wav_q)? }) is .Err(_)
+
+    let c_wav_ll = parse_convert_args(["a.wav", "b.wav", "--lossless"])?
+    assert (try { build_conversion_plan(aud_media, c_wav_ll)? }) is .Err(_)
+
+    let c_wav_ok = parse_convert_args(["a.wav", "b.wav"])?
+    let p2 = build_conversion_plan(aud_media, c_wav_ok)?
+    assert p2.as_plan() is .AudioCpu { codec: .Pcm, target: .Wav }
+}

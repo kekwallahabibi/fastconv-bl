@@ -338,13 +338,22 @@ priv fn is_unsupported_io(err: std.sys.IoError) -> bool {
 /// Probe host CPU topology, RAM, hostname, `BLOOD_THREADS`, and recommended `ResourceBudget`.
 /// Fails explicitly if `/proc/cpuinfo` or `/proc/meminfo` cannot be read or fails validation.
 pub fn probe_host() -> HostInfo needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    probe_host_with_threads(.None)?
+}
+
+/// Probe host info while honoring an explicit CLI worker override without validating
+/// an overridden `BLOOD_THREADS` environment variable.
+pub fn probe_host_with_threads(explicit_threads: Option<u32>) -> HostInfo needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let cpu_text = read_proc_text(PROC_CPUINFO_PATH)?
     let mem_text = read_proc_text(PROC_MEMINFO_PATH)?
     let cpu = parse_cpuinfo(cpu_text)?
     let mem = parse_meminfo(mem_text)?
-    let threads_override: Option<u32> = match std.sys.Env.var(THREADS_ENV_NAME) {
-        .Some(raw) => .Some(parse_threads_env(raw)?),
-        .None => .None,
+    let threads_override: Option<u32> = match explicit_threads {
+        .Some(w) => .Some(w),
+        .None => match std.sys.Env.var(THREADS_ENV_NAME) {
+            .Some(raw) => .Some(parse_threads_env(raw)?),
+            .None => .None,
+        },
     }
     let hostname_res = try { std.sys.Env.hostname()? }
     let hostname: Option<str> = match hostname_res {

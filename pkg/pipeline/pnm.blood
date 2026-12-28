@@ -475,6 +475,18 @@ pub fn decode_pnm_into(
     FrameMeta { width: hdr.width, height: hdr.height, format: format }
 }
 
+/// Requested Netpbm/PAM output subtype.
+/// - `Auto`: pick `P5` (`Gray8`), `P6` (`Rgb8`), or `P7` (`GrayAlpha8`/`Rgba8`).
+/// - `Pbm`/`Pgm`/`Ppm`/`Pam`: require the exact subtype (fail explicitly if pixel format mismatches).
+@derive(Copy, Eq)
+pub enum PnmSubtype {
+    Auto,
+    Pbm,
+    Pgm,
+    Ppm,
+    Pam,
+}
+
 /// Encode an 8-bit frame into canonical binary Netpbm/PAM inside reusable `out`:
 /// `Gray8` -> `P5`, `Rgb8` -> `P6`, `GrayAlpha8` -> `P7 GRAYSCALE_ALPHA`, `Rgba8` -> `P7 RGB_ALPHA`.
 pub fn encode_pnm_into(
@@ -485,10 +497,29 @@ pub fn encode_pnm_into(
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.tasks.Tasks } fails { Error } {
-    match meta.format {
-        .Gray8 => encode_pgm_p5_into(path, pixels, meta, mut out, mut pb, cancel)?,
-        .Rgb8 => encode_ppm_p6_into(path, pixels, meta, mut out, mut pb, cancel)?,
-        .GrayAlpha8 | .Rgba8 => encode_pam_p7_into(path, pixels, meta, mut out, mut pb, cancel)?,
+    encode_pnm_subtype_into(path, pixels, meta, .Auto, mut out, mut pb, cancel)?
+}
+
+/// Encode an 8-bit frame into the explicitly requested Netpbm/PAM subtype inside `out`.
+pub fn encode_pnm_subtype_into(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    subtype: PnmSubtype,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    match subtype {
+        .Auto => match meta.format {
+            .Gray8 => encode_pgm_p5_into(path, pixels, meta, mut out, mut pb, cancel)?,
+            .Rgb8 => encode_ppm_p6_into(path, pixels, meta, mut out, mut pb, cancel)?,
+            .GrayAlpha8 | .Rgba8 => encode_pam_p7_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        },
+        .Pbm => encode_pbm_p4_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Pgm => encode_pgm_p5_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Ppm => encode_ppm_p6_into(path, pixels, meta, mut out, mut pb, cancel)?,
+        .Pam => encode_pam_p7_into(path, pixels, meta, mut out, mut pb, cancel)?,
     }
 }
 

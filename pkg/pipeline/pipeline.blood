@@ -17,11 +17,39 @@ pub fn execute_plan_with_scratch(
     mut scratch: CodecScratch,
     staging_tag: u64,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    execute_plan_with_options(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        .Replace,
+        .Auto,
+    )?
+}
+
+/// Execute one validated `ExecutionPlan` with explicit `PublishPolicy` and `PnmSubtype`.
+pub fn execute_plan_with_options(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    pnm_subtype: PnmSubtype,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
         .ImageCpu { source, target, compression } => {
-            convert_image_file_with_scratch(
+            convert_image_file_with_options(
                 source,
                 target,
+                pnm_subtype,
                 compression,
                 source_path,
                 target_path,
@@ -30,6 +58,7 @@ pub fn execute_plan_with_scratch(
                 progress,
                 mut scratch,
                 staging_tag,
+                publish_policy,
             )?
         },
         .AudioCpu { codec, target } => {
@@ -40,7 +69,7 @@ pub fn execute_plan_with_scratch(
                 finish_progress_for_error(progress, err)
                 fail err
             }
-            convert_wav_file_with_scratch(
+            convert_wav_file_with_policy(
                 source_path,
                 target_path,
                 .None,
@@ -49,6 +78,7 @@ pub fn execute_plan_with_scratch(
                 progress,
                 mut scratch,
                 staging_tag,
+                publish_policy,
             )?
         },
         .ImageGpuHeic { .. } => {
@@ -129,6 +159,32 @@ pub fn execute_plan(
         progress,
         mut scratch,
         0u64,
+    )?
+}
+
+/// Execute one validated `ExecutionPlan` atomically without replacing any existing output,
+/// honoring `pnm_subtype` for Netpbm targets.
+pub fn execute_plan_noreplace(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    pnm_subtype: PnmSubtype,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let scratch = CodecScratch.new()
+    execute_plan_with_options(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        0u64,
+        .NoReplace,
+        pnm_subtype,
     )?
 }
 
