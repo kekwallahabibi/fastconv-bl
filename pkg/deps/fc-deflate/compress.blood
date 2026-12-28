@@ -680,6 +680,18 @@ priv fn deflate_into(input: [u8], level: Compression, mut w: BitWriter) {
     }
 }
 
+/// Exact fixed backing byte capacity of `DeflateScratch` tables excluding `head`, `prev`, and `tokens`.
+priv fn deflate_fixed_table_bytes() -> u64 {
+    let combined = MAX_LITLEN_SYMS + MAX_DIST_HEADER
+    let freqs = MAX_LITLEN_SYMS * 4 + 30 * 4 + 19 * 4
+    let lens = MAX_LITLEN_SYMS + 30 + 19
+    let codes = MAX_LITLEN_SYMS * 2 + 30 * 2 + 19 * 2
+    let build_counts = 16 * 2 + 16 * 2
+    let rle = combined * 3
+    let fixed_tables = 288 + 288 * 2 + 32 + 32 * 2
+    freqs + lens + codes + build_counts + rle + fixed_tables + pm_arena_bytes()
+}
+
 /// Conservative working-memory byte bound for `zlib_compress(input, level)`
 /// (covers `head`, `prev`, bounded `tokens`, frequency/code/RLE/package-merge tables,
 /// and initial output capacity).
@@ -687,7 +699,7 @@ pub fn zlib_compress_scratch_bytes(input_len: u64) -> u64 {
     let tables = HASH_SIZE * 8 + WINDOW * 8
     let token_cap = std.num.min(BLOCK_INPUT, input_len)
     let tokens_bytes = std.u64.saturating_mul(token_cap, 4)
-    let huff_and_pm: u64 = 64 * 1024
+    let huff_and_pm = deflate_fixed_table_bytes()
     let init_out = std.u64.saturating_add(input_len / 4, 24)
     let sum1 = std.u64.saturating_add(tables, tokens_bytes)
     let sum2 = std.u64.saturating_add(sum1, huff_and_pm)

@@ -110,7 +110,7 @@ pub fn decode_ico_into(
             }
             pb.release(dir_retained)
             let msg = std.text.show(err)
-            if msg.contains("memory budget") {
+            if msg.contains("memory budget") || msg.contains("configured memory limit") {
                 fail .BudgetExceeded {
                     required_bytes: req,
                     limit_bytes: pb.limit(),

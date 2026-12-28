@@ -64,13 +64,19 @@ priv fn reject_unpreserved_wav_chunks(
     source_path: str,
     data: [u8],
     info: fc.wav.StreamInfo,
-) -> () fails { Error } {
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     if data.len() < 12 {
         return
     }
     let pos: u64 = 12
     let end = data.len()
+    let chunks_seen: u64 = 0
     while (pos + 8 <= end) {
+        if (chunks_seen & 4095) == 0 {
+            check_cancelled(cancel)?
+        }
+        chunks_seen += 1
         let is_fmt = tag4_eq_bytes(data, pos, 'f', 'm', 't', ' ')
         let is_ds64 = tag4_eq_bytes(data, pos, 'd', 's', '6', '4')
         let is_data = tag4_eq_bytes(data, pos, 'd', 'a', 't', 'a')
@@ -94,13 +100,16 @@ priv fn reject_unpreserved_wav_chunks(
             }
         }
         let body_start = pos + 8
+        if chunk_size > end - body_start {
+            fail wav_decode_err(source_path, "truncated trailing WAV chunk body")
+        }
         let padded = match checked_add_u64(chunk_size, chunk_size & 1) {
             .Some(v) => v,
-            .None => break,
+            .None => fail wav_decode_err(source_path, "WAV chunk size overflows"),
         }
         pos = match checked_add_u64(body_start, padded) {
             .Some(v) => v,
-            .None => break,
+            .None => fail wav_decode_err(source_path, "WAV chunk offset overflows"),
         }
     }
 }
@@ -139,7 +148,7 @@ priv fn convert_wav_bytes_inner(
         },
     }
     let info = reader.info()
-    reject_unpreserved_wav_chunks(source_path, data, info)?
+    reject_unpreserved_wav_chunks(source_path, data, info, cancel)?
     let spec = info.spec
     if info.block_align == 0 {
         fail wav_decode_err(source_path, "WAV block_align is zero")

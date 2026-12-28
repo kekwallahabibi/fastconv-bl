@@ -783,7 +783,31 @@ test "malformed inputs and tight budgets rejected cleanly across BMP, QOI, PNM, 
         big_ds64.push_u64_le(0u64)
         big_ds64.push_u32_le(1025u32)
         for _ in 0u64..(1025u64 * 12u64) { big_ds64.push_byte(0u8) }
-        assert (try { convert_wav_bytes(big_ds64.view_of(), .None, tag_budget, .None)? }) is .Err(.DecodeFailed { .. })
+        let big_ds64_res = try { convert_wav_bytes(big_ds64.view_of(), .None, tag_budget, .None)? }
+        match big_ds64_res {
+            .Err(.DecodeFailed { reason, .. }) => assert reason == "WAV buffer or table limit exceeded",
+            _ => assert false,
+        }
+
+        // Truncated trailing JUNK chunk body is rejected instead of passing silently.
+        let trunc_junk = std.bytes.Bytes.new()
+        trunc_junk.push_str("RIFF")
+        trunc_junk.push_u32_le(48)
+        trunc_junk.push_str("WAVE")
+        trunc_junk.push_str("fmt ")
+        trunc_junk.push_u32_le(16)
+        trunc_junk.push_u16_le(1)
+        trunc_junk.push_u16_le(1)
+        trunc_junk.push_u32_le(48000)
+        trunc_junk.push_u32_le(48000)
+        trunc_junk.push_u16_le(1)
+        trunc_junk.push_u16_le(8)
+        trunc_junk.push_str("data")
+        trunc_junk.push_u32_le(4)
+        for _ in 0u64..4 { trunc_junk.push_byte(128u8) }
+        trunc_junk.push_str("JUNK")
+        trunc_junk.push_u32_le(4)
+        assert (try { convert_wav_bytes(trunc_junk.view_of(), .None, tag_budget, .None)? }) is .Err(.DecodeFailed { .. })
 
         // WAV extensible speaker mask round-trips unchanged (e.g. 6-ch mask 0x60F).
         let w_hdr = std.bytes.Bytes.new()

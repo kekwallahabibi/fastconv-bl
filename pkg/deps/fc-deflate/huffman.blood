@@ -272,6 +272,22 @@ priv struct PmArena {
     priv ref_count: Vec<u32>
 }
 
+/// Exact backing byte capacity allocated by `pm_arena_new()`.
+priv fn pm_arena_bytes() -> u64 {
+    let max_leaves: u64 = MAX_LITLEN_SYMS
+    let max_limit: u64 = 2 * max_leaves - 2
+    let max_pkgs: u64 = 14 * (max_limit / 2)
+    max_leaves * 2 +
+    max_leaves * 8 +
+    max_limit * 8 +
+    max_limit * 4 +
+    max_limit * 8 +
+    max_limit * 4 +
+    max_pkgs * 4 +
+    max_pkgs * 4 +
+    (max_leaves + max_pkgs) * 4
+}
+
 /// Allocate reusable package-merge arena buffers sized for RFC 1951 trees (<= 286 symbols, <= 15 bits).
 priv fn pm_arena_new() -> PmArena {
     let max_leaves: u64 = MAX_LITLEN_SYMS
