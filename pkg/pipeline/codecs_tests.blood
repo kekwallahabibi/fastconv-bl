@@ -1127,23 +1127,22 @@ test "grayscale jpeg decode reserves second input copy while dec and ldec coexis
             mut enc_pb,
             .None,
         )?
-        let jpeg_len = enc_out.len()
-        // Enough for `dec` copy + 64 B output, NOT enough for second `ldec` copy.
-        let tight_pb = PeakBudget.from_limit(jpeg_len + 64)
+        let _ = enc_out.len()
+        // Zero-copy borrowed baseline streaming decode needs only plane (64 B) + output (64 B) = 128 B
+        // (no input copy, no second Luma copy, no 128 B Vec<i16> coefficient buffer).
+        let tight_pb = PeakBudget.from_limit(63)
         let dec_out = std.bytes.Bytes.new()
         assert (try { decode_jpeg_into("g.jpg", enc_out.view_of(), mut dec_out, mut tight_pb, .None)? }) is .Err(.BudgetExceeded { .. })
 
-        // 128 bytes headroom holds output (64 B) but not coeffs (128 B) + plane (64 B) + output (64 B).
-        let no_ws_pb = PeakBudget.from_limit(jpeg_len * 2 + 128)
+        let no_ws_pb = PeakBudget.from_limit(127)
         let no_ws_out = std.bytes.Bytes.new()
         assert (try { decode_jpeg_into("g.jpg", enc_out.view_of(), mut no_ws_out, mut no_ws_pb, .None)? }) is .Err(.BudgetExceeded { .. })
 
-        // With room for both copies + coeffs (128 B) + plane (64 B) + output (64 B), decode succeeds.
-        let ok_pb = PeakBudget.from_limit(jpeg_len * 2 + 256)
+        let ok_pb = PeakBudget.from_limit(128)
         let ok_out = std.bytes.Bytes.new()
         let dm = decode_jpeg_into("g.jpg", enc_out.view_of(), mut ok_out, mut ok_pb, .None)?
         assert dm.width == 8 && dm.height == 8 && dm.format == .Gray8
-        assert ok_pb.peak() >= jpeg_len * 2 + 64
+        assert ok_pb.peak() == 64
         assert ok_pb.live() == 64
     }
 }

@@ -78,12 +78,14 @@ priv struct BitReader {
     priv bits_left: u32
     priv hit_end: bool
     priv strict: bool
-    /// Circular queue of raw byte offsets in `data` for real bytes currently
-    /// contributing at least one unread bit to `buf`.
-    /// Invariant: `ring_count == (bits_left + 7) / 8`.
+    /// True only while any byte currently in `buf` was loaded as `0xFF 0x00` or
+    /// followed a skipped `0xFF 0xFF` fill byte. When false, every unread whole
+    /// byte occupies exactly 1 raw byte ending at `pos` (`pos - (bits_left >> 3)`).
+    priv saw_ff: bool
+    priv bytes_loaded: u64
+    priv last_ff_idx: u64
+    /// Circular queue of raw byte offsets in `data` used only when `saw_ff` is true.
     priv byte_starts: [u64; 8]
-    priv ring_head: u64
-    priv ring_count: u64
 }
 
 priv fn new_bit_reader(pos: u64, strict: bool) -> BitReader {
@@ -93,27 +95,76 @@ priv fn new_bit_reader(pos: u64, strict: bool) -> BitReader {
         bits_left: 0,
         hit_end: false,
         strict,
+        saw_ff: false,
+        bytes_loaded: 0,
+        last_ff_idx: 0,
         byte_starts: [0; 8],
-        ring_head: 0,
-        ring_count: 0,
     }
+}
+
+/// True if any byte of big-endian word `w` equals `0xFF` (isolated SWAR bit test).
+@overflow(wrap)
+priv fn has_0xff_u64(w: u64) -> bool {
+    let inv = w ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    (((inv - 0x0101_0101_0101_0101u64) & w) & 0x8080_8080_8080_8080u64) != 0
+}
+
+/// Populate `byte_starts` for currently unread clean whole bytes before transitioning
+/// `saw_ff` from `false` to `true`.
+priv fn br_backfill_clean(mut r: BitReader) {
+    if r.saw_ff {
+        return
+    }
+    let full_unread = (r.bits_left >> 3).to_u64()
+    let base_idx = r.bytes_loaded - full_unread
+    let base_pos = r.pos - full_unread
+    for j in 0..full_unread {
+        r.byte_starts[(base_idx + j) & 7] = base_pos + j
+    }
+    r.saw_ff = true
 }
 
 /// Fill `buf` from `data` while at least 8 bits of headroom remain and no
 /// real marker or EOF has been reached.
+/// Bulk-loads up to 8 bytes at once when no `0xFF` byte is present in the window.
 /// Never consumes a real marker or EOF byte; leaves `pos` right at it.
 priv fn br_refill(mut r: BitReader, data: [u8]) {
     let data_len = data.len()
     while (r.bits_left <= 56 && !r.hit_end) {
+        if r.pos + 8 <= data_len {
+            let word = std.bytes.load_u64_be(data, r.pos)
+            if !has_0xff_u64(word) {
+                let n_bytes = ((64 - r.bits_left) >> 3).to_u64()
+                if r.saw_ff {
+                    for j in 0..n_bytes {
+                        r.byte_starts[(r.bytes_loaded + j) & 7] = r.pos + j
+                    }
+                    if r.bytes_loaded + n_bytes >= r.last_ff_idx + 8 {
+                        r.saw_ff = false
+                    }
+                }
+                let n_bits = n_bytes << 3
+                let chunk = if n_bytes == 8 { word } else { word >> (64 - n_bits) }
+                r.buf |= chunk << (64 - r.bits_left.to_u64() - n_bits)
+                r.bits_left += n_bits.to_u32()
+                r.pos += n_bytes
+                r.bytes_loaded += n_bytes
+                break
+            }
+        }
         if r.pos >= data_len {
             r.hit_end = true
             break
         }
         let byte = data[r.pos]
         if byte != 0xFF {
-            let slot = (r.ring_head + r.ring_count) & 7
-            r.byte_starts[slot] = r.pos
-            r.ring_count += 1
+            if r.saw_ff {
+                r.byte_starts[r.bytes_loaded & 7] = r.pos
+                if r.bytes_loaded + 1 >= r.last_ff_idx + 8 {
+                    r.saw_ff = false
+                }
+            }
+            r.bytes_loaded += 1
             r.pos += 1
             r.buf |= byte.to_u64() << (56 - r.bits_left.to_u64())
             r.bits_left += 8
@@ -127,9 +178,10 @@ priv fn br_refill(mut r: BitReader, data: [u8]) {
         let next = data[r.pos + 1]
         if next == 0x00 {
             // Byte-stuffed 0xFF data byte occupying 2 raw bytes.
-            let slot = (r.ring_head + r.ring_count) & 7
-            r.byte_starts[slot] = r.pos
-            r.ring_count += 1
+            br_backfill_clean(mut r)
+            r.byte_starts[r.bytes_loaded & 7] = r.pos
+            r.bytes_loaded += 1
+            r.last_ff_idx = r.bytes_loaded
             r.pos += 2
             let ff: u64 = 0xFF
             r.buf |= ff << (56 - r.bits_left.to_u64())
@@ -137,7 +189,9 @@ priv fn br_refill(mut r: BitReader, data: [u8]) {
             continue
         }
         if next == 0xFF {
-            // Fill byte before another 0xFF; skip one 0xFF and re-examine.
+            // Fill byte before another 0xFF; preserve raw offset of unread bytes already in `buf`.
+            br_backfill_clean(mut r)
+            r.last_ff_idx = r.bytes_loaded
             r.pos += 1
             continue
         }
@@ -148,18 +202,14 @@ priv fn br_refill(mut r: BitReader, data: [u8]) {
 }
 
 /// Discard `count` bits from the top of `buf` (caller ensures `count <= bits_left`).
+/// Division-free and ring-free hot path.
 priv fn br_consume_real(mut r: BitReader, count: u32) {
-    let old_count = (r.bits_left + 7) / 8
     r.bits_left -= count
     if count >= 64 {
         r.buf = 0
     } else {
         r.buf = r.buf << count.to_u64()
     }
-    let new_count = (r.bits_left + 7) / 8
-    let popped = old_count - new_count
-    r.ring_head = (r.ring_head + popped.to_u64()) & 7
-    r.ring_count -= popped.to_u64()
 }
 
 /// Return `buf` with all positions past `bits_left` padded with `1`-bits
@@ -292,13 +342,14 @@ priv fn huff_decode(table: HuffmanTable, mut reader: BitReader, data: [u8]) -> u
 /// Compute the exact raw byte offset in `data` after discarding any partial
 /// bits in the current byte and rolling back all completely unread real bytes.
 priv fn br_aligned_pos(r: BitReader) -> u64 {
-    let full_unread = (r.bits_left / 8).to_u64()
+    let full_unread = (r.bits_left >> 3).to_u64()
     if full_unread == 0 {
         r.pos
+    } else if !r.saw_ff {
+        r.pos - full_unread
     } else {
-        let idx = r.ring_count - full_unread
-        let slot = (r.ring_head + idx) & 7
-        r.byte_starts[slot]
+        let idx = r.bytes_loaded - full_unread
+        r.byte_starts[idx & 7]
     }
 }
 
@@ -307,8 +358,9 @@ priv fn br_align(mut r: BitReader) {
     r.pos = br_aligned_pos(r)
     r.buf = 0
     r.bits_left = 0
-    r.ring_head = 0
-    r.ring_count = 0
+    r.saw_ff = false
+    r.bytes_loaded = 0
+    r.last_ff_idx = 0
     r.hit_end = false
 }
 

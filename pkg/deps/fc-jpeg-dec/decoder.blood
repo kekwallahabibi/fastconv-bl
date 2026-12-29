@@ -110,18 +110,26 @@ priv fn parse_quant_segment(
             fail .Format("quantization segment truncated")
         }
         let values: [u16; 64] = [0; 64]
+        let q_zz: [i32; 64] = [0; 64]
+        let q_raster: [i32; 64] = [0; 64]
         if precision16 {
             for k in 0..64 {
-                values[k] = u16_at(data, offset)?
+                let v = u16_at(data, offset)?
+                values[k] = v
+                q_zz[k] = v.to_i32()
+                q_raster[ZIGZAG[k]] = v.to_i32()
                 offset += 2
             }
         } else {
             for k in 0..64 {
-                values[k] = byte_at(data, offset)?.to_u16()
+                let v = byte_at(data, offset)?.to_u16()
+                values[k] = v
+                q_zz[k] = v.to_i32()
+                q_raster[ZIGZAG[k]] = v.to_i32()
                 offset += 1
             }
         }
-        tables.quant[table_id] = .Some(QuantTable { values, bits16: precision16 })
+        tables.quant[table_id] = .Some(QuantTable { values, q_zz, q_raster, bits16: precision16 })
     }
 }
 
@@ -300,8 +308,13 @@ priv fn parse_frame(
             plane: [],
         })
     }
-    // Preflight unified memory accounting across all live coeffs + planes.
-    let coeff_bytes = checked_mul_u64(total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
+    // Preflight unified memory accounting across live buffers.
+    // Baseline SOF0/SOF1 streams decode directly into component planes (zero coeff buffer).
+    let coeff_bytes = if kind == .Progressive {
+        checked_mul_u64(total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
+    } else {
+        0u64
+    }
     let frame_mem = checked_add_u64(coeff_bytes, total_plane_bytes, "JPEG decode memory budget overflows")?
     let max_mem = effective_max_memory(options)
     if frame_mem > max_mem {
@@ -330,7 +343,11 @@ priv fn preflight_unified_budget(frame: Frame, output_bytes: u64, options: Decod
     if frame.total_coeff_elems > MAX_COEFF_ELEMENTS {
         fail .Limit("JPEG coefficient buffer exceeds the decoder limit")
     }
-    let coeff_bytes = checked_mul_u64(frame.total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
+    let coeff_bytes = if frame.progressive {
+        checked_mul_u64(frame.total_coeff_elems, 2, "JPEG coefficient buffer overflows")?
+    } else {
+        0u64
+    }
     let live_planes_and_coeffs = checked_add_u64(coeff_bytes, frame.total_plane_bytes, "JPEG decode memory budget overflows")?
     let total_bytes = checked_add_u64(live_planes_and_coeffs, output_bytes, "JPEG decode memory budget overflows")?
     let max_mem = effective_max_memory(options)
@@ -1045,9 +1062,202 @@ priv fn allocate_coefficients(mut frame: Frame) fails { Error } {
     }
 }
 
+priv fn allocate_planes(mut frame: Frame) fails { Error } {
+    for comp in mut frame.components {
+        let plane_len = checked_mul_u64(comp.width_samples, comp.height_samples, "component plane size overflows")?
+        comp.plane = Vec.filled<u8>(plane_len, 0)
+    }
+}
+
+/// Decode one baseline block with fused zigzag dequantization directly into `block`
+/// (zero `Vec<i16>` coefficient buffer, zero `INV_ZIGZAG` pass), then run DC-only
+/// fast fill or SIMD Loeffler IDCT straight into `comp.plane`.
+priv fn decode_baseline_block_stream(
+    mut comp: Component,
+    bx: u64,
+    by: u64,
+    dc_table: HuffmanTable,
+    ac_table: HuffmanTable,
+    q_zz: [i32; 64],
+    mut pred: i32,
+    mut reader: BitReader,
+    data: [u8],
+    mut block: [i32; 64],
+    prev_had_ac: bool,
+) -> bool fails { Error } {
+    if prev_had_ac {
+        block = [0; 64]
+    }
+    let dc = decode_dc_term(mut reader, data, dc_table, mut pred)?
+    let dc_deq = dc * q_zz[0]
+    block[0] = dc_deq
+    let last_nz: u64 = 0
+    let safe_i32 = dc_deq >= -LLM_SAFE_LIMIT && dc_deq <= LLM_SAFE_LIMIT
+    let k: u64 = 1
+    while (k < 64) {
+        let rs = huff_decode(ac_table, mut reader, data)?
+        let run = (rs >> 4).to_u64()
+        let size = (rs & 0x0F).to_u32()
+        if size == 0 {
+            if run == 15 {
+                k += 16
+                if k > 64 {
+                    fail .Format("AC run past end of block")
+                }
+                continue
+            }
+            break
+        }
+        if size > 11 {
+            fail .Format("AC size category out of range")
+        }
+        k += run
+        if k >= 64 {
+            fail .Format("AC run past end of block")
+        }
+        let value = extend(br_get_bits(mut reader, data, size)?, size)
+        check_dc_value(value)?
+        let deq = value * q_zz[k]
+        if deq != 0 {
+            block[ZIGZAG[k]] = deq
+            last_nz = k
+            if deq < -LLM_SAFE_LIMIT || deq > LLM_SAFE_LIMIT {
+                safe_i32 = false
+            }
+        }
+        k += 1
+    }
+    let dc_only = last_nz == 0
+    if bx < comp.image_blocks_x && by < comp.image_blocks_y {
+        idct_block_into_plane(
+            block,
+            dc_only,
+            safe_i32,
+            mut comp.plane,
+            bx,
+            by,
+            comp.width_samples,
+            comp.height_samples,
+        )
+    }
+    !dc_only
+}
+
+/// Streaming baseline SOF0/SOF1 scan decoder: validates Huffman and quantization
+/// tables once per scan component, then decodes + dequantizes + IDCTs straight
+/// into `comp.plane` without allocating a full-frame `Vec<i16>` coefficient buffer.
+priv fn decode_baseline_scan_stream(
+    mut frame: Frame,
+    scan: Scan,
+    tables: Tables,
+    restart_interval: u64,
+    mut reader: BitReader,
+    data: [u8],
+) fails { Error } {
+    let scan_len = scan.components.len()
+    let q_ids: [u64; 4] = [0; 4]
+    let dc_ids: [u64; 4] = [0; 4]
+    let ac_ids: [u64; 4] = [0; 4]
+    for sp in 0..scan_len {
+        let .Some(sc) = scan.components.get_view(sp) else {
+            fail .Format("scan component missing")
+        }
+        let .Some(comp_v) = frame.components.get_view(sc.component_index) else {
+            fail .Format("scan component missing")
+        }
+        let q_id = comp_v.def.quant_table
+        let .Some(quant) = tables.quant[q_id] else {
+            fail .Format("missing quantization table")
+        }
+        if quant.bits16 {
+            fail .Unsupported("16-bit quantization tables are not supported")
+        }
+        if tables.dc[sc.dc_table].is_none() {
+            fail .Format("missing DC Huffman table")
+        }
+        if tables.ac[sc.ac_table].is_none() {
+            fail .Format("missing AC Huffman table")
+        }
+        q_ids[sp] = q_id
+        dc_ids[sp] = sc.dc_table
+        ac_ids[sp] = sc.ac_table
+    }
+    let dc_preds: [i32; 4] = [0; 4]
+    let eobrun: u64 = 0
+    let since_restart: u64 = 0
+    let expected_rst: u8 = 0
+    let block: [i32; 64] = [0; 64]
+    let prev_had_ac = false
+    if scan_len == 1 {
+        let .Some(sc) = scan.components.get_view(0) else {
+            fail .Format("scan component missing")
+        }
+        let .Some(comp_v) = frame.components.get_view(sc.component_index) else {
+            fail .Format("scan component missing")
+        }
+        let blocks_x = comp_v.image_blocks_x
+        let blocks_y = comp_v.image_blocks_y
+        let .Some(dc_t) = tables.dc[dc_ids[0]] else { fail .Format("missing DC Huffman table") }
+        let .Some(ac_t) = tables.ac[ac_ids[0]] else { fail .Format("missing AC Huffman table") }
+        let .Some(q_t) = tables.quant[q_ids[0]] else { fail .Format("missing quantization table") }
+        let comp_idx = sc.component_index
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                handle_restart_due(
+                    mut reader, data, restart_interval,
+                    mut dc_preds, mut eobrun, mut since_restart, mut expected_rst,
+                )?
+                prev_had_ac = decode_baseline_block_stream(
+                    mut frame.components[comp_idx], bx, by,
+                    dc_t, ac_t, q_t.q_zz,
+                    mut dc_preds[0], mut reader, data,
+                    mut block, prev_had_ac,
+                )?
+                since_restart += 1
+            }
+        }
+    } else {
+        let mcus_x = ceil_div(frame.width, 8 * frame.h_max)
+        let mcus_y = ceil_div(frame.height, 8 * frame.v_max)
+        for my in 0..mcus_y {
+            for mx in 0..mcus_x {
+                handle_restart_due(
+                    mut reader, data, restart_interval,
+                    mut dc_preds, mut eobrun, mut since_restart, mut expected_rst,
+                )?
+                for scan_pos in 0..scan_len {
+                    let .Some(sc) = scan.components.get_view(scan_pos) else {
+                        fail .Format("scan component missing")
+                    }
+                    let .Some(comp_v) = frame.components.get_view(sc.component_index) else {
+                        fail .Format("scan component missing")
+                    }
+                    let h_factor = comp_v.def.h_factor
+                    let v_factor = comp_v.def.v_factor
+                    let comp_idx = sc.component_index
+                    let .Some(dc_t) = tables.dc[dc_ids[scan_pos]] else { fail .Format("missing DC Huffman table") }
+                    let .Some(ac_t) = tables.ac[ac_ids[scan_pos]] else { fail .Format("missing AC Huffman table") }
+                    let .Some(q_t) = tables.quant[q_ids[scan_pos]] else { fail .Format("missing quantization table") }
+                    for vy in 0..v_factor {
+                        for hx in 0..h_factor {
+                            prev_had_ac = decode_baseline_block_stream(
+                                mut frame.components[comp_idx],
+                                mx * h_factor + hx, my * v_factor + vy,
+                                dc_t, ac_t, q_t.q_zz,
+                                mut dc_preds[scan_pos], mut reader, data,
+                                mut block, prev_had_ac,
+                            )?
+                        }
+                    }
+                }
+                since_restart += 1
+            }
+        }
+    }
+}
+
 priv fn idct_components(mut frame: Frame, tables: Tables) fails { Error } {
     let block: [i32; 64] = [0; 64]
-    let out_block: [u8; 64] = [0; 64]
     for comp in mut frame.components {
         let q_id = comp.def.quant_table
         let .Some(quant) = tables.quant[q_id] else {
@@ -1061,32 +1271,31 @@ priv fn idct_components(mut frame: Frame, tables: Tables) fails { Error } {
         for by in 0..comp.image_blocks_y {
             for bx in 0..comp.image_blocks_x {
                 let base = block_offset(comp, bx, by)
+                let coeffs_len = comp.coeffs.len()
+                let dc_only = true
+                let safe_i32 = true
                 for raster in 0..64 {
                     let c_idx = base + raster
-                    let coeff = if c_idx < comp.coeffs.len() { comp.coeffs[c_idx].to_i32() } else { 0 }
-                    let step = quant.values[INV_ZIGZAG[raster]].to_i32()
-                    let prod = coeff.to_i64() * step.to_i64()
-                    if prod < -2147483648 || prod > 2147483647 {
-                        fail .Format("dequantized coefficient overflow")
+                    let coeff = if c_idx < coeffs_len { comp.coeffs[c_idx].to_i32() } else { 0 }
+                    let deq = coeff * quant.q_raster[raster]
+                    block[raster] = deq
+                    if raster != 0 && deq != 0 {
+                        dc_only = false
                     }
-                    block[raster] = prod.to_i32()
-                }
-                idct_block(block, mut out_block)
-                for row in 0..8 {
-                    let y = by * 8 + row
-                    if y >= comp.height_samples {
-                        break
-                    }
-                    let row_base = y * comp.width_samples
-                    let blk_base = row * 8
-                    for col in 0..8 {
-                        let x = bx * 8 + col
-                        if x >= comp.width_samples {
-                            break
-                        }
-                        plane[row_base + x] = out_block[blk_base + col]
+                    if deq < -LLM_SAFE_LIMIT || deq > LLM_SAFE_LIMIT {
+                        safe_i32 = false
                     }
                 }
+                idct_block_into_plane(
+                    block,
+                    dc_only,
+                    safe_i32,
+                    mut plane,
+                    bx,
+                    by,
+                    comp.width_samples,
+                    comp.height_samples,
+                )
             }
         }
         comp.plane = move plane
@@ -1126,7 +1335,11 @@ priv fn decode_one_scan(
         }
     }
     let bit_reader = new_bit_reader(reader.pos, options.strict)
-    decode_scan(mut frame, scan, tables, restart_interval, mut bit_reader, data)?
+    if !frame.progressive {
+        decode_baseline_scan_stream(mut frame, scan, tables, restart_interval, mut bit_reader, data)?
+    } else {
+        decode_scan(mut frame, scan, tables, restart_interval, mut bit_reader, data)?
+    }
     reader.pos = br_finish_pos(mut bit_reader)
 }
 
@@ -1148,12 +1361,11 @@ priv fn decode_all_into(
     (info, input)
 }
 
-priv fn decode_all_impl(
+priv fn decode_planes_common(
     data: [u8],
     options: DecoderOptions,
-    use_dst: bool,
-    mut dst: [u8],
-) -> (Vec<u8>, JpegInfo, ColorSpace) fails { Error } {
+    check_dst_len: Option<u64>,
+) -> DecodedJpegPlanes fails { Error } {
     if data.len() > MAX_INPUT_BYTES {
         fail .Limit("buffered JPEG input exceeds the decoder limit")
     }
@@ -1225,11 +1437,15 @@ priv fn decode_all_impl(
             let out_ch = channels(output)
             let pixels = checked_mul_u64(parsed.width, parsed.height, "decoded JPEG buffer size overflows")?
             let required = checked_mul_u64(pixels, out_ch, "decoded JPEG buffer size overflows")?
-            if use_dst && dst.len() < required {
+            if check_dst_len is .Some(dlen) && dlen < required {
                 fail .Limit("output buffer too small for decoded JPEG")
             }
             preflight_unified_budget(parsed, required, options)?
-            allocate_coefficients(mut parsed)?
+            if parsed.progressive {
+                allocate_coefficients(mut parsed)?
+            } else {
+                allocate_planes(mut parsed)?
+            }
             scan_state.component_seen = Vec.filled<bool>(parsed.components.len(), false)
             scan_state.coeff_al = Vec.filled<i8>(parsed.components.len() * 64, -1)
             frame_opt = .Some(move parsed)
@@ -1286,16 +1502,36 @@ priv fn decode_all_impl(
     }
     let pixels = checked_mul_u64(frame.width, frame.height, "decoded JPEG buffer size overflows")?
     let required = checked_mul_u64(pixels, channels(output), "decoded JPEG buffer size overflows")?
-    if use_dst {
-        if dst.len() < required {
-            fail .Limit("output buffer too small for decoded JPEG")
-        }
-        idct_components(mut frame, tables)?
-        convert_pixels(frame, input, output, adobe_transform, mut dst)?
-        return ([], info, input)
+    if check_dst_len is .Some(dlen) && dlen < required {
+        fail .Limit("output buffer too small for decoded JPEG")
     }
-    idct_components(mut frame, tables)?
+    if frame.progressive {
+        idct_components(mut frame, tables)?
+    }
+    DecodedJpegPlanes {
+        frame,
+        info,
+        input_colorspace: input,
+        out_colorspace: output,
+        adobe_transform,
+    }
+}
+
+priv fn decode_all_impl(
+    data: [u8],
+    options: DecoderOptions,
+    use_dst: bool,
+    mut dst: [u8],
+) -> (Vec<u8>, JpegInfo, ColorSpace) fails { Error } {
+    let check_len: Option<u64> = if use_dst { .Some(dst.len()) } else { .None }
+    let planes = decode_planes_common(data, options, check_len)?
+    let pixels = checked_mul_u64(planes.frame.width, planes.frame.height, "decoded JPEG buffer size overflows")?
+    let required = checked_mul_u64(pixels, channels(planes.out_colorspace), "decoded JPEG buffer size overflows")?
+    if use_dst {
+        convert_pixels(planes.frame, planes.input_colorspace, planes.out_colorspace, planes.adobe_transform, mut dst)?
+        return ([], planes.info, planes.input_colorspace)
+    }
     let out = Vec.filled<u8>(required, 0)
-    convert_pixels(frame, input, output, adobe_transform, mut out)?
-    (out, info, input)
+    convert_pixels(planes.frame, planes.input_colorspace, planes.out_colorspace, planes.adobe_transform, mut out)?
+    (out, planes.info, planes.input_colorspace)
 }

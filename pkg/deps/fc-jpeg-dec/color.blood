@@ -23,37 +23,44 @@ priv fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
     (clamp_u8_i32(r), clamp_u8_i32(g), clamp_u8_i32(b))
 }
 
-priv fn try_fc_yuv_fastpath(
+priv fn try_fc_yuv_fastpath_rows(
     frame: Frame,
     input: ColorSpace,
     output: ColorSpace,
+    row_start: u64,
+    row_end: u64,
     mut dst: [u8],
 ) -> bool fails { Error } {
     if output != .RGB && output != .RGBA {
         return false
     }
+    let band_h64 = row_end - row_start
+    if band_h64 == 0 {
+        return true
+    }
     let width = frame.width.to_u32()
-    let height = frame.height.to_u32()
+    let band_h = band_h64.to_u32()
     let bpp = channels(output).to_u32()
     let dst_stride = width * bpp
     if input == .Luma && frame.components.len() == 1 {
-        let y_comp = frame.components.get_view(0)
-        let .Some(yc) = y_comp else {
+        let .Some(yc) = frame.components.get_view(0) else {
             return false
         }
         if yc.width_samples != frame.width || yc.height_samples != frame.height {
             return false
         }
         let y_stride = yc.width_samples.to_u32()
+        let y_off = row_start * yc.width_samples
+        let y_slice = yc.plane.view_of()[y_off..yc.plane.len()]
         if output == .RGB {
             fc.yuv.yuv400_to_rgb(
-                yc.plane.view_of(), y_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         } else {
             fc.yuv.yuv400_to_rgba(
-                yc.plane.view_of(), y_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         }
         return true
@@ -78,23 +85,29 @@ priv fn try_fc_yuv_fastpath(
     let y_stride = c0.width_samples.to_u32()
     let u_stride = c1.width_samples.to_u32()
     let v_stride = c2.width_samples.to_u32()
+    let y_off = row_start * c0.width_samples
+    let y_slice = c0.plane.view_of()[y_off..c0.plane.len()]
     if h0 == h1 && h1 == h2 && v0 == v1 && v1 == v2 &&
         c1.width_samples == frame.width && c1.height_samples == frame.height &&
         c2.width_samples == frame.width && c2.height_samples == frame.height
     {
+        let u_off = row_start * c1.width_samples
+        let v_off = row_start * c2.width_samples
+        let u_slice = c1.plane.view_of()[u_off..c1.plane.len()]
+        let v_slice = c2.plane.view_of()[v_off..c2.plane.len()]
         if output == .RGB {
             fc.yuv.yuv444_to_rgb(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         } else {
             fc.yuv.yuv444_to_rgba(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         }
         return true
@@ -103,19 +116,23 @@ priv fn try_fc_yuv_fastpath(
         c1.width_samples == cw2 && c1.height_samples == frame.height &&
         c2.width_samples == cw2 && c2.height_samples == frame.height
     {
+        let u_off = row_start * c1.width_samples
+        let v_off = row_start * c2.width_samples
+        let u_slice = c1.plane.view_of()[u_off..c1.plane.len()]
+        let v_slice = c2.plane.view_of()[v_off..c2.plane.len()]
         if output == .RGB {
             fc.yuv.yuv422_to_rgb(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         } else {
             fc.yuv.yuv422_to_rgba(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         }
         return true
@@ -124,19 +141,27 @@ priv fn try_fc_yuv_fastpath(
         c1.width_samples == cw2 && c1.height_samples == ch2 &&
         c2.width_samples == cw2 && c2.height_samples == ch2
     {
+        if (row_start & 1) != 0 {
+            return false
+        }
+        let cy0 = row_start >> 1
+        let u_off = cy0 * c1.width_samples
+        let v_off = cy0 * c2.width_samples
+        let u_slice = c1.plane.view_of()[u_off..c1.plane.len()]
+        let v_slice = c2.plane.view_of()[v_off..c2.plane.len()]
         if output == .RGB {
             fc.yuv.yuv420_to_rgb(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         } else {
             fc.yuv.yuv420_to_rgba(
-                c0.plane.view_of(), y_stride,
-                c1.plane.view_of(), u_stride,
-                c2.plane.view_of(), v_stride,
-                mut dst, dst_stride, width, height, .Full, .Bt601,
+                y_slice, y_stride,
+                u_slice, u_stride,
+                v_slice, v_stride,
+                mut dst, dst_stride, width, band_h, .Full, .Bt601,
             ) catch { e => fail .Yuv(e) }
         }
         return true
@@ -144,23 +169,32 @@ priv fn try_fc_yuv_fastpath(
     false
 }
 
-priv fn convert_pixels(
+priv fn convert_pixels_rows(
     frame: Frame,
     input: ColorSpace,
     output: ColorSpace,
     adobe_transform: Option<u8>,
+    row_start: u64,
+    row_end: u64,
     mut dst: [u8],
 ) fails { Error } {
     if output == .YCbCr || output == .CMYK || output == .YCCK {
         fail .Unsupported("unsupported JPEG output colour space")
     }
+    if row_start > row_end || row_end > frame.height {
+        fail .Limit("JPEG row band out of bounds")
+    }
+    let band_h = row_end - row_start
     let out_ch = channels(output)
-    let pixels = checked_mul_u64(frame.width, frame.height, "decoded JPEG buffer size overflows")?
+    let pixels = checked_mul_u64(frame.width, band_h, "decoded JPEG buffer size overflows")?
     let required = checked_mul_u64(pixels, out_ch, "decoded JPEG buffer size overflows")?
     if dst.len() < required {
         fail .Limit("output buffer too small for decoded JPEG")
     }
-    if try_fc_yuv_fastpath(frame, input, output, mut dst)? {
+    if band_h == 0 {
+        return
+    }
+    if try_fc_yuv_fastpath_rows(frame, input, output, row_start, row_end, mut dst)? {
         return
     }
     let adobe_inverted = match (input, adobe_transform) {
@@ -171,7 +205,8 @@ priv fn convert_pixels(
     let samples: [u8; 4] = [0; 4]
     let h_max = frame.h_max
     let v_max = frame.v_max
-    for y in 0..frame.height {
+    for y in row_start..row_end {
+        let out_row = y - row_start
         for x in 0..frame.width {
             for idx in 0..comp_count {
                 let .Some(comp) = frame.components.get_view(idx) else { continue }
@@ -189,7 +224,7 @@ priv fn convert_pixels(
                 }
             }
             let (r, g, b, luma) = pixel_rgb(samples, comp_count, input, adobe_inverted)
-            let base = (y * frame.width + x) * out_ch
+            let base = (out_row * frame.width + x) * out_ch
             match output {
                 .Luma => dst[base] = luma,
                 .RGB => {
@@ -207,6 +242,16 @@ priv fn convert_pixels(
             }
         }
     }
+}
+
+priv fn convert_pixels(
+    frame: Frame,
+    input: ColorSpace,
+    output: ColorSpace,
+    adobe_transform: Option<u8>,
+    mut dst: [u8],
+) fails { Error } {
+    convert_pixels_rows(frame, input, output, adobe_transform, 0, frame.height, mut dst)?
 }
 
 priv fn maybe_invert(value: u8, adobe_inverted: bool) -> u8 {

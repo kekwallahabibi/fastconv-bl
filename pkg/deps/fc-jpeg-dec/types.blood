@@ -227,7 +227,77 @@ priv struct Frame {
 
 priv struct QuantTable {
     priv values: [u16; 64]
+    priv q_zz: [i32; 64]
+    priv q_raster: [i32; 64]
     priv bits16: bool
+}
+
+/// Decoded component planes ready for serial or parallel row-band colour conversion.
+pub struct DecodedJpegPlanes {
+    priv frame: Frame
+    priv info: JpegInfo
+    priv input_colorspace: ColorSpace
+    priv out_colorspace: ColorSpace
+    priv adobe_transform: Option<u8>
+}
+
+/// Frame dimensions of decoded JPEG planes.
+pub fn DecodedJpegPlanes.info(p: DecodedJpegPlanes) -> JpegInfo {
+    p.info
+}
+
+/// Detected input colour space of decoded JPEG planes.
+pub fn DecodedJpegPlanes.input_colorspace(p: DecodedJpegPlanes) -> ColorSpace {
+    p.input_colorspace
+}
+
+/// Requested output colour space of decoded JPEG planes.
+pub fn DecodedJpegPlanes.output_colorspace(p: DecodedJpegPlanes) -> ColorSpace {
+    p.out_colorspace
+}
+
+/// Minimum row-band alignment required by `convert_rows` (`v_max`, e.g. `2` for 4:2:0).
+pub fn DecodedJpegPlanes.row_group_height(p: DecodedJpegPlanes) -> u64 {
+    p.frame.v_max
+}
+
+/// Total retained bytes across all decoded component planes.
+pub fn DecodedJpegPlanes.plane_bytes(p: DecodedJpegPlanes) -> u64 {
+    p.frame.total_plane_bytes
+}
+
+/// Byte count required for the full converted output image, or `.None` on overflow.
+pub fn DecodedJpegPlanes.output_buffer_size(p: DecodedJpegPlanes) -> Option<u64> {
+    let ch = channels(p.out_colorspace)
+    if p.frame.height != 0 && p.frame.width > MAX_SIGNED_LEN / p.frame.height {
+        return .None
+    }
+    let pixels = p.frame.width * p.frame.height
+    if ch != 0 && pixels > MAX_SIGNED_LEN / ch {
+        return .None
+    }
+    .Some(pixels * ch)
+}
+
+/// Convert rows `[row_start, row_end)` into `dst` (sized for `(row_end - row_start) * width * ch`).
+///
+/// `row_start` must be aligned to `row_group_height()`, and `row_end` must be
+/// aligned to `row_group_height()` unless `row_end == info.height`.
+pub fn DecodedJpegPlanes.convert_rows(
+    p: DecodedJpegPlanes,
+    row_start: u64,
+    row_end: u64,
+    mut dst: [u8],
+) fails { Error } {
+    convert_pixels_rows(
+        p.frame,
+        p.input_colorspace,
+        p.out_colorspace,
+        p.adobe_transform,
+        row_start,
+        row_end,
+        mut dst,
+    )?
 }
 
 priv struct Tables {

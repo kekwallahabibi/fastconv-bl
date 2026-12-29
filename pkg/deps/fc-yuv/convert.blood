@@ -1532,7 +1532,276 @@ priv fn fwd_nv12_fcc_limited(mut y_p: [u8], mut uv_p: [u8], src: [u8], g: Biplan
 // `(0,0)` — zero runtime branch inside the pixel loop, specialized per kernel).
 // ---------------------------------------------------------------------------
 
+/// Pack 8 clamped RGB pixels (`r, g, b` in `0..=255`) into 3 `u64` LE stores (24 bytes).
+@inline
+priv fn store_rgb8_x8(mut dst: [u8], at: u64, r: [i32; 8], g: [i32; 8], b: [i32; 8]) {
+    let w0 =
+        r[0].to_u64() |
+        (g[0].to_u64() << 8) |
+        (b[0].to_u64() << 16) |
+        (r[1].to_u64() << 24) |
+        (g[1].to_u64() << 32) |
+        (b[1].to_u64() << 40) |
+        (r[2].to_u64() << 48) |
+        (g[2].to_u64() << 56)
+    let w1 =
+        b[2].to_u64() |
+        (r[3].to_u64() << 8) |
+        (g[3].to_u64() << 16) |
+        (b[3].to_u64() << 24) |
+        (r[4].to_u64() << 32) |
+        (g[4].to_u64() << 40) |
+        (b[4].to_u64() << 48) |
+        (r[5].to_u64() << 56)
+    let w2 =
+        g[5].to_u64() |
+        (b[5].to_u64() << 8) |
+        (r[6].to_u64() << 16) |
+        (g[6].to_u64() << 24) |
+        (b[6].to_u64() << 32) |
+        (r[7].to_u64() << 40) |
+        (g[7].to_u64() << 48) |
+        (b[7].to_u64() << 56)
+    std.bytes.store_u64_le_slice(mut dst, at, w0)
+    std.bytes.store_u64_le_slice(mut dst, at + 8, w1)
+    std.bytes.store_u64_le_slice(mut dst, at + 16, w2)
+}
+
+/// Pack 8 clamped RGBA pixels (`r, g, b` in `0..=255`, alpha `255`) into 4 `u64` LE stores (32 bytes).
+@inline
+priv fn store_rgba8_x8(mut dst: [u8], at: u64, r: [i32; 8], g: [i32; 8], b: [i32; 8]) {
+    let a: u64 = 0xFF00_0000_FF00_0000
+    let w0 = a | r[0].to_u64() | (g[0].to_u64() << 8) | (b[0].to_u64() << 16) | (r[1].to_u64() << 32) | (g[1].to_u64() << 40) | (b[1].to_u64() << 48)
+    let w1 = a | r[2].to_u64() | (g[2].to_u64() << 8) | (b[2].to_u64() << 16) | (r[3].to_u64() << 32) | (g[3].to_u64() << 40) | (b[3].to_u64() << 48)
+    let w2 = a | r[4].to_u64() | (g[4].to_u64() << 8) | (b[4].to_u64() << 16) | (r[5].to_u64() << 32) | (g[5].to_u64() << 40) | (b[5].to_u64() << 48)
+    let w3 = a | r[6].to_u64() | (g[6].to_u64() << 8) | (b[6].to_u64() << 16) | (r[7].to_u64() << 32) | (g[7].to_u64() << 40) | (b[7].to_u64() << 48)
+    std.bytes.store_u64_le_slice(mut dst, at, w0)
+    std.bytes.store_u64_le_slice(mut dst, at + 8, w1)
+    std.bytes.store_u64_le_slice(mut dst, at + 16, w2)
+    std.bytes.store_u64_le_slice(mut dst, at + 24, w3)
+}
+
+/// Unpack 8 consecutive luma bytes into `simd<i32, 8>` via a single `load_u64_le`.
+@inline
+priv fn load_u8x8_to_i32x8(src: [u8], at: u64) -> simd<i32, 8> {
+    let w = std.bytes.load_u64_le(src, at)
+    std.simd.i32x8.from_array([
+        (w & 0xFF).to_i32(),
+        ((w >> 8) & 0xFF).to_i32(),
+        ((w >> 16) & 0xFF).to_i32(),
+        ((w >> 24) & 0xFF).to_i32(),
+        ((w >> 32) & 0xFF).to_i32(),
+        ((w >> 40) & 0xFF).to_i32(),
+        ((w >> 48) & 0xFF).to_i32(),
+        ((w >> 56) & 0xFF).to_i32(),
+    ])
+}
+
+// BT.601 full-range chroma offsets shifted right by 16.
+// Because `65536 * y` is an exact multiple of `2^16`, arithmetic right shift yields
+// `((65536 * y + c) >> 16) == y + (c >> 16)` bit-for-bit for all `y, u, v in 0..=255`.
+@inline(always)
+priv fn bt601_full_r_off(cv: i32) -> i32 {
+    (91881 * cv - 11728000) >> 16
+}
+@inline(always)
+priv fn bt601_full_g_off(cu: i32, cv: i32) -> i32 {
+    (-22553 * cu - 46802 * cv + 8910208) >> 16
+}
+@inline(always)
+priv fn bt601_full_b_off(cu: i32) -> i32 {
+    (116130 * cu - 14831872) >> 16
+}
+
+@inline
+priv fn emit_bt601_full_row8(
+    y_v: simd<i32, 8>,
+    ro_v: simd<i32, 8>,
+    go_v: simd<i32, 8>,
+    bo_v: simd<i32, 8>,
+    mut dst: [u8],
+    at: u64,
+    bpp: u64,
+) {
+    let rv = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_add(y_v, ro_v), 0i32, 255i32))
+    let gv = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_add(y_v, go_v), 0i32, 255i32))
+    let bv = std.simd.i32x8.to_array(std.simd.i32x8.clamp(std.simd.i32x8.wrapping_add(y_v, bo_v), 0i32, 255i32))
+    if bpp == 3 {
+        store_rgb8_x8(mut dst, at, rv, gv, bv)
+    } else {
+        store_rgba8_x8(mut dst, at, rv, gv, bv)
+    }
+}
+
 priv fn inv_planar_bt601_full(y_p: [u8], u_p: [u8], v_p: [u8], mut dst: [u8], g: InverseGeom, bpp: u64, x_shift: u64, y_shift: u64) {
+    if x_shift == 1 && y_shift == 1 {
+        // 4:2:0: hoist chroma offsets once per 2x2 quad and convert 2 rows x 8 px per SIMD step.
+        let pair_rows = g.height / 2
+        let vec_w = g.width & ~7u64
+        for cy in 0..pair_rows {
+            let y0 = cy * 2
+            let yr0 = y0 * g.y_stride
+            let yr1 = yr0 + g.y_stride
+            let ur = cy * g.u_stride
+            let vr = cy * g.v_stride
+            let dr0 = y0 * g.dst_stride
+            let dr1 = dr0 + g.dst_stride
+            let x: u64 = 0
+            while (x < vec_w) {
+                let cx = x >> 1
+                let u0 = u_p[ur + cx].to_i32()
+                let v0 = v_p[vr + cx].to_i32()
+                let u1 = u_p[ur + cx + 1].to_i32()
+                let v1 = v_p[vr + cx + 1].to_i32()
+                let u2 = u_p[ur + cx + 2].to_i32()
+                let v2 = v_p[vr + cx + 2].to_i32()
+                let u3 = u_p[ur + cx + 3].to_i32()
+                let v3 = v_p[vr + cx + 3].to_i32()
+                let ro0 = bt601_full_r_off(v0)
+                let ro1 = bt601_full_r_off(v1)
+                let ro2 = bt601_full_r_off(v2)
+                let ro3 = bt601_full_r_off(v3)
+                let go0 = bt601_full_g_off(u0, v0)
+                let go1 = bt601_full_g_off(u1, v1)
+                let go2 = bt601_full_g_off(u2, v2)
+                let go3 = bt601_full_g_off(u3, v3)
+                let bo0 = bt601_full_b_off(u0)
+                let bo1 = bt601_full_b_off(u1)
+                let bo2 = bt601_full_b_off(u2)
+                let bo3 = bt601_full_b_off(u3)
+                let ro_v = std.simd.i32x8.from_array([ro0, ro0, ro1, ro1, ro2, ro2, ro3, ro3])
+                let go_v = std.simd.i32x8.from_array([go0, go0, go1, go1, go2, go2, go3, go3])
+                let bo_v = std.simd.i32x8.from_array([bo0, bo0, bo1, bo1, bo2, bo2, bo3, bo3])
+                let y0_v = load_u8x8_to_i32x8(y_p, yr0 + x)
+                let y1_v = load_u8x8_to_i32x8(y_p, yr1 + x)
+                let dst_off = x * bpp
+                emit_bt601_full_row8(y0_v, ro_v, go_v, bo_v, mut dst, dr0 + dst_off, bpp)
+                emit_bt601_full_row8(y1_v, ro_v, go_v, bo_v, mut dst, dr1 + dst_off, bpp)
+                x += 8
+            }
+            while (x < g.width) {
+                let cx = x >> 1
+                let cu = u_p[ur + cx].to_i32()
+                let cv = v_p[vr + cx].to_i32()
+                let ro = bt601_full_r_off(cv)
+                let go = bt601_full_g_off(cu, cv)
+                let bo = bt601_full_b_off(cu)
+                let ly0 = y_p[yr0 + x].to_i32()
+                let ly1 = y_p[yr1 + x].to_i32()
+                write_px(mut dst, dr0 + x * bpp, clamp_u8(ly0 + ro), clamp_u8(ly0 + go), clamp_u8(ly0 + bo), bpp)
+                write_px(mut dst, dr1 + x * bpp, clamp_u8(ly1 + ro), clamp_u8(ly1 + go), clamp_u8(ly1 + bo), bpp)
+                if x + 1 < g.width {
+                    let ly0b = y_p[yr0 + x + 1].to_i32()
+                    let ly1b = y_p[yr1 + x + 1].to_i32()
+                    write_px(mut dst, dr0 + (x + 1) * bpp, clamp_u8(ly0b + ro), clamp_u8(ly0b + go), clamp_u8(ly0b + bo), bpp)
+                    write_px(mut dst, dr1 + (x + 1) * bpp, clamp_u8(ly1b + ro), clamp_u8(ly1b + go), clamp_u8(ly1b + bo), bpp)
+                }
+                x += 2
+            }
+        }
+        if (g.height & 1) == 1 {
+            let y = g.height - 1
+            let cy = y >> 1
+            let yr = y * g.y_stride
+            let ur = cy * g.u_stride
+            let vr = cy * g.v_stride
+            let dr = y * g.dst_stride
+            let x: u64 = 0
+            while (x < g.width) {
+                let cx = x >> 1
+                let cu = u_p[ur + cx].to_i32()
+                let cv = v_p[vr + cx].to_i32()
+                let ro = bt601_full_r_off(cv)
+                let go = bt601_full_g_off(cu, cv)
+                let bo = bt601_full_b_off(cu)
+                let ly = y_p[yr + x].to_i32()
+                write_px(mut dst, dr + x * bpp, clamp_u8(ly + ro), clamp_u8(ly + go), clamp_u8(ly + bo), bpp)
+                if x + 1 < g.width {
+                    let lyb = y_p[yr + x + 1].to_i32()
+                    write_px(mut dst, dr + (x + 1) * bpp, clamp_u8(lyb + ro), clamp_u8(lyb + go), clamp_u8(lyb + bo), bpp)
+                }
+                x += 2
+            }
+        }
+        return
+    }
+    if x_shift == 1 && y_shift == 0 {
+        let vec_w = g.width & ~7u64
+        for y in 0..g.height {
+            let yr = y * g.y_stride
+            let ur = y * g.u_stride
+            let vr = y * g.v_stride
+            let dr = y * g.dst_stride
+            let x: u64 = 0
+            while (x < vec_w) {
+                let cx = x >> 1
+                let u0 = u_p[ur + cx].to_i32()
+                let v0 = v_p[vr + cx].to_i32()
+                let u1 = u_p[ur + cx + 1].to_i32()
+                let v1 = v_p[vr + cx + 1].to_i32()
+                let u2 = u_p[ur + cx + 2].to_i32()
+                let v2 = v_p[vr + cx + 2].to_i32()
+                let u3 = u_p[ur + cx + 3].to_i32()
+                let v3 = v_p[vr + cx + 3].to_i32()
+                let ro0 = bt601_full_r_off(v0)
+                let ro1 = bt601_full_r_off(v1)
+                let ro2 = bt601_full_r_off(v2)
+                let ro3 = bt601_full_r_off(v3)
+                let go0 = bt601_full_g_off(u0, v0)
+                let go1 = bt601_full_g_off(u1, v1)
+                let go2 = bt601_full_g_off(u2, v2)
+                let go3 = bt601_full_g_off(u3, v3)
+                let bo0 = bt601_full_b_off(u0)
+                let bo1 = bt601_full_b_off(u1)
+                let bo2 = bt601_full_b_off(u2)
+                let bo3 = bt601_full_b_off(u3)
+                let ro_v = std.simd.i32x8.from_array([ro0, ro0, ro1, ro1, ro2, ro2, ro3, ro3])
+                let go_v = std.simd.i32x8.from_array([go0, go0, go1, go1, go2, go2, go3, go3])
+                let bo_v = std.simd.i32x8.from_array([bo0, bo0, bo1, bo1, bo2, bo2, bo3, bo3])
+                let y_v = load_u8x8_to_i32x8(y_p, yr + x)
+                emit_bt601_full_row8(y_v, ro_v, go_v, bo_v, mut dst, dr + x * bpp, bpp)
+                x += 8
+            }
+            while (x < g.width) {
+                let cx = x >> 1
+                let ly = y_p[yr + x].to_i32()
+                let cu = u_p[ur + cx].to_i32()
+                let cv = v_p[vr + cx].to_i32()
+                write_px(mut dst, dr + x * bpp, clamp_u8(ly + bt601_full_r_off(cv)), clamp_u8(ly + bt601_full_g_off(cu, cv)), clamp_u8(ly + bt601_full_b_off(cu)), bpp)
+                x += 1
+            }
+        }
+        return
+    }
+    if x_shift == 0 && y_shift == 0 {
+        let vec_w = g.width & ~7u64
+        for y in 0..g.height {
+            let yr = y * g.y_stride
+            let ur = y * g.u_stride
+            let vr = y * g.v_stride
+            let dr = y * g.dst_stride
+            let x: u64 = 0
+            while (x < vec_w) {
+                let u_v = load_u8x8_to_i32x8(u_p, ur + x)
+                let v_v = load_u8x8_to_i32x8(v_p, vr + x)
+                let y_v = load_u8x8_to_i32x8(y_p, yr + x)
+                let c_sh = std.simd.i32x8.splat(16i32)
+                let ro_v = (v_v * std.simd.i32x8.splat(91881i32) - std.simd.i32x8.splat(11728000i32)) >> c_sh
+                let go_v = (u_v * std.simd.i32x8.splat(-22553i32) - v_v * std.simd.i32x8.splat(46802i32) + std.simd.i32x8.splat(8910208i32)) >> c_sh
+                let bo_v = (u_v * std.simd.i32x8.splat(116130i32) - std.simd.i32x8.splat(14831872i32)) >> c_sh
+                emit_bt601_full_row8(y_v, ro_v, go_v, bo_v, mut dst, dr + x * bpp, bpp)
+                x += 8
+            }
+            while (x < g.width) {
+                let ly = y_p[yr + x].to_i32()
+                let cu = u_p[ur + x].to_i32()
+                let cv = v_p[vr + x].to_i32()
+                write_px(mut dst, dr + x * bpp, clamp_u8(ly + bt601_full_r_off(cv)), clamp_u8(ly + bt601_full_g_off(cu, cv)), clamp_u8(ly + bt601_full_b_off(cu)), bpp)
+                x += 1
+            }
+        }
+        return
+    }
     for y in 0..g.height {
         let yr = y * g.y_stride
         let cy = y >> y_shift
