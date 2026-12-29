@@ -1259,6 +1259,38 @@ priv fn check_parallel_png_strips_exact() -> () needs { std.tasks.Tasks } fails 
     assert c_res is .Err(.Cancelled)
     assert pb_c.live() == 0
     cs.close()
+
+    // Odd-height incompressible noise (512x343, remainder 3 across 4 strips) must fit strip_out_cap.
+    let oh: u32 = 343
+    let noise_len = w.to_u64() * oh.to_u64() * 3u64
+    let noise = Vec.with_capacity(noise_len)
+    let rng: u32 = 0x1357_9BDF
+    for _ in 0u64..noise_len {
+        rng = rng ^ (rng << 13)
+        rng = rng ^ (rng >> 17)
+        rng = rng ^ (rng << 5)
+        noise.push((rng & 0xFFu32).to_u8())
+    }
+    let noise_meta = FrameMeta { width: w, height: oh, format: .Rgb8 }
+    let out_odd = std.bytes.Bytes.new()
+    let pb_odd = PeakBudget.from_limit(64 * 1024 * 1024)
+    encode_png_into_with_options(
+        "odd_noise.png",
+        noise.view_of(),
+        noise_meta,
+        .Lossless,
+        .Fast,
+        4u32,
+        mut out_odd,
+        mut pb_odd,
+        .None,
+    )?
+    assert pb_odd.live() >= out_odd.cap() && pb_odd.live() > 0
+    let dec_odd = std.bytes.Bytes.new()
+    let pb_dodd = PeakBudget.from_limit(64 * 1024 * 1024)
+    let dmo = decode_png_into("odd_noise.png", out_odd.view_of(), mut dec_odd, mut pb_dodd, .None)?
+    assert dmo == noise_meta
+    assert dec_odd.view_of() == noise.view_of()
 }
 
 test "parallel 4-strip PNG encode matches pixels exact across Fast, Balanced, and Best" {
