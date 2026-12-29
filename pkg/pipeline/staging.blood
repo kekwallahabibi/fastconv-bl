@@ -652,7 +652,71 @@ pub fn read_file_bounded(
             }
         }
         let rem = max_bytes - total
-        let step = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
+        // Bound each read to the remaining initial stat length so the tail chunk
+        // fits inside `out.cap()` without triggering unnecessary growth before EOF.
+        let st_rem = if total < st.len { st.len - total } else { 0u64 }
+        let want = if st_rem > 0 && st_rem < rem { st_rem } else { rem }
+        let step = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+        let spare = if out.cap() > total { out.cap() - total } else { 0u64 }
+        // Probe 1 byte at the initial stat length so `read_at` does not double an
+        // exact-sized buffer past `max_bytes` on a stable file at EOF.
+        if total == st.len && st.len > 0 && step > spare {
+            let probe = std.bytes.Bytes.with_capacity(1u64)
+            let p_res = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? }
+            match p_res {
+                .Ok(got) => {
+                    if got == 0 {
+                        return total
+                    }
+                    let cap_ceiling = if max_bytes < MAX_SIGNED_LEN { max_bytes } else { MAX_SIGNED_LEN }
+                    let need = total + got
+                    let min_target = if need < cap_ceiling { need } else { cap_ceiling }
+                    let chunk_target = if cap_ceiling >= IO_CHUNK_BYTES && out.cap() <= cap_ceiling - IO_CHUNK_BYTES {
+                        out.cap() + IO_CHUNK_BYTES
+                    } else {
+                        cap_ceiling
+                    }
+                    let target_cap = if out.cap() < cap_ceiling / 2 {
+                        let dbl = out.cap() * 2
+                        let best = if dbl > chunk_target { dbl } else { chunk_target }
+                        if best > min_target { best } else { min_target }
+                    } else {
+                        cap_ceiling
+                    }
+                    if target_cap > out.cap() {
+                        let next = std.bytes.Bytes.with_capacity(target_cap)
+                        next.push_bytes(out.view_of())
+                        out = next
+                    }
+                    out.push_bytes(probe.view_of()[0..got])
+                    total += got
+                    continue
+                },
+                .Err(err) => {
+                    if std.sys.IoKind.is_interrupted(err.kind) {
+                        continue
+                    }
+                    fail map_io_error(path, err)
+                },
+            }
+        }
+        if step > spare {
+            // Cap buffer growth explicitly so `read_at` never doubles past `max_bytes`.
+            let cap_ceiling = if max_bytes < MAX_SIGNED_LEN { max_bytes } else { MAX_SIGNED_LEN }
+            let need = total + step
+            let min_target = if need < cap_ceiling { need } else { cap_ceiling }
+            let target_cap = if out.cap() < cap_ceiling / 2 {
+                let dbl = out.cap() * 2
+                if dbl > min_target { dbl } else { min_target }
+            } else {
+                cap_ceiling
+            }
+            if target_cap > out.cap() {
+                let next = std.bytes.Bytes.with_capacity(target_cap)
+                next.push_bytes(out.view_of())
+                out = next
+            }
+        }
         let read_res = try { std.sys.Fs.read_at(fd, total, step, mut out)? }
         match read_res {
             .Ok(got) => {

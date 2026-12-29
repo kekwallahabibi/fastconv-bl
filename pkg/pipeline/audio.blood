@@ -647,6 +647,57 @@ priv fn scan_unpreserved_wav_chunks_fd(
     }
 }
 
+/// Translate `HeaderParser` errors while distinguishing RF64 `ds64` table budget
+/// exhaustion from hard format-cap violations (`> MAX_DS64_ENTRIES`).
+priv fn map_wav_header_error(
+    fd: std.os.Fd,
+    source_path: str,
+    file_len: u64,
+    pb: PeakBudget,
+    err: fc.wav.Error,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Error needs { std.sys.Fs, std.tasks.Tasks } {
+    if err == .BufferLimitExceeded {
+        let max_table_bytes = fc.wav.MAX_DS64_ENTRIES * fc.wav.MAX_DS64_ENTRY_BYTES
+        if pb.remaining() < max_table_bytes {
+            let over_format_cap = false
+            let required_opt: Option<u64> = .None
+            if file_len >= 48 {
+                let hdr = std.bytes.Bytes.with_capacity(36u64)
+                let rd_res = try { read_header_slice(fd, source_path, 12u64, 36u64, [], mut hdr, cancel)? }
+                match rd_res {
+                    .Ok(_) => {
+                        let s = hdr.view_of()
+                        if tag4_eq_bytes(s, 0, 'd', 's', '6', '4') {
+                            let table_len = read_u32_le_bytes(s, 32)
+                            if table_len > fc.wav.MAX_DS64_ENTRIES {
+                                over_format_cap = true
+                            } else {
+                                let table_bytes = checked_mul_u64(table_len, fc.wav.MAX_DS64_ENTRY_BYTES)
+                                required_opt = match table_bytes {
+                                    .Some(tb) => checked_add_u64(pb.live(), tb),
+                                    .None => .None,
+                                }
+                            }
+                        }
+                    },
+                    .Err(.Cancelled) => return .Cancelled,
+                    .Err(_) => (),
+                }
+            }
+            if !over_format_cap {
+                let fallback_req = if pb.limit() < std.u64.MAX { pb.limit() + 1 } else { pb.limit() }
+                return .BudgetExceeded {
+                    required_bytes: required_opt ?? fallback_req,
+                    limit_bytes: pb.limit(),
+                    context: "wav ds64 table '$source_path'",
+                }
+            }
+        }
+    }
+    wav_decode_err(source_path, fc.wav.error_message(err))
+}
+
 @derive(Copy)
 priv enum StreamWavAttempt {
     Done(u64),
@@ -655,12 +706,13 @@ priv enum StreamWavAttempt {
 
 /// Attempt zero-sample-loop streaming raw-PCM WAV->WAV passthrough through one
 /// opened source descriptor and one reusable 256 KiB `Bytes` buffer.
+/// Caller must pre-charge retained scratch capacities against `pb`.
 /// Returns `.NeedsRepack` only when on-disk sample packing differs from canonical output.
 priv fn try_stream_wav_passthrough(
     source_path: str,
     target_path: str,
     container_override: Option<fc.wav.ContainerFormat>,
-    budget: fastconv.domain.ResourceBudget,
+    mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
     staging_tag: u64,
@@ -686,10 +738,10 @@ priv fn try_stream_wav_passthrough(
             context: "wav file '$source_path'",
         }
     }
-    let pb = PeakBudget.from_budget(budget)
     if pb.remaining() == 0 {
+        let req = if pb.limit() < std.u64.MAX { pb.limit() + 1 } else { pb.limit() }
         fail .BudgetExceeded {
-            required_bytes: 1u64,
+            required_bytes: req,
             limit_bytes: pb.limit(),
             context: "wav stream buffer '$source_path'",
         }
@@ -715,7 +767,7 @@ priv fn try_stream_wav_passthrough(
             break
         }
         let feed_res = fc.wav.HeaderParser.feed(mut parser, buf.view_of()) catch {
-            err => fail wav_decode_err(source_path, fc.wav.error_message(err)),
+            err => fail map_wav_header_error(fd, source_path, file_len, pb, err, cancel),
         }
         match feed_res {
             .Ready { info, consumed } => {
@@ -735,7 +787,7 @@ priv fn try_stream_wav_passthrough(
     let info = match info_opt {
         .Some(v) => v,
         .None => fc.wav.HeaderParser.finish(mut parser) catch {
-            err => fail wav_decode_err(source_path, fc.wav.error_message(err)),
+            err => fail map_wav_header_error(fd, source_path, file_len, pb, err, cancel),
         },
     }
     let initial_slice: [u8] = if initial_len > 0 { buf.view_of()[0..initial_len] } else { [] }
@@ -964,25 +1016,6 @@ pub fn convert_wav_file_with_options(
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let stream_res = try_stream_wav_passthrough(
-        source_path,
-        target_path,
-        container_override,
-        budget,
-        cancel,
-        progress,
-        staging_tag,
-        publish_policy,
-        durability,
-    ) catch {
-        err => {
-            finish_progress_for_error(progress, err)
-            fail err
-        },
-    }
-    if stream_res is .Done(out_len) {
-        return out_len
-    }
     let work_cap = scratch.work_retained_bytes() catch {
         err => {
             finish_progress_for_error(progress, err)
@@ -1007,6 +1040,32 @@ pub fn convert_wav_file_with_options(
         }
         finish_progress_for_error(progress, err)
         fail err
+    }
+    let stream_pb = PeakBudget.from_budget(budget)
+    admit_conversion_scratch(mut stream_pb, scratch, 0u64, false, "wav conversion") catch {
+        err => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let stream_res = try_stream_wav_passthrough(
+        source_path,
+        target_path,
+        container_override,
+        mut stream_pb,
+        cancel,
+        progress,
+        staging_tag,
+        publish_policy,
+        durability,
+    ) catch {
+        err => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    if stream_res is .Done(out_len) {
+        return out_len
     }
     let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
     match read_res {
