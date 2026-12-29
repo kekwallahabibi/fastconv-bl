@@ -145,8 +145,8 @@ priv fn run_convert_batch(
             },
         }
         jobs.push(fastconv.pipeline.BatchJob {
-            source_path: item.source_path,
-            target_path: item.target_path,
+            source_path: item.source_path.clone(),
+            target_path: item.target_path.clone(),
             plan: plan,
             pnm_subtype: args.pnm_subtype,
             publish_policy: .NoReplace,

@@ -484,7 +484,7 @@ pub fn execute_batch_with_policy(
 
     for batch_part in worker_results {
         for entry in batch_part {
-            outcomes[entry.job_idx] = entry.outcome
+            outcomes[entry.job_idx] = entry.outcome.clone()
         }
     }
 
