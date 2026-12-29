@@ -51,12 +51,8 @@ priv fn patch_u64_le(offset: u64, value: u64) -> PatchOp {
     PatchOp { offset: offset, len: 8, bytes: bytes }
 }
 
-/// Apply all patch operations in `plan` to an in-memory `Bytes` buffer.
-/// Bounds-checks every patch operation before writing.
-pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> () fails { Error } {
-    if target.len() < plan.total_bytes {
-        fail .UnexpectedEof
-    }
+/// Validate and apply all patch operations in `plan` to `target` in place.
+priv fn apply_patch_ops(plan: PatchPlan, mut target: std.bytes.Bytes) -> () fails { Error } {
     let count = plan.op_count.to_u64()
     if count > 3 {
         fail .InvalidChunk("invalid patch operation count")
@@ -87,6 +83,15 @@ pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> ()
         }
         j += 1
     }
+}
+
+/// Apply all patch operations in `plan` to an in-memory `Bytes` buffer.
+/// Bounds-checks every patch operation before writing.
+pub fn PatchPlan.apply_bytes(plan: PatchPlan, mut target: std.bytes.Bytes) -> () fails { Error } {
+    if target.len() < plan.total_bytes {
+        fail .UnexpectedEof
+    }
+    apply_patch_ops(plan, mut target)?
 }
 
 /// Linear streaming WAV/RF64 writer tracking exact byte counts and returning a `PatchPlan`.
@@ -237,6 +242,77 @@ pub fn WavWriter.write_sample_i8(mut w: WavWriter, sample: i8, mut sink: std.byt
     }
     record_data_bytes(mut w, n)?
     sink.push_bytes(tmp[0..n])
+}
+
+/// Build a finalized canonical RIFF or RF64 header for a raw payload of `data_bytes`.
+/// Validates `spec`, frame alignment, and container size limits (`R-CODEC-02`).
+pub fn build_canonical_header(
+    spec: WavSpec,
+    container: ContainerFormat,
+    mask: Option<u32>,
+    data_bytes: u64,
+) -> (Vec<u8>, PatchPlan) fails { Error } {
+    let (header, data_size_offset) = build_header(spec, container, mask)?
+    let header_len = header.len()
+    let plan = compute_patch_plan(spec, container, header_len, data_size_offset, data_bytes)?
+    let bytes = std.bytes.Bytes.from_vec(move header)
+    apply_patch_ops(plan, mut bytes)?
+    (std.bytes.Bytes.into_vec(move bytes), plan)
+}
+
+/// Write a slice of 16-bit signed integer PCM samples directly into `sink`,
+/// hoisting poison, format, `MAX_I16_BUFFER` chunking, and checked byte-count
+/// updates once per chunk (`<= WAV_CHUNK_SAMPLES`).
+pub fn WavWriter.write_i16_slice(
+    mut w: WavWriter,
+    src: [i16],
+    mut sink: std.bytes.Bytes,
+) -> () fails { Error } {
+    check_not_poisoned(w)?
+    let n = src.len()
+    if n == 0 {
+        return
+    }
+    if w.spec.sample_format != .Int {
+        latch_writer_error(mut w, .InvalidSampleFormat)?
+        return
+    }
+    if w.spec.bits_per_sample != 16 {
+        latch_writer_error(mut w, .UnsupportedBits(w.spec.bits_per_sample))?
+        return
+    }
+    let total_bytes = std.u64.checked_mul(n, 2u64) catch {
+        std.Overflow => {
+            latch_writer_error(mut w, .TooLarge)?
+            return
+        },
+    }
+    let next_data_bytes = std.u64.checked_add(w.data_bytes, total_bytes) catch {
+        std.Overflow => {
+            latch_writer_error(mut w, .TooLarge)?
+            return
+        },
+    }
+    let max_chunk_samples = MAX_I16_BUFFER / 2u64
+    let cap_samples = if WAV_CHUNK_SAMPLES < max_chunk_samples { WAV_CHUNK_SAMPLES } else { max_chunk_samples }
+    let pos: u64 = 0
+    while (pos < n) {
+        let rem = n - pos
+        let chunk_samples = if rem < cap_samples { rem } else { cap_samples }
+        let chunk_bytes = chunk_samples * 2u64
+        let end = pos + chunk_samples
+        let _ = sink.write_spare(chunk_bytes, |mut sp| {
+            let i = pos
+            while (i < end) {
+                let bits = src[i].to_u16()
+                sp.push((bits & 0xFFu16).to_u8())
+                sp.push((bits >> 8).to_u8())
+                i += 1
+            }
+        })
+        pos = end
+    }
+    w.data_bytes = next_data_bytes
 }
 
 /// Write one signed `i16` sample into `sink` (range-checked for 8-bit PCM).

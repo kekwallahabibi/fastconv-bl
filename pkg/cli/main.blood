@@ -46,26 +46,32 @@ priv fn run_convert(
             return 2
         },
     }
-    let host = fastconv.probe.probe_host_with_threads(args.threads) catch {
-        err => {
-            let msg = fastconv.probe.error_message(err)
-            std.sys.Stdio.eprintln("fastconv-bl: $msg")
-            return 1
-        },
-    }
+    // Skip /proc/cpuinfo and /proc/meminfo parsing on single-file convert:
+    // `std.tasks.Tasks.width()` already honors CPU count and Linux cgroups, and
+    // `ResourceBudget.desktop_default` does not consume `HostInfo.total_ram_bytes`.
     let workers: u32 = match args.threads {
         .Some(w) => w,
-        .None => match host.threads_override {
-            .Some(w) => w,
-            .None => host.recommended_budget.max_workers(),
+        .None => match std.sys.Env.var("BLOOD_THREADS") {
+            .Some(raw) => fastconv.probe.parse_threads_env(raw) catch {
+                err => {
+                    let msg = fastconv.probe.error_message(err)
+                    std.sys.Stdio.eprintln("fastconv-bl: $msg")
+                    return 1
+                },
+            },
+            .None => {
+                let w = std.tasks.Tasks.width()
+                if w == 0 {
+                    1u32
+                } else if w > fastconv.domain.MAX_WORKERS.to_u64() {
+                    fastconv.domain.MAX_WORKERS
+                } else {
+                    w.to_u32()
+                }
+            },
         },
     }
-    let base = host.recommended_budget
-    let budget = fastconv.domain.ResourceBudget.from_limits(
-        base.max_memory_bytes(),
-        base.streaming_video_cap_bytes(),
-        workers,
-    ) catch {
+    let budget = fastconv.domain.ResourceBudget.desktop_default(workers) catch {
         err => {
             let msg = domain_error_message(err)
             std.sys.Stdio.eprintln("fastconv-bl: $msg")
@@ -73,7 +79,7 @@ priv fn run_convert(
         },
     }
     let exec_res = try {
-        fastconv.pipeline.execute_plan_noreplace(
+        fastconv.pipeline.execute_plan_noreplace_with_durability(
             plan,
             args.input,
             args.output,
@@ -81,6 +87,7 @@ priv fn run_convert(
             .None,
             .None,
             args.pnm_subtype,
+            args.durability,
         )?
     }
     match exec_res {

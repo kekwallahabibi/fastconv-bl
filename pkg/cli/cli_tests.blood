@@ -45,6 +45,7 @@ test "help texts match Phase 1 implemented surface only" {
     assert convert_help().contains("--lossless")
     assert convert_help().contains("--threads")
     assert convert_help().contains("--backend cpu|auto")
+    assert convert_help().contains("--durable")
     assert convert_help().contains("Refuses to overwrite")
 }
 
@@ -108,10 +109,11 @@ test "convert flag parsing supports before/after positionals and equals form" {
             assert !c.lossless
             assert c.threads == .Some(4u32)
             assert c.backend == .Cpu
+            assert c.durability == .Standard
         },
         _ => assert false,
     }
-    let b = parse_cli(["convert", "a.bmp", "b.pam", "--lossless", "--backend=auto", "--threads", "256"])?
+    let b = parse_cli(["convert", "a.bmp", "b.pam", "--lossless", "--backend=auto", "--threads", "256", "--durable"])?
     match b {
         .Convert(c) => {
             assert c.target_format == .Image(.Pnm)
@@ -120,6 +122,7 @@ test "convert flag parsing supports before/after positionals and equals form" {
             assert c.quality == .None
             assert c.threads == .Some(256u32)
             assert c.backend == .Auto
+            assert c.durability == .Durable
         },
         _ => assert false,
     }
@@ -154,6 +157,8 @@ test "convert flag parsing supports before/after positionals and equals form" {
     assert (try { parse_cli(["convert", "a.png", "b.png", "c.png"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--lossless=true"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--durable=true"])? }) is .Err(_)
+    assert (try { parse_cli(["convert", "a.png", "b.png", "--durable", "--durable"])? }) is .Err(_)
 }
 
 test "convert rejects GPU backends, invalid quality/threads, and Phase 2+ formats" {
@@ -175,7 +180,21 @@ test "convert rejects GPU backends, invalid quality/threads, and Phase 2+ format
 
     let phase2: [str; 12] = ["webp", "tiff", "jxl", "avif", "gif", "heic", "flac", "opus", "mp3", "mp4", "mkv", "webm"]
     for fmt in phase2 {
-        assert (try { parse_phase1_target_format(fmt)? }) is .Err(_)
+        let res = try { parse_phase1_target_format(fmt)? }
+        match res {
+            .Err(err) => {
+                assert err.message.contains("pbm, pgm, ppm, pam")
+                assert !err.message.contains("qoi, pnm, ico")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    match (try { parse_phase1_target_format("unknownfmt")? }) {
+        .Err(err) => {
+            assert err.message.contains("pbm, pgm, ppm, pam")
+            assert !err.message.contains("qoi, pnm, ico")
+        },
+        .Ok(_) => assert false,
     }
 }
 

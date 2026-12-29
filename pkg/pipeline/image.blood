@@ -701,7 +701,8 @@ pub fn convert_image_file_with_scratch(
     )?
 }
 
-/// Convert an image file atomically with explicit `PnmSubtype` and `PublishPolicy`.
+/// Convert an image file atomically with explicit `PnmSubtype` and `PublishPolicy`
+/// (default `DurabilityPolicy.Standard`).
 pub fn convert_image_file_with_options(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
@@ -715,6 +716,39 @@ pub fn convert_image_file_with_options(
     mut scratch: CodecScratch,
     staging_tag: u64,
     publish_policy: PublishPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_with_durability(
+        source_format,
+        target_format,
+        pnm_subtype,
+        compression,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        .Standard,
+    )?
+}
+
+/// Convert an image file atomically with explicit `PnmSubtype`, `PublishPolicy`, and `DurabilityPolicy`.
+pub fn convert_image_file_with_durability(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
     if !is_supported_image_format(source_format) {
@@ -788,7 +822,7 @@ pub fn convert_image_file_with_options(
             fail err
         },
     }
-    let staging_res = try { StagingTarget.reserve_with_policy(target_path, staging_tag, true, publish_policy)? }
+    let staging_res = try { StagingTarget.reserve_with_options(target_path, staging_tag, true, publish_policy, durability)? }
     let staging = match staging_res {
         .Ok(s) => s,
         .Err(err) => {
