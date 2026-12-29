@@ -577,7 +577,13 @@ pub fn decode_jpeg_into_with_workers(
     FrameMeta { width: w, height: h, format: format }
 }
 
-/// Encode an 8-bit frame to baseline JPEG inside reusable `out`.
+/// Threshold (1 MP) above which multi-worker JPEG encodes split into parallel `DRI`/`RSTn` strips.
+priv const JPEG_ENC_PARALLEL_MIN_PIXELS: u64 = 1_000_000u64
+
+/// Maximum number of horizontal MCU-row bands used during parallel JPEG encoding.
+priv const JPEG_ENC_MAX_PARALLEL_STRIPS: u64 = 4u64
+
+/// Encode an 8-bit frame to baseline JPEG inside reusable `out` (single-worker, default chroma).
 ///
 /// Quality note: `ImageCompression.Default` uses `DEFAULT_JPEG_QUALITY` (90).
 /// `ImageCompression.Lossy { quality }` passes `quality.value()` to
@@ -587,6 +593,154 @@ pub fn encode_jpeg_into(
     pixels: [u8],
     meta: FrameMeta,
     compression: fastconv.domain.ImageCompression,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
+    encode_jpeg_into_with_options(
+        path,
+        pixels,
+        meta,
+        compression,
+        .None,
+        1u32,
+        mut out,
+        mut row_scratch,
+        mut pb,
+        cancel,
+    )?
+}
+
+priv fn try_assemble_parallel_jpeg(
+    header: [u8],
+    bands: view Vec<Vec<u8>>,
+    total_band_len: u64,
+    band_count: u64,
+    max_out: u64,
+    mut pb: PeakBudget,
+) -> Option<std.bytes.Bytes> {
+    let markers_len = (band_count - 1u64) * 2u64 + 2u64
+    let total_len_opt = checked_add_u64(
+        checked_add_u64(header.len(), total_band_len) ?? MAX_SIGNED_LEN,
+        markers_len,
+    )
+    let .Some(total_len) = total_len_opt else { return .None }
+    if total_len > max_out || total_len > pb.remaining() {
+        return .None
+    }
+    let pre_res = try { pb.reserve(total_len, "jpeg assembled vector")? }
+    if !(pre_res is .Ok(_)) {
+        return .None
+    }
+    let assembled = std.bytes.Bytes.with_capacity(total_len)
+    assembled.push_bytes(header)
+    let bi: u64 = 0
+    while (bi < bands.len()) {
+        if bi > 0 {
+            assembled.push_byte(0xFFu8)
+            assembled.push_byte((0xD0u64 | ((bi - 1u64) & 7u64)).to_u8())
+        }
+        assembled.push_bytes(bands[bi].view_of())
+        bi += 1
+    }
+    assembled.push_byte(0xFFu8)
+    assembled.push_byte(0xD9u8)
+    let asm_cap = assembled.cap()
+    if asm_cap > total_len {
+        let extra_res = try { pb.reserve(asm_cap - total_len, "jpeg assembled vector cap")? }
+        if !(extra_res is .Ok(_)) {
+            pb.release(total_len)
+            return .None
+        }
+    } else if asm_cap < total_len {
+        pb.release(total_len - asm_cap)
+    }
+    .Some(assembled)
+}
+
+priv fn try_finish_parallel_jpeg(
+    path: str,
+    enc: fc.jpeg_enc.JpegEncoder,
+    w16: u16,
+    h16: u16,
+    color: fc.jpeg_enc.ColorType,
+    plan: fc.jpeg_enc.StripEncodePlan,
+    max_out: u64,
+    bands: view Vec<Vec<u8>>,
+    actual_bands_cap: u64,
+    total_band_len: u64,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+) -> bool fails { Error } {
+    let b_res = try { pb.reserve(actual_bands_cap, "jpeg parallel band outputs")? }
+    if !(b_res is .Ok(_)) {
+        return false
+    }
+    let hdr_rem = pb.remaining()
+    let hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, hdr_rem)
+    hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(hdr_enc, std.num.min(hdr_rem, max_out))
+    let hdr_res = try {
+        fc.jpeg_enc.JpegEncoder.encode_header_bytes(hdr_enc, w16, h16, color, plan.restart_interval) catch {
+            err => {
+                if err == .MemoryLimitExceeded || err == .OutputLimitExceeded {
+                    fail .BudgetExceeded {
+                        required_bytes: pb.live() + hdr_rem,
+                        limit_bytes: pb.limit(),
+                        context: "jpeg header bytes",
+                    }
+                }
+                fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
+            },
+        }
+    }
+    match hdr_res {
+        .Ok(header) => {
+            let hdr_cap = header.cap()
+            let h_res = try { pb.reserve(hdr_cap, "jpeg header bytes")? }
+            if h_res is .Ok(_) {
+                let assembled_opt = try_assemble_parallel_jpeg(
+                    header.view_of(),
+                    bands,
+                    total_band_len,
+                    plan.band_count,
+                    max_out,
+                    mut pb,
+                )
+                if assembled_opt is .Some(assembled) {
+                    let old_out_cap = out.cap()
+                    pb.release(hdr_cap)
+                    pb.release(actual_bands_cap)
+                    out = move assembled
+                    pb.release(old_out_cap)
+                    return true
+                }
+                pb.release(hdr_cap)
+            }
+            pb.release(actual_bands_cap)
+            false
+        },
+        .Err(.BudgetExceeded { .. }) => {
+            pb.release(actual_bands_cap)
+            false
+        },
+        .Err(err) => {
+            pb.release(actual_bands_cap)
+            fail err
+        },
+    }
+}
+
+/// Encode an 8-bit frame to baseline JPEG inside reusable `out`, honoring optional
+/// `JpegChroma` override and `max_workers` (parallel `DRI`/`RSTn` MCU-row bands when
+/// `max_workers > 1 && pixels >= 1 MP`; single-worker emits zero `DRI` markers).
+pub fn encode_jpeg_into_with_options(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    chroma: Option<fastconv.domain.JpegChroma>,
+    max_workers: u32,
     mut out: std.bytes.Bytes,
     mut row_scratch: std.bytes.Bytes,
     mut pb: PeakBudget,
@@ -605,13 +759,13 @@ pub fn encode_jpeg_into(
     if meta.width > 65535 || meta.height > 65535 {
         fail jpeg_encode_err(path, "JPEG dimensions exceed 65535")
     }
+    let pixel_count = meta.width.to_u64() * meta.height.to_u64()
     let (color, encode_bytes_slice): (fc.jpeg_enc.ColorType, [u8]) = match meta.format {
         .Gray8 => (.Luma, pixels),
         .Rgb8 => (.Rgb, pixels),
         .Rgba8 => (.Rgba, pixels),
         .GrayAlpha8 => {
             // Expand GrayAlpha8 -> RGB8 into reusable row_scratch (alpha dropped, matching Rgba).
-            let pixel_count = meta.width.to_u64() * meta.height.to_u64()
             let rgb_len = checked_frame_bytes(meta.width, meta.height, 3u64, "jpeg la8->rgb")?
             let _ = reset_bytes_exact(mut row_scratch, rgb_len, mut pb, "jpeg la8 expand")?
             let p: u64 = 0
@@ -634,13 +788,121 @@ pub fn encode_jpeg_into(
         fc.jpeg_enc.MAX_OUTPUT_BYTES
     }
     let enc = fc.jpeg_enc.JpegEncoder.new(quality)
+    if chroma is .Some(ch) {
+        let factor: fc.jpeg_enc.SamplingFactor = match ch {
+            .Yuv420 => .F22,
+            .Yuv444 => .F11,
+        }
+        enc = fc.jpeg_enc.JpegEncoder.set_sampling_factor(enc, factor)
+    }
+
+    // Parallel `DRI`/`RSTn` MCU-row strip encoding when outer budget permits multiple workers
+    // (batch mode always forces inner `max_workers = 1` per R-MEM-06).
+    let w16 = meta.width.to_u16()
+    let h16 = meta.height.to_u16()
+    if max_workers > 1u32 && pixel_count >= JPEG_ENC_PARALLEL_MIN_PIXELS {
+        let max_bands = std.num.min(max_workers.to_u64(), JPEG_ENC_MAX_PARALLEL_STRIPS)
+        if fc.jpeg_enc.JpegEncoder.plan_strips(enc, w16, h16, color, max_bands) is .Some(plan) {
+            let per_worker_budget = rem_mem / plan.band_count
+            let min_band_out: u64 = 65536u64
+            let worker_cap = plan.worker_ws_bytes + 64u64 * 1024u64 * 1024u64
+            let worker_mem = std.num.min(per_worker_budget, worker_cap)
+            if worker_mem >= plan.worker_ws_bytes + min_band_out {
+                let worker_max_out = std.num.min(worker_mem - plan.worker_ws_bytes, max_out)
+                let encode_peak = worker_mem * plan.band_count
+                let _ = pb.reserve(encode_peak, "jpeg parallel strip encode")?
+                let band_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, worker_mem)
+                band_enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(band_enc, worker_max_out)
+                let results = std.tasks.for_n_bounded(plan.band_count, plan.band_count, |band_idx| {
+                    let y0 = band_idx * plan.band_mcu_rows
+                    let y1 = std.num.min(y0 + plan.band_mcu_rows, plan.mcus_y)
+                    let res = try {
+                        check_cancelled(cancel)?
+                        fc.jpeg_enc.JpegEncoder.encode_strip_band(
+                            band_enc,
+                            encode_bytes_slice,
+                            w16,
+                            h16,
+                            color,
+                            y0,
+                            y1,
+                        ) catch {
+                            err => {
+                                if err == .MemoryLimitExceeded || err == .OutputLimitExceeded {
+                                    fail .BudgetExceeded {
+                                        required_bytes: pb.live() + worker_mem,
+                                        limit_bytes: pb.limit(),
+                                        context: "jpeg parallel band encode",
+                                    }
+                                }
+                                fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
+                            },
+                        }
+                    }
+                    res
+                })
+                let c_res = try { check_cancelled(cancel)? }
+                match c_res {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        pb.release(encode_peak)
+                        fail err
+                    },
+                }
+                let bands: Vec<Vec<u8>> = Vec.with_capacity(plan.band_count)
+                let actual_bands_cap: u64 = 0
+                let total_band_len: u64 = 0
+                let band_budget_fallback = false
+                for item in move results {
+                    match item {
+                        .Ok(band) => {
+                            actual_bands_cap = checked_add_u64(actual_bands_cap, band.cap()) ?? MAX_SIGNED_LEN
+                            total_band_len = checked_add_u64(total_band_len, band.len()) ?? MAX_SIGNED_LEN
+                            bands.push(move band)
+                        },
+                        .Err(err) => {
+                            if err is .BudgetExceeded {
+                                band_budget_fallback = true
+                            } else {
+                                pb.release(encode_peak)
+                                fail err
+                            }
+                        },
+                    }
+                }
+                pb.release(encode_peak)
+                if band_budget_fallback {
+                    // Band encode hit per-worker BudgetExceeded; fall through to serial encoder.
+                    ()
+                } else if try_finish_parallel_jpeg(
+                    path,
+                    enc,
+                    w16,
+                    h16,
+                    color,
+                    plan,
+                    max_out,
+                    bands,
+                    actual_bands_cap,
+                    total_band_len,
+                    mut out,
+                    mut pb,
+                )? {
+                    return
+                }
+                // Parallel band encode or assembly did not fit under remaining budget;
+                // all parallel reservations are released, fall through to serial encoder.
+            }
+        }
+    }
+
     enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, rem_mem)
     enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(enc, max_out)
     let encoded_vec = fc.jpeg_enc.JpegEncoder.encode(
         enc,
         encode_bytes_slice,
-        meta.width.to_u16(),
-        meta.height.to_u16(),
+        w16,
+        h16,
         color,
     ) catch {
         err => {
@@ -654,17 +916,15 @@ pub fn encode_jpeg_into(
             fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
         },
     }
+    let old_out_cap = out.cap()
     let enc_cap = encoded_vec.cap()
     let _ = pb.reserve(enc_cap, "jpeg encoded vector")?
-    let copy_res = try { reset_bytes_exact(mut out, encoded_vec.len(), mut pb, "jpeg encode output")? }
-    match copy_res {
-        .Ok(_) => out.push_bytes(encoded_vec.view_of()),
-        .Err(err) => {
-            pb.release(enc_cap)
-            fail err
-        },
+    out = std.bytes.Bytes.from_vec(move encoded_vec)
+    let new_out_cap = out.cap()
+    if new_out_cap < enc_cap {
+        pb.release(enc_cap - new_out_cap)
     }
-    pb.release(enc_cap)
+    pb.release(old_out_cap)
 }
 
 /// Decode any supported Phase 1 image format (`PNG, JPEG, BMP, QOI, PNM, ICO`) into `out`.
@@ -760,6 +1020,40 @@ pub fn encode_image_into_with_options(
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.tasks.Tasks } fails { Error } {
+    encode_image_into_with_chroma(
+        target_format,
+        pnm_subtype,
+        path,
+        pixels,
+        meta,
+        compression,
+        compression_level,
+        .None,
+        max_workers,
+        mut out,
+        mut row_scratch,
+        mut pb,
+        cancel,
+    )?
+}
+
+/// Encode an 8-bit frame to any supported Phase 1 image format into `out`,
+/// honoring explicit `PnmSubtype`, `CompressionLevel`, JPEG `JpegChroma`, and `max_workers`.
+pub fn encode_image_into_with_chroma(
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
+    chroma: Option<fastconv.domain.JpegChroma>,
+    max_workers: u32,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     match target_format {
         .Png => encode_png_into_with_options(
             path,
@@ -772,7 +1066,7 @@ pub fn encode_image_into_with_options(
             mut pb,
             cancel,
         )?,
-        .Jpeg => encode_jpeg_into(path, pixels, meta, compression, mut out, mut row_scratch, mut pb, cancel)?,
+        .Jpeg => encode_jpeg_into_with_options(path, pixels, meta, compression, chroma, max_workers, mut out, mut row_scratch, mut pb, cancel)?,
         .Bmp => encode_bmp_into(path, pixels, meta, mut out, mut pb, cancel)?,
         .Qoi => encode_qoi_into(path, pixels, meta, mut out, mut pb, cancel)?,
         .Pnm => encode_pnm_subtype_into(path, pixels, meta, pnm_subtype, mut out, mut pb, cancel)?,
@@ -1029,6 +1323,46 @@ pub fn convert_image_file_inner(
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_inner_with_chroma(
+        source_format,
+        target_format,
+        pnm_subtype,
+        compression,
+        compression_level,
+        .None,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        secondary_cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        durability,
+    )?
+}
+
+/// Convert an image file atomically while honoring optional JPEG `JpegChroma` override
+/// and observing both an optional external `CancelToken` and batch fail-fast token.
+pub fn convert_image_file_inner_with_chroma(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
+    chroma: Option<fastconv.domain.JpegChroma>,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
     if !is_supported_image_format(source_format) {
         let err: Error = .UnsupportedImageFormat { format: source_format, operation: "decode" }
@@ -1140,7 +1474,7 @@ pub fn convert_image_file_inner(
         },
     }
     let enc_res = try {
-        encode_image_into_with_options(
+        encode_image_into_with_chroma(
             target_format,
             pnm_subtype,
             target_path,
@@ -1148,6 +1482,7 @@ pub fn convert_image_file_inner(
             meta,
             compression,
             compression_level,
+            chroma,
             budget.max_workers(),
             mut scratch.encoded,
             mut scratch.row_a,

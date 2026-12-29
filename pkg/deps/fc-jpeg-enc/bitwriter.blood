@@ -27,7 +27,7 @@ priv struct BitWriter {
     priv max_memory: u64
     priv fixed_working: u64
     priv cursor: u64
-    priv acc: u32
+    priv acc: u64
     priv nbits: u32
     priv stage: [u8; 4096]
     priv stage_len: u64
@@ -278,23 +278,67 @@ priv fn bw_put_stuffed_byte(mut bw: BitWriter, byte: u8, mut dst: [u8]) {
     }
 }
 
+/// True iff any byte of big-endian `w` equals `0xFF` (overflow-free SWAR test,
+/// zero `@overflow(wrap)` needed under `@overflow(trap)`).
+@inline
+priv fn has_0xff_u32(w: u32) -> bool {
+    let added = (w & 0x7F7F_7F7Fu32) + 0x0101_0101u32
+    (added & w & 0x8080_8080u32) != 0
+}
+
+@inline
+priv fn bw_put_stuffed_byte_unchecked(mut bw: BitWriter, byte: u8) {
+    bw.stage[bw.stage_len] = byte
+    bw.stage_len += 1
+    if byte == 0xFF {
+        bw.stage[bw.stage_len] = 0x00
+        bw.stage_len += 1
+    }
+}
+
+/// Drain the top 32 bits from `bw.acc` (`bw.nbits >= 32` guaranteed by caller).
+/// Fast path emits 4 bytes in a single `store_u32_be_slice` when `0xFF`-free.
+@inline
+priv fn bw_drain_u32(mut bw: BitWriter, mut dst: [u8]) {
+    let shift = bw.nbits - 32
+    let w = ((bw.acc >> shift.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+    bw.nbits = shift
+    let mask: u64 = if shift == 0 { 0u64 } else { (1u64 << shift.to_u64()) - 1u64 }
+    bw.acc = bw.acc & mask
+    if !has_0xff_u32(w) && bw.stage_len + 4 <= STAGE_CAP {
+        std.bytes.store_u32_be_slice(mut bw.stage, bw.stage_len, w)
+        bw.stage_len += 4
+        return
+    }
+    if bw.stage_len + 8 > STAGE_CAP {
+        bw_flush_stage(mut bw, mut dst)
+        if bw.error.is_some() {
+            return
+        }
+    }
+    if !has_0xff_u32(w) {
+        std.bytes.store_u32_be_slice(mut bw.stage, bw.stage_len, w)
+        bw.stage_len += 4
+        return
+    }
+    bw_put_stuffed_byte_unchecked(mut bw, ((w >> 24) & 0xFF).to_u8())
+    bw_put_stuffed_byte_unchecked(mut bw, ((w >> 16) & 0xFF).to_u8())
+    bw_put_stuffed_byte_unchecked(mut bw, ((w >> 8) & 0xFF).to_u8())
+    bw_put_stuffed_byte_unchecked(mut bw, (w & 0xFF).to_u8())
+}
+
+/// Accumulate `len` low bits of `code` (`0 <= len <= 32`) into `u64` `acc`.
+/// Invariant on exit: `bw.nbits < 32` and upper `64 - bw.nbits` bits of `acc` are 0.
+@inline
 priv fn bw_put_bits(mut bw: BitWriter, code: u32, len: u8, mut dst: [u8]) {
     if bw.error.is_some() {
         return
     }
     let bits = len.to_u32()
-    bw.acc = (bw.acc << bits) | code
+    bw.acc = (bw.acc << bits.to_u64()) | code.to_u64()
     bw.nbits += bits
-    let one: u32 = 1
-    while (bw.nbits >= 8) {
-        bw.nbits -= 8
-        let byte = ((bw.acc >> bw.nbits) & 0xFF).to_u8()
-        bw_put_stuffed_byte(mut bw, byte, mut dst)
-        if bw.error.is_some() {
-            return
-        }
-        let mask: u32 = if bw.nbits == 0 { 0 } else { (one << bw.nbits) - 1 }
-        bw.acc = bw.acc & mask
+    if bw.nbits >= 32 {
+        bw_drain_u32(mut bw, mut dst)
     }
 }
 
@@ -315,11 +359,25 @@ priv fn bw_flush_pad(mut bw: BitWriter, mut dst: [u8]) {
     if bw.error.is_some() {
         return
     }
-    if bw.nbits > 0 {
-        let pad = 8 - bw.nbits
+    let rem = bw.nbits & 7
+    if rem > 0 {
+        let pad = 8 - rem
         let one: u32 = 1
         let ones = (one << pad) - 1
         bw_put_bits(mut bw, ones, pad.to_u8(), mut dst)
+        if bw.error.is_some() {
+            return
+        }
+    }
+    while (bw.nbits >= 8) {
+        bw.nbits -= 8
+        let byte = ((bw.acc >> bw.nbits.to_u64()) & 0xFFu64).to_u8()
+        let mask: u64 = if bw.nbits == 0 { 0u64 } else { (1u64 << bw.nbits.to_u64()) - 1u64 }
+        bw.acc = bw.acc & mask
+        bw_put_stuffed_byte(mut bw, byte, mut dst)
+        if bw.error.is_some() {
+            return
+        }
     }
 }
 

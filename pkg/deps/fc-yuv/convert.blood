@@ -2204,3 +2204,231 @@ priv fn inv_nv12_fcc_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarIn
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// SIMD Q15 `i16x16.madd` BT.601 full-range forward row & fused 4:2:0 strip kernels.
+//
+// Uses `libjpeg`-matched chroma rounding (`128 * 32768 + 16383 = 4,210,687`) so
+// neutral gray stays exactly 128 and exact `.5` chroma boundaries (e.g. `(253,0,0)`,
+// `(0,255,255)`, `(253,253,0)`) do not bias upward by +1 LSB.
+// All sums fit comfortably inside `i32` (`max ~8.4M << 2.14B`) under `@overflow(trap)`.
+// ---------------------------------------------------------------------------
+
+priv const Q15_CHROMA_BIAS: i32 = 128 * 32768 + 16383
+
+@inline
+priv fn pack_u8x8_to_u64(a: [i32; 8]) -> u64 {
+    a[0].to_u64() |
+    (a[1].to_u64() << 8) |
+    (a[2].to_u64() << 16) |
+    (a[3].to_u64() << 24) |
+    (a[4].to_u64() << 32) |
+    (a[5].to_u64() << 40) |
+    (a[6].to_u64() << 48) |
+    (a[7].to_u64() << 56)
+}
+
+@inline
+priv fn load_8px_rg_b(src: [u8], at: u64, bpp: u64) -> (simd<i16, 16>, simd<i32, 8>) {
+    if bpp == 3 {
+        let w0 = std.bytes.load_u64_le(src, at)
+        let w1 = std.bytes.load_u64_le(src, at + 8)
+        let w2 = std.bytes.load_u64_le(src, at + 16)
+        let rg = std.simd.i16x16.from_array([
+            (w0 & 0xFF).to_i16(), ((w0 >> 8) & 0xFF).to_i16(),
+            ((w0 >> 24) & 0xFF).to_i16(), ((w0 >> 32) & 0xFF).to_i16(),
+            ((w0 >> 48) & 0xFF).to_i16(), ((w0 >> 56) & 0xFF).to_i16(),
+            ((w1 >> 8) & 0xFF).to_i16(), ((w1 >> 16) & 0xFF).to_i16(),
+            ((w1 >> 32) & 0xFF).to_i16(), ((w1 >> 40) & 0xFF).to_i16(),
+            ((w1 >> 56) & 0xFF).to_i16(), (w2 & 0xFF).to_i16(),
+            ((w2 >> 16) & 0xFF).to_i16(), ((w2 >> 24) & 0xFF).to_i16(),
+            ((w2 >> 40) & 0xFF).to_i16(), ((w2 >> 48) & 0xFF).to_i16(),
+        ])
+        let bv = std.simd.i32x8.from_array([
+            ((w0 >> 16) & 0xFF).to_i32(),
+            ((w0 >> 40) & 0xFF).to_i32(),
+            (w1 & 0xFF).to_i32(),
+            ((w1 >> 24) & 0xFF).to_i32(),
+            ((w1 >> 48) & 0xFF).to_i32(),
+            ((w2 >> 8) & 0xFF).to_i32(),
+            ((w2 >> 32) & 0xFF).to_i32(),
+            ((w2 >> 56) & 0xFF).to_i32(),
+        ])
+        (rg, bv)
+    } else {
+        let w0 = std.bytes.load_u64_le(src, at)
+        let w1 = std.bytes.load_u64_le(src, at + 8)
+        let w2 = std.bytes.load_u64_le(src, at + 16)
+        let w3 = std.bytes.load_u64_le(src, at + 24)
+        let rg = std.simd.i16x16.from_array([
+            (w0 & 0xFF).to_i16(), ((w0 >> 8) & 0xFF).to_i16(),
+            ((w0 >> 32) & 0xFF).to_i16(), ((w0 >> 40) & 0xFF).to_i16(),
+            (w1 & 0xFF).to_i16(), ((w1 >> 8) & 0xFF).to_i16(),
+            ((w1 >> 32) & 0xFF).to_i16(), ((w1 >> 40) & 0xFF).to_i16(),
+            (w2 & 0xFF).to_i16(), ((w2 >> 8) & 0xFF).to_i16(),
+            ((w2 >> 32) & 0xFF).to_i16(), ((w2 >> 40) & 0xFF).to_i16(),
+            (w3 & 0xFF).to_i16(), ((w3 >> 8) & 0xFF).to_i16(),
+            ((w3 >> 32) & 0xFF).to_i16(), ((w3 >> 40) & 0xFF).to_i16(),
+        ])
+        let bv = std.simd.i32x8.from_array([
+            ((w0 >> 16) & 0xFF).to_i32(),
+            ((w0 >> 48) & 0xFF).to_i32(),
+            ((w1 >> 16) & 0xFF).to_i32(),
+            ((w1 >> 48) & 0xFF).to_i32(),
+            ((w2 >> 16) & 0xFF).to_i32(),
+            ((w2 >> 48) & 0xFF).to_i32(),
+            ((w3 >> 16) & 0xFF).to_i32(),
+            ((w3 >> 48) & 0xFF).to_i32(),
+        ])
+        (rg, bv)
+    }
+}
+
+@inline
+priv fn ycbcr_q15_8px(
+    rg: simd<i16, 16>,
+    bv: simd<i32, 8>,
+) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let ky = std.simd.i16x16.from_array([
+        9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16,
+        9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16,
+    ])
+    let ku = std.simd.i16x16.from_array([
+        -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16,
+        -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16,
+    ])
+    let kv = std.simd.i16x16.from_array([
+        16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16,
+        16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16,
+    ])
+    let sh = std.simd.i32x8.splat(15i32)
+    let y_rnd = std.simd.i32x8.splat(16384i32)
+    let c_bias = std.simd.i32x8.splat(Q15_CHROMA_BIAS)
+    let yv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, ky) + bv * std.simd.i32x8.splat(3735i32) + y_rnd) >> sh, 0i32, 255i32)
+    let uv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, ku) + bv * std.simd.i32x8.splat(16384i32) + c_bias) >> sh, 0i32, 255i32)
+    let vv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, kv) + bv * std.simd.i32x8.splat(-2664i32) + c_bias) >> sh, 0i32, 255i32)
+    (yv, uv, vv)
+}
+
+@inline
+priv fn bt601_q15_scalar(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
+    let y = clamp_u8((9798 * r + 19235 * g + 3735 * b + 16384) >> 15)
+    let u = clamp_u8((-5529 * r - 10855 * g + 16384 * b + Q15_CHROMA_BIAS) >> 15)
+    let v = clamp_u8((16384 * r - 13720 * g - 2664 * b + Q15_CHROMA_BIAS) >> 15)
+    (y, u, v)
+}
+
+priv fn check_strip_bpp_and_row(src_len: u64, width: u32, bpp: u32) -> (u64, u64) fails { Error } {
+    if width == 0 {
+        fail .ZeroDimension
+    }
+    if bpp != 3 && bpp != 4 {
+        fail .InvalidStride { plane: .Source, stride: bpp, required: 3 }
+    }
+    let w = width.to_u64()
+    let bpp64 = bpp.to_u64()
+    let row_bytes = checked_row_len(w, bpp64)?
+    if src_len < row_bytes {
+        fail .BufferTooShort { plane: .Source, len: src_len, required: row_bytes }
+    }
+    (w, bpp64)
+}
+
+priv fn forward_bt601_full_row_simd(
+    mut y_out: [u8],
+    mut u_out: [u8],
+    mut v_out: [u8],
+    src: [u8],
+    width: u32,
+    bpp: u32,
+) fails { Error } {
+    let (w, bpp64) = check_strip_bpp_and_row(src.len(), width, bpp)?
+    if y_out.len() < w { fail .BufferTooShort { plane: .Luma, len: y_out.len(), required: w } }
+    if u_out.len() < w { fail .BufferTooShort { plane: .U, len: u_out.len(), required: w } }
+    if v_out.len() < w { fail .BufferTooShort { plane: .V, len: v_out.len(), required: w } }
+    let vec_w = w & ~7u64
+    let x: u64 = 0
+    while (x < vec_w) {
+        let (rg, bv) = load_8px_rg_b(src, x * bpp64, bpp64)
+        let (yv, uv, vv) = ycbcr_q15_8px(rg, bv)
+        std.bytes.store_u64_le_slice(mut y_out, x, pack_u8x8_to_u64(std.simd.i32x8.to_array(yv)))
+        std.bytes.store_u64_le_slice(mut u_out, x, pack_u8x8_to_u64(std.simd.i32x8.to_array(uv)))
+        std.bytes.store_u64_le_slice(mut v_out, x, pack_u8x8_to_u64(std.simd.i32x8.to_array(vv)))
+        x += 8
+    }
+    while (x < w) {
+        let o = x * bpp64
+        let (y, u, v) = bt601_q15_scalar(src[o].to_i32(), src[o + 1].to_i32(), src[o + 2].to_i32())
+        y_out[x] = y
+        u_out[x] = u
+        v_out[x] = v
+        x += 1
+    }
+}
+
+priv fn forward_bt601_full_420_box_pair_simd(
+    mut y_pair: [u8],
+    mut u_out: [u8],
+    mut v_out: [u8],
+    row0: [u8],
+    row1: [u8],
+    width: u32,
+    bpp: u32,
+) fails { Error } {
+    let (w, bpp64) = check_strip_bpp_and_row(row0.len(), width, bpp)?
+    let row_bytes = w * bpp64
+    if row1.len() < row_bytes { fail .BufferTooShort { plane: .Source, len: row1.len(), required: row_bytes } }
+    let cw = div_ceil_2(w)
+    let y_need = checked_mul(w, 2)?
+    if y_pair.len() < y_need { fail .BufferTooShort { plane: .Luma, len: y_pair.len(), required: y_need } }
+    if u_out.len() < cw { fail .BufferTooShort { plane: .U, len: u_out.len(), required: cw } }
+    if v_out.len() < cw { fail .BufferTooShort { plane: .V, len: v_out.len(), required: cw } }
+
+    let vec_w = w & ~7u64
+    let x: u64 = 0
+    while (x < vec_w) {
+        let at = x * bpp64
+        let (rg0, b0) = load_8px_rg_b(row0, at, bpp64)
+        let (rg1, b1) = load_8px_rg_b(row1, at, bpp64)
+        let (y0v, u0v, v0v) = ycbcr_q15_8px(rg0, b0)
+        let (y1v, u1v, v1v) = ycbcr_q15_8px(rg1, b1)
+        std.bytes.store_u64_le_slice(mut y_pair, x, pack_u8x8_to_u64(std.simd.i32x8.to_array(y0v)))
+        std.bytes.store_u64_le_slice(mut y_pair, w + x, pack_u8x8_to_u64(std.simd.i32x8.to_array(y1v)))
+        let ua = std.simd.i32x8.to_array(u0v + u1v)
+        let va = std.simd.i32x8.to_array(v0v + v1v)
+        let u_pack =
+            (((ua[0] + ua[1] + 2) >> 2).to_u32()) |
+            ((((ua[2] + ua[3] + 2) >> 2).to_u32()) << 8) |
+            ((((ua[4] + ua[5] + 2) >> 2).to_u32()) << 16) |
+            ((((ua[6] + ua[7] + 2) >> 2).to_u32()) << 24)
+        let v_pack =
+            (((va[0] + va[1] + 2) >> 2).to_u32()) |
+            ((((va[2] + va[3] + 2) >> 2).to_u32()) << 8) |
+            ((((va[4] + va[5] + 2) >> 2).to_u32()) << 16) |
+            ((((va[6] + va[7] + 2) >> 2).to_u32()) << 24)
+        let cx = x >> 1
+        std.bytes.store_u32_le_slice(mut u_out, cx, u_pack)
+        std.bytes.store_u32_le_slice(mut v_out, cx, v_pack)
+        x += 8
+    }
+    let max_x = w - 1
+    while (x < w) {
+        let x1 = if x < max_x { x + 1 } else { max_x }
+        let o00 = x * bpp64
+        let o01 = x1 * bpp64
+        let (y00, u00, v00) = bt601_q15_scalar(row0[o00].to_i32(), row0[o00 + 1].to_i32(), row0[o00 + 2].to_i32())
+        let (y01, u01, v01) = bt601_q15_scalar(row0[o01].to_i32(), row0[o01 + 1].to_i32(), row0[o01 + 2].to_i32())
+        let (y10, u10, v10) = bt601_q15_scalar(row1[o00].to_i32(), row1[o00 + 1].to_i32(), row1[o00 + 2].to_i32())
+        let (y11, u11, v11) = bt601_q15_scalar(row1[o01].to_i32(), row1[o01 + 1].to_i32(), row1[o01 + 2].to_i32())
+        y_pair[x] = y00
+        y_pair[w + x] = y10
+        if x + 1 < w {
+            y_pair[x + 1] = y01
+            y_pair[w + x + 1] = y11
+        }
+        let cx = x >> 1
+        u_out[cx] = ((u00.to_i32() + u01.to_i32() + u10.to_i32() + u11.to_i32() + 2) >> 2).to_u8()
+        v_out[cx] = ((v00.to_i32() + v01.to_i32() + v10.to_i32() + v11.to_i32() + 2) >> 2).to_u8()
+        x += 2
+    }
+}

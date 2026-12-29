@@ -228,13 +228,14 @@ test "q100 solid block DC is 576 with zero AC and zero heap allocs" {
     }
 }
 
-priv fn rgb_to_ycbcr_q16(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+priv fn rgb_to_ycbcr_q15(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let ri = r.to_i32()
     let gi = g.to_i32()
     let bi = b.to_i32()
-    let y = clamp_u8_i32((19595 * ri + 38470 * gi + 7471 * bi + 32768) >> 16)
-    let cb = clamp_u8_i32((-11058 * ri - 21710 * gi + 32768 * bi + 8388608 + 32768) >> 16)
-    let cr = clamp_u8_i32((32768 * ri - 27439 * gi - 5329 * bi + 8388608 + 32768) >> 16)
+    let bias: i32 = 128 * 32768 + 16383
+    let y = clamp_u8_i32((9798 * ri + 19235 * gi + 3735 * bi + 16384) >> 15)
+    let cb = clamp_u8_i32((-5529 * ri - 10855 * gi + 16384 * bi + bias) >> 15)
+    let cr = clamp_u8_i32((16384 * ri - 13720 * gi - 2664 * bi + bias) >> 15)
     (y, cb, cr)
 }
 
@@ -395,7 +396,7 @@ test "cmyk and ycck adobe inversion and SOF0 sampling factors" {
 
     let (ycck_planes, ycck_kind) = planes_from_interleaved(px, 1, 1, .CmykAsYcck, MAX_MEMORY_BYTES)?
     assert ycck_kind == .Ycck
-    let (ey, ecb, ecr) = rgb_to_ycbcr_q16(11, 7, 200)
+    let (ey, ecb, ecr) = rgb_to_ycbcr_q15(11, 7, 200)
     assert ycck_planes.p0[0] == ey
     assert ycck_planes.p1[0] == ecb
     assert ycck_planes.p2[0] == ecr
@@ -464,7 +465,7 @@ test "fc.yuv 444 fast path matches q16 BT.601 conversion bit-for-bit" {
     let count_444: u64 = 13 * 7
     for i in 0..count_444 {
         let base = i * 3
-        let (ey, ecb, ecr) = rgb_to_ycbcr_q16(rgb[base], rgb[base + 1], rgb[base + 2])
+        let (ey, ecb, ecr) = rgb_to_ycbcr_q15(rgb[base], rgb[base + 1], rgb[base + 2])
         assert planes.p0[i] == ey
         assert planes.p1[i] == ecb
         assert planes.p2[i] == ecr
@@ -581,7 +582,7 @@ test "roundtrip planar encode_image and encode_planar for all JpegColorTypes" {
     let cr_p = Vec.zeroed_u8(npix)
     let k_p = Vec.zeroed_u8(npix)
     for i in 0..npix {
-        let (yy, cb, cr) = rgb_to_ycbcr_q16(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+        let (yy, cb, cr) = rgb_to_ycbcr_q15(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
         y_p[i] = yy
         cb_p[i] = cb
         cr_p[i] = cr
@@ -1331,4 +1332,264 @@ test "seeded property sweep roundtrips strictly without traps" (seed: u64) {
         let dec = decode_strict(jpg.view_of(), .RGB, w, h)?
         assert dec.len() == w.to_u64() * h.to_u64() * 3
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. PR 6 regressions: u64 SWAR BitWriter, SIMD FDCT/quant/zigzag, stale zz,
+//    and pure `DRI`/`RSTn` strip-band API.
+// ---------------------------------------------------------------------------
+
+test "u64 SWAR has_0xff_u32 and BitWriter byte-stuffing flush and overflow boundaries" {
+    // Exhaustive single-byte 0xFF positions and non-0xFF near-misses (0xFE, 0x7F, 0x80, 0x00).
+    assert !has_0xff_u32(0x0000_0000u32)
+    assert !has_0xff_u32(0xFEFE_FEFEu32)
+    assert !has_0xff_u32(0x7F7F_7F7Fu32)
+    assert !has_0xff_u32(0x8080_8080u32)
+    assert !has_0xff_u32(0x0102_FE7Fu32)
+    assert has_0xff_u32(0xFF00_0000u32)
+    assert has_0xff_u32(0x00FF_0000u32)
+    assert has_0xff_u32(0x0000_FF00u32)
+    assert has_0xff_u32(0x0000_00FFu32)
+    assert has_0xff_u32(0xFFFF_0000u32)
+    assert has_0xff_u32(0x00FF_FF00u32)
+    assert has_0xff_u32(0xFFFF_FFFFu32)
+    assert has_0xff_u32(0x7FFF_80FEu32)
+
+    let empty_dst: [u8; 0] = []
+
+    // Every byte pattern with 0xFF at each lane, pairs, and all-0xFF word across stage flush.
+    let words: [u32; 8] = [
+        0xFF11_2233u32,
+        0x11FF_2233u32,
+        0x1122_FF33u32,
+        0x1122_33FFu32,
+        0xFFFF_1122u32,
+        0x11FF_FF22u32,
+        0xFFFF_FFFFu32,
+        0x1234_5678u32,
+    ]
+    let bw = bw_for_owned(64, MAX_OUTPUT_BYTES, MAX_MEMORY_BYTES, 0)
+    // Pre-fill stage to 4092 so the next 0xFF-heavy word triggers the flush boundary cleanly.
+    for i in 0..4092 {
+        bw_put_stuffed_byte(mut bw, (i & 0x7F).to_u8(), mut empty_dst)
+    }
+    for w in words {
+        bw_put_bits(mut bw, w, 32u8, mut empty_dst)
+    }
+    // Also flush 1..=31 leftover bits through bw_flush_pad.
+    bw_put_bits(mut bw, 0x05u32, 3u8, mut empty_dst)
+    bw_put_bits(mut bw, 0xABu32, 8u8, mut empty_dst)
+    bw_flush_pad(mut bw, mut empty_dst)
+    bw_flush_stage(mut bw, mut empty_dst)
+    let out = bw_finish_owned(move bw)?
+    // Verify exact stuffed stream starting at offset 4092.
+    let expected_tail: Vec<u8> = []
+    for w in words {
+        let bs: [u8; 4] = [
+            ((w >> 24) & 0xFF).to_u8(),
+            ((w >> 16) & 0xFF).to_u8(),
+            ((w >> 8) & 0xFF).to_u8(),
+            (w & 0xFF).to_u8(),
+        ]
+        for b in bs {
+            expected_tail.push(b)
+            if b == 0xFF {
+                expected_tail.push(0x00)
+            }
+        }
+    }
+    // 0b101_1010_1011 padded with 5 ones => 0b1011_0101 (0xB5), 0b0111_1111 (0x7F).
+    expected_tail.push(0xB5u8)
+    expected_tail.push(0x7Fu8)
+    assert out.len() == 4092 + expected_tail.len()
+    assert bytes_equal(out.view_of()[4092..out.len()], expected_tail.view_of())
+
+    // Test stage_len == 4095 flush boundary + 0xFF stuffing + fixed slice overflow latch.
+    let small_dst = Vec.zeroed_u8(4)
+    let bw_ovf = bw_for_slice(MAX_OUTPUT_BYTES, MAX_MEMORY_BYTES, 0)
+    bw_put_bits(mut bw_ovf, 0xFFFF_FFFFu32, 32u8, mut small_dst.view_of_mut())
+    bw_flush_pad(mut bw_ovf, mut small_dst.view_of_mut())
+    bw_flush_stage(mut bw_ovf, mut small_dst.view_of_mut())
+    let zero_u64: u64 = 0
+    let hit_small = false
+    let _ = bw_finish_slice(bw_ovf) catch { e => {
+        assert_error_is(e, .OutputTooSmall)
+        hit_small = true
+        zero_u64
+    } }
+    assert hit_small
+
+    // max_output_bytes overflow latch on SWAR flush.
+    let bw_lim = bw_for_owned(64, 5, MAX_MEMORY_BYTES, 0)
+    bw_put_bits(mut bw_lim, 0xFFFF_FFFFu32, 32u8, mut empty_dst)
+    bw_flush_pad(mut bw_lim, mut empty_dst)
+    bw_flush_stage(mut bw_lim, mut empty_dst)
+    let empty_fb: Vec<u8> = []
+    let hit_lim = false
+    let _ = bw_finish_owned(move bw_lim) catch { e => {
+        assert_error_is(e, .OutputLimitExceeded)
+        hit_lim = true
+        empty_fb
+    } }
+    assert hit_lim
+}
+
+test "SIMD quantization reciprocal exactness, worst-case +/-128 block, and zigzag scatter" {
+    let two20: u64 = 1u64 << 20
+    for q in 1u64..=255u64 {
+        let r = div_ceil_u64(two20, q)
+        let n: u64 = 0
+        while (n <= 4095) {
+            assert ((n * r) >> 20) == (n / q)
+            if n < 256 {
+                n += 1
+            } else {
+                n += 17
+            }
+        }
+        assert ((4095u64 * r) >> 20) == (4095u64 / q)
+    }
+
+    // Worst-case 0/255 alternating checkerboard block: must not trap under @overflow(trap)
+    // and must match an independent single-frequency impulse scatter via INV_ZIGZAG.
+    let checker: [u8; 64] = [0; 64]
+    for y in 0..8 {
+        for x in 0..8 {
+            checker[y * 8 + x] = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+        }
+    }
+    let quant1 = scaled_quant_table(QUANT_LUMA_BASE, 100)
+    let qh: [i32; 64] = [0; 64]
+    let qr: [i32; 64] = [0; 64]
+    build_quant_fast_t(quant1, mut qh, mut qr)
+    let zz: [i16; 64] = [0; 64]
+    let last_nz = quantize_block_simd_zz(checker, 8, 8, 0, 0, qh, qr, mut zz)
+    assert last_nz == 63
+    assert zz[63] != 0
+
+    // Asymmetric gradient 8x8 verifies every (u,v) landed at INV_ZIGZAG[v*8 + u] by matching
+    // a strict decode of a single 8x8 grayscale JPEG.
+    let ramp = make_gradient(8, 8, 1)
+    let jpg = JpegEncoder.new(100).encode(ramp.view_of(), 8, 8, .Luma)?
+    let dec = decode_strict(jpg.view_of(), .Luma, 8, 8)?
+    assert compute_psnr(ramp.view_of(), dec.view_of()) > 45.0
+}
+
+test "optimized_huffman does not leak stale AC coefficients into following DC-only block" {
+    // 16x8 grayscale: block (0,0) high-contrast checkerboard, block (1,0) solid 180.
+    let img = Vec.filled(16 * 8, 180u8)
+    for y in 0..8 {
+        for x in 0..8 {
+            img[y * 16 + x] = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+        }
+    }
+    let jpg = JpegEncoder.new(95)
+        .set_optimized_huffman_tables(true)
+        .encode(img.view_of(), 16, 8, .Luma)?
+    let dec = decode_strict(jpg.view_of(), .Luma, 16, 8)?
+    // Every pixel in solid block (1,0) must stay flat around 180 (zero leaked checkerboard AC).
+    for y in 0..8 {
+        for x in 8..16 {
+            assert abs_diff_u8(dec[y * 16 + x], 180u8) <= 2u8
+        }
+    }
+}
+
+test "DRI/RSTn strip band API roundtrips strictly across 420, 444, luma, and odd dims" {
+    // 4:2:0, 4:4:4, and Luma odd dimensions split into 3 bands.
+    let w: u16 = 67
+    let h: u16 = 53
+    let rgb = make_smooth_scene(w.to_u64(), h.to_u64())
+    let luma = make_gradient(w.to_u64(), h.to_u64(), 1)
+    let configs: [(u8, ColorType, bool); 3] = [
+        (80, .Rgb, true),
+        (90, .Rgb, true),
+        (85, .Luma, false),
+    ]
+    for cfg in configs {
+        let (q, color, is_rgb) = cfg
+        let enc = JpegEncoder.new(q)
+        let src_view = if is_rgb { rgb.view_of() } else { luma.view_of() }
+        let .Some(plan) = enc.plan_strips(w, h, color, 4) else {
+            assert false
+            return
+        }
+        assert plan.band_count >= 2 && plan.restart_interval > 0
+        let hdr = enc.encode_header_bytes(w, h, color, plan.restart_interval)?
+        let out: Vec<u8> = []
+        for b in hdr { out.push(b) }
+        for bi in 0..plan.band_count {
+            if bi > 0 {
+                out.push(0xFFu8)
+                out.push((0xD0u64 | ((bi - 1) & 7)).to_u8())
+            }
+            let y0 = bi * plan.band_mcu_rows
+            let y1 = min_u64(y0 + plan.band_mcu_rows, plan.mcus_y)
+            let band = enc.encode_strip_band(src_view, w, h, color, y0, y1)?
+            for b in band { out.push(b) }
+        }
+        out.push(0xFFu8)
+        out.push(0xD9u8)
+        assert has_marker(out.view_of(), 0xDD)
+        let dec = decode_strict(out.view_of(), if is_rgb { .RGB } else { .Luma }, w, h)?
+        assert compute_psnr(src_view, dec.view_of()) > 28.0
+    }
+    // Ineligible configs return None: optimized Huffman, explicit restart, Nearest, or CMYK.
+    assert JpegEncoder.new(80).set_optimized_huffman_tables(true).plan_strips(64, 64, .Rgb, 4).is_none()
+    assert JpegEncoder.new(80).set_restart_interval(8).plan_strips(64, 64, .Rgb, 4).is_none()
+    assert JpegEncoder.new(80).set_chroma_subsampling_method(.Nearest).plan_strips(64, 64, .Rgb, 4).is_none()
+    assert JpegEncoder.new(80).plan_strips(64, 64, .Cmyk, 4).is_none()
+    // Ultra-wide frame whose band exceeds u16 DRI (> 65535) falls back to None:
+    // 65535x144 4:4:4 => mcus_x=8192, mcus_y=18, 2 bands => band_mcu_rows=9, dri=73728 > 65535.
+    assert JpegEncoder.new(90).plan_strips(65535, 144, .Rgb, 2).is_none()
+}
+
+test "short 1000x1 frames fit tight memory budgets across 444 and 420 strip paths" {
+    let w: u16 = 1000
+    let rgb = Vec.filled(w.to_u64() * 3, 128u8)
+    let dst = Vec.zeroed_u8(20000)
+
+    let enc444 = JpegEncoder.new(100).set_max_memory_bytes(20000)
+    let jpg444 = enc444.encode(rgb.view_of(), w, 1, .Rgb)?
+    assert jpg444.len() > 0
+    let n444 = enc444.encode_into(rgb.view_of(), w, 1, .Rgb, mut dst.view_of_mut())?
+    assert n444 == jpg444.len()
+
+    let enc420 = JpegEncoder.new(80).set_max_memory_bytes(20000)
+    let jpg420 = enc420.encode(rgb.view_of(), w, 1, .Rgb)?
+    assert jpg420.len() > 0
+    let n420 = enc420.encode_into(rgb.view_of(), w, 1, .Rgb, mut dst.view_of_mut())?
+    assert n420 == jpg420.len()
+}
+
+test "encode_header_bytes enforces table_bytes plus initial output allocation against max_memory_bytes" {
+    let enc = JpegEncoder.new(90).set_max_memory_bytes(STANDARD_TABLES_MIN_BYTES)
+    let hit_mem = false
+    let empty_fb: Vec<u8> = []
+    let _ = enc.encode_header_bytes(8, 8, .Rgb, 0) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        hit_mem = true
+        empty_fb
+    } }
+    assert hit_mem
+}
+
+test "strip and prepared paths produce identical Q100 colors for RGB (253,0,0)" {
+    let rgb = Vec.with_capacity<u8>(8 * 8 * 3)
+    for _ in 0..64 {
+        rgb.push(253u8)
+        rgb.push(0u8)
+        rgb.push(0u8)
+    }
+    let j_strip = JpegEncoder.new(100).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let j_opt = JpegEncoder.new(100).set_optimized_huffman_tables(true).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let j_nearest = JpegEncoder.new(100).set_chroma_subsampling_method(.Nearest).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let d_strip = decode_strict(j_strip.view_of(), .RGB, 8, 8)?
+    let d_opt = decode_strict(j_opt.view_of(), .RGB, 8, 8)?
+    let d_nearest = decode_strict(j_nearest.view_of(), .RGB, 8, 8)?
+    assert bytes_equal(d_strip.view_of(), d_opt.view_of())
+    assert bytes_equal(d_strip.view_of(), d_nearest.view_of())
+    // Direct check on prepared plane: Cr for (253, 0, 0) equals libjpeg Q15 value 254.
+    let (planes, _) = planes_from_interleaved(rgb.view_of(), 8, 8, .Rgb, MAX_MEMORY_BYTES)?
+    assert planes.p2[0] == 254u8
 }

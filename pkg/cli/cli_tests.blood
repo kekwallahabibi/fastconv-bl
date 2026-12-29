@@ -50,7 +50,7 @@ test "help texts match Phase 1 implemented surface only" {
     assert convert_help().contains("--durable")
     assert convert_help().contains("Refuses to overwrite")
     assert convert_help().contains("--compression-level")
-    assert !convert_help().contains("--chroma")
+    assert convert_help().contains("--chroma <420|444>")
     assert !convert_help().contains("--overwrite")
 }
 
@@ -246,7 +246,7 @@ test "build_conversion_plan delegates domain legality and rejects cross-family c
     })
     let c_png_to_bmp = parse_convert_args(["a.png", "b.bmp", "--lossless"])?
     let p1 = build_conversion_plan(img_media, c_png_to_bmp)?
-    assert p1.as_plan() is .ImageCpu { source: .Png, target: .Bmp, compression: .Lossless, compression_level: .Fast }
+    assert p1.as_plan() is .ImageCpu { source: .Png, target: .Bmp, compression: .Lossless, compression_level: .Fast, chroma: .None }
 
     let c_png_to_jpg_ll = parse_convert_args(["a.png", "b.jpg", "--lossless"])?
     assert (try { build_conversion_plan(img_media, c_png_to_jpg_ll)? }) is .Err(_)
@@ -273,19 +273,41 @@ test "build_conversion_plan delegates domain legality and rejects cross-family c
     // --compression-level parsing, help parity, and target gating.
     let help = convert_help()
     assert help.contains("--compression-level")
-    assert !help.contains("--chroma")
+    assert help.contains("--chroma <420|444>")
 
     let c_def = parse_convert_args(["a.bmp", "b.png"])?
     let p_def = build_conversion_plan(img_media, c_def)?
-    assert p_def.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Fast }
+    assert p_def.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Fast, chroma: .None }
 
     let c_bal = parse_convert_args(["a.bmp", "b.png", "--compression-level", "balanced"])?
     let p_bal = build_conversion_plan(img_media, c_bal)?
-    assert p_bal.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Balanced }
+    assert p_bal.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Balanced, chroma: .None }
 
     let c_best = parse_convert_args(["a.bmp", "b.png", "--compression-level=best"])?
     let p_best = build_conversion_plan(img_media, c_best)?
-    assert p_best.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Best }
+    assert p_best.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Best, chroma: .None }
+
+    // --chroma parsing, duplicate/invalid/non-JPEG rejection, and batch CLI support.
+    let c_420 = parse_convert_args(["a.png", "b.jpg", "--quality", "90", "--chroma", "420"])?
+    assert c_420.chroma == .Some(.Yuv420)
+    let p_420 = build_conversion_plan(img_media, c_420)?
+    assert p_420.as_plan() is .ImageCpu { source: .Png, target: .Jpeg, compression: .Lossy { .. }, compression_level: .Fast, chroma: .Some(.Yuv420) }
+
+    let c_444 = parse_convert_args(["in_dir", "out_dir", "--to", "jpg", "--quality=80", "--chroma=444"])?
+    assert c_444.chroma == .Some(.Yuv444)
+    let p_444 = build_conversion_plan(img_media, c_444)?
+    assert p_444.as_plan() is .ImageCpu { source: .Png, target: .Jpeg, compression: .Lossy { .. }, compression_level: .Fast, chroma: .Some(.Yuv444) }
+
+    let c_bad_ch = try { parse_convert_args(["a.png", "b.jpg", "--chroma", "422"])? }
+    assert c_bad_ch is .Err(err) && err.message == "invalid --chroma '422' (expected 420 or 444)"
+    let c_dup_ch = try { parse_convert_args(["a.png", "b.jpg", "--chroma", "420", "--chroma", "444"])? }
+    assert c_dup_ch is .Err(err) && err.message == "duplicate flag --chroma"
+    let c_miss_ch = try { parse_convert_args(["a.png", "b.jpg", "--chroma"])? }
+    assert c_miss_ch is .Err(err) && err.message == "missing value for --chroma"
+    let c_png_ch = parse_convert_args(["a.png", "b.png", "--chroma", "420"])?
+    assert (try { build_conversion_plan(img_media, c_png_ch)? }) is .Err(err) && err.message == "--chroma is only supported for JPEG output"
+    let c_wav_ch = parse_convert_args(["a.wav", "b.wav", "--chroma", "420"])?
+    assert (try { build_conversion_plan(aud_media, c_wav_ch)? }) is .Err(err) && err.message == "--chroma is not supported for WAV audio"
 
     let c_bad_lvl = try { parse_convert_args(["a.bmp", "b.png", "--compression-level", "ultra"])? }
     assert c_bad_lvl is .Err(err) && err.message == "invalid --compression-level 'ultra' (expected fast, balanced, or best)"

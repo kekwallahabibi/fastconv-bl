@@ -273,6 +273,41 @@ pub fn rgba_to_yuv444(
     )?
 }
 
+/// Convert one packed RGB8 (`bpp=3`) or RGBA8 (`bpp=4`, alpha ignored) row to
+/// full-range BT.601 `Y`, `Cb`, `Cr` strip buffers using `std.simd.i16x16.madd`
+/// and `libjpeg`-matched chroma rounding (`+ 16383` in Q15, zero +1 bias on 0.5).
+pub fn rgb_to_ycbcr_bt601_full_row(
+    mut y_out: [u8],
+    mut u_out: [u8],
+    mut v_out: [u8],
+    src: [u8],
+    width: u32,
+    bpp: u32,
+) fails { Error } {
+    forward_bt601_full_row_simd(mut y_out, mut u_out, mut v_out, src, width, bpp)?
+}
+
+/// Fused single-pass 2-row packed RGB8/RGBA8 -> full-range BT.601 `Y` (two rows
+/// stacked contiguously in `y_pair[0..width]` and `y_pair[width..2*width]`)
+/// plus 2x2 box-averaged `Cb`/`Cr` (`(c00 + c01 + c10 + c11 + 2) >> 2`, edge-clamped
+/// on odd widths) using `std.simd.i16x16.madd` and `libjpeg`-matched chroma rounding.
+///
+/// Pass `row1 = row0` for the final bottom row of an odd-height frame.
+pub fn rgb_to_ycbcr_bt601_full_420_box_pair(
+    mut y_pair: [u8],
+    mut u_out: [u8],
+    mut v_out: [u8],
+    row0: [u8],
+    row1: [u8],
+    width: u32,
+    bpp: u32,
+) fails { Error } {
+    forward_bt601_full_420_box_pair_simd(
+        mut y_pair, mut u_out, mut v_out,
+        row0, row1, width, bpp,
+    )?
+}
+
 /// Packed RGB8 -> NV12 (biplanar 4:2:0, U then V interleaved, edge-replicated odd dimensions).
 pub fn rgb_to_yuv_nv12(
     mut y_plane: [u8],
