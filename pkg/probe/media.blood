@@ -2334,6 +2334,14 @@ priv fn compare_file_id(a: std.sys.FileId, b: std.sys.FileId) -> std.Ordering {
     compare_u64_ord(a.high, b.high)
 }
 
+priv fn charge_batch_path_bytes(mut used: u64, add: u64) -> () fails { Error } {
+    let rem = fastconv.domain.MAX_BATCH_PATH_BYTES - used
+    if add > rem {
+        fail .InvalidDomain { err: .BudgetExceeded }
+    }
+    used += add
+}
+
 priv fn validate_entry_name(dir: str, name: str) -> () fails { Error } {
     if name.is_empty() || name == "." || name == ".." {
         fail .InvalidPath { path: dir.clone(), reason: "unsafe directory entry name '$name'" }
@@ -2411,12 +2419,17 @@ pub fn prepare_image_batch(
             reason: "source directory contains non-UTF-8 entry name",
         }
     }
+    if listing.entries.len() > fastconv.domain.MAX_BATCH_ENTRIES {
+        fail .InvalidDomain { err: .BudgetExceeded }
+    }
+    let used_path_bytes: u64 = 0
     let names: Vec<str> = Vec.with_capacity(listing.entries.len())
     for entry in listing.entries {
         validate_entry_name(src_dir, entry.name)?
         if entry.name.starts_with(".") {
             continue
         }
+        charge_batch_path_bytes(mut used_path_bytes, entry.name.len())?
         names.push(entry.name.clone())
     }
     names.sort()
@@ -2446,6 +2459,12 @@ pub fn prepare_image_batch(
         let stem = extract_output_stem(src_dir, name)?
         let target_name = "$stem.$out_ext"
         let target_path = std.path.join(dst_dir, target_name)
+        if target_name.len() > fastconv.domain.MAX_TARGET_FILENAME_BYTES {
+            fail .InvalidPath {
+                path: target_path,
+                reason: "generated target filename exceeds ${fastconv.domain.MAX_TARGET_FILENAME_BYTES}-byte limit",
+            }
+        }
 
         let dst_canonical = if dst_dir_exists {
             // Check alias, symlink, hardlink, and directory rules before TargetExists.
@@ -2467,6 +2486,11 @@ pub fn prepare_image_batch(
         let img_res = try { probe_image_fd(input)? }
         input.close()
         let img = img_res?
+
+        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
+        charge_batch_path_bytes(mut used_path_bytes, target_path.len())?
+        charge_batch_path_bytes(mut used_path_bytes, src_canonical.len())?
+        charge_batch_path_bytes(mut used_path_bytes, dst_canonical.len())?
 
         if src_id_opt is .Some(sid) {
             src_ids.push(IndexedFileId { id: sid, path: src_path.clone() })

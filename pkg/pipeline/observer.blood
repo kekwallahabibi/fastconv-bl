@@ -236,7 +236,20 @@ pub fn ProgressTracker.snapshot_events(p: ProgressTracker) -> Vec<ProgressEvent>
 
 /// Poll an optional cooperative `CancelToken`, failing `.Cancelled` if set.
 pub fn check_cancelled(cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { Error } {
+    check_cancelled_any(cancel, .None)?
+}
+
+/// Poll up to two cooperative `CancelToken`s (e.g., external cancel + batch fail-fast cancel).
+pub fn check_cancelled_any(
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     if cancel is .Some(tok) {
+        if tok.is_cancelled() {
+            fail .Cancelled
+        }
+    }
+    if secondary_cancel is .Some(tok) {
         if tok.is_cancelled() {
             fail .Cancelled
         }

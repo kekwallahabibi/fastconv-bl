@@ -180,8 +180,10 @@ test "convert flag parsing supports before/after positionals and equals form" {
     assert (try { parse_cli(["convert", "a.png", "b.png", "--lossless=true"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--durable=true"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--durable", "--durable"])? }) is .Err(_)
-    assert (try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error=true"])? }) is .Err(_)
-    assert (try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error", "--continue-on-error"])? }) is .Err(_)
+    let coe_val = try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error=true"])? }
+    assert coe_val is .Err(err) && err.message == "--continue-on-error does not take a value"
+    let coe_dup = try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error", "--continue-on-error"])? }
+    assert coe_dup is .Err(err) && err.message == "duplicate flag --continue-on-error"
 }
 
 test "convert rejects GPU backends, invalid quality/threads, and Phase 2+ formats" {

@@ -750,6 +750,42 @@ pub fn convert_image_file_with_durability(
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_inner(
+        source_format,
+        target_format,
+        pnm_subtype,
+        compression,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        .None,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        durability,
+    )?
+}
+
+/// Convert an image file atomically while observing both an optional external
+/// `CancelToken` and an optional batch fail-fast `CancelToken`.
+pub fn convert_image_file_inner(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
     if !is_supported_image_format(source_format) {
         let err: Error = .UnsupportedImageFormat { format: source_format, operation: "decode" }
@@ -791,6 +827,14 @@ pub fn convert_image_file_with_durability(
         finish_progress_for_error(progress, err)
         fail err
     }
+    let pre_read_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_read_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
     let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
     match read_res {
         .Ok(_) => (),
@@ -807,6 +851,14 @@ pub fn convert_image_file_with_durability(
         admit_conversion_scratch(mut pb, scratch, input_len, true, "image conversion")?
     }
     match admit_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let pre_dec_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_dec_c {
         .Ok(_) => (),
         .Err(err) => {
             finish_progress_for_error(progress, err)
@@ -836,6 +888,14 @@ pub fn convert_image_file_with_durability(
         },
     }
     report_pre_commit(progress, 1u64)
+    let pre_enc_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_enc_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
     let enc_res = try {
         encode_image_into_with_pnm(
             target_format,
@@ -851,6 +911,14 @@ pub fn convert_image_file_with_durability(
         )?
     }
     match enc_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let pre_stage_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_stage_c {
         .Ok(_) => (),
         .Err(err) => {
             finish_progress_for_error(progress, err)
@@ -875,7 +943,7 @@ pub fn convert_image_file_with_durability(
             fail err
         },
     }
-    let com_res = try { StagingTarget.commit_if(move staging, cancel)? }
+    let com_res = try { StagingTarget.commit_if_any(move staging, cancel, secondary_cancel)? }
     match com_res {
         .Ok(_) => {
             if progress is .Some(p) {

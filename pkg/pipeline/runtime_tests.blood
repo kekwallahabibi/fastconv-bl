@@ -598,29 +598,29 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         assert !std.sys.Fs.exists("/bp/ff_out/1.bmp")?
         assert !std.sys.Fs.exists("/bp/ff_out/2.bmp")?
 
-        // ContinueOnError completes remaining items and honors explicit PnmSubtype.Ppm.
+        // ContinueOnError completes remaining items and honors non-default PnmSubtype.Pam (P7).
         let ce_jobs: Vec<BatchJob> = [
             BatchJob {
                 source_path: "/bp/in/missing.qoi",
-                target_path: "/bp/ce_out/0.ppm",
+                target_path: "/bp/ce_out/0.pam",
                 plan: vp_ppm,
-                pnm_subtype: .Ppm,
+                pnm_subtype: .Pam,
                 publish_policy: .NoReplace,
                 durability: .Standard,
             },
             BatchJob {
                 source_path: "/bp/in/ok1.qoi",
-                target_path: "/bp/ce_out/1.ppm",
+                target_path: "/bp/ce_out/1.pam",
                 plan: vp_ppm,
-                pnm_subtype: .Ppm,
+                pnm_subtype: .Pam,
                 publish_policy: .NoReplace,
                 durability: .Standard,
             },
             BatchJob {
                 source_path: "/bp/in/ok2.qoi",
-                target_path: "/bp/ce_out/2.ppm",
+                target_path: "/bp/ce_out/2.pam",
                 plan: vp_ppm,
-                pnm_subtype: .Ppm,
+                pnm_subtype: .Pam,
                 publish_policy: .NoReplace,
                 durability: .Standard,
             },
@@ -629,8 +629,59 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         assert ce_sum.succeeded == 2u64
         assert ce_sum.failed == 1u64
         assert ce_sum.cancelled == 0u64
-        let ppm_bytes = std.sys.Fs.read("/bp/ce_out/1.ppm")?
-        assert ppm_bytes[0] == 'P' && ppm_bytes[1] == '6'
+        let pam_bytes = std.sys.Fs.read("/bp/ce_out/1.pam")?
+        assert pam_bytes[0] == 'P' && pam_bytes[1] == '7'
+
+        // FailFast with an uncancelled external token still cancels active siblings
+        // and prevents them from publishing output.
+        let ext_cs = std.tasks.CancelSource.new()
+        defer { ext_cs.close() }
+        let ff_ext_jobs: Vec<BatchJob> = [
+            BatchJob {
+                source_path: "/bp/in/missing.qoi",
+                target_path: "/bp/ff_out/ext_0.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+            BatchJob {
+                source_path: "/bp/in/ok1.qoi",
+                target_path: "/bp/ff_out/ext_1.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+        ]
+        let ff_ext_sum = execute_batch_with_policy(
+            ff_ext_jobs.view_of(),
+            rt_budget(64 * 1024 * 1024, 2u32)?,
+            .FailFast,
+            .Some(ext_cs.token()),
+            .None,
+        )
+        assert !ext_cs.is_cancelled()
+        assert ff_ext_sum.failed == 1u64
+        assert ff_ext_sum.first_failure() is .Some(.Io { kind: .NotFound, .. })
+        // Direct dual-token check: uncancelled primary + cancelled secondary aborts before publish.
+        let sec_cs = std.tasks.CancelSource.new()
+        defer { sec_cs.close() }
+        sec_cs.cancel()
+        let dual_res = try {
+            convert_image_file_inner(
+                .Qoi, .Bmp, .Auto, .Default,
+                "/bp/in/ok1.qoi", "/bp/ff_out/dual_no_pub.bmp",
+                budget, .Some(ext_cs.token()), .Some(sec_cs.token()), .None,
+                mut CodecScratch.new(), 101u64, .NoReplace, .Standard,
+            )?
+        }
+        assert dual_res is .Err(.Cancelled)
+        assert !std.sys.Fs.exists("/bp/ff_out/dual_no_pub.bmp")?
+        let dual_st = StagingTarget.reserve_with_options("/bp/ff_out/dual_stage.bmp", 102u64, false, .NoReplace, .Standard)?
+        let dual_commit = try { StagingTarget.commit_if_any(move dual_st, .Some(ext_cs.token()), .Some(sec_cs.token()))? }
+        assert dual_commit is .Err(.Cancelled)
+        assert !std.sys.Fs.exists("/bp/ff_out/dual_stage.bmp")?
 
         // NoReplace refuses to overwrite an existing target file.
         std.sys.Fs.write("/bp/nr_out/exist.bmp", std.bytes.of_str("KEEP"))?

@@ -75,9 +75,39 @@ pub fn execute_plan_with_durability(
     pnm_subtype: fastconv.domain.PnmSubtype,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    execute_plan_inner(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        .None,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        pnm_subtype,
+        durability,
+    )?
+}
+
+priv fn execute_plan_inner(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
         .ImageCpu { source, target, compression } => {
-            convert_image_file_with_durability(
+            convert_image_file_inner(
                 source,
                 target,
                 pnm_subtype,
@@ -86,6 +116,7 @@ pub fn execute_plan_with_durability(
                 target_path,
                 budget,
                 cancel,
+                secondary_cancel,
                 progress,
                 mut scratch,
                 staging_tag,
@@ -100,6 +131,14 @@ pub fn execute_plan_with_durability(
                 }
                 finish_progress_for_error(progress, err)
                 fail err
+            }
+            let pre_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+            match pre_c {
+                .Ok(_) => (),
+                .Err(err) => {
+                    finish_progress_for_error(progress, err)
+                    fail err
+                },
             }
             convert_wav_file_with_options(
                 source_path,
@@ -396,6 +435,12 @@ pub fn execute_batch_with_policy(
         } else {
             cancel
         }
+    let worker_secondary_cancel: Option<std.tasks.CancelToken> =
+        if error_policy == .FailFast && cancel.is_some() {
+            .Some(fail_cancel.token())
+        } else {
+            .None
+        }
 
     let per_buf_budget = worker_budget.max_memory_bytes() / 5u64
     let other_retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
@@ -443,12 +488,13 @@ pub fn execute_batch_with_policy(
             }
             let job = jobs[job_idx]
             let res = try {
-                execute_plan_with_durability(
+                execute_plan_inner(
                     job.plan,
                     job.source_path,
                     job.target_path,
                     worker_budget,
                     worker_cancel,
+                    worker_secondary_cancel,
                     .None,
                     mut scratch,
                     job_idx,

@@ -1381,7 +1381,25 @@ test "prepare_image_batch enforces R-IO-04, skips dotfiles/subdirs, rejects coll
         assert !std.sys.Fs.exists("/b/hl_out")?
     }
 
-    // 10. Multi-core HT /proc/cpuinfo reports accurate physical_cores (4) and logical_cpus (8).
+    // 10. Generated target filename length > 255 bytes rejected before creating missing dst_dir (R-IO-04).
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/b/long_in")?
+        let long_name = "a".repeat(255)
+        std.sys.Fs.write("/b/long_in/$long_name", tiny_png)?
+        assert (try { prepare_image_batch("/b/long_in", "/b/long_out", .Jpeg, .Auto, false)? }) is .Err(.InvalidPath { reason, .. })
+            && reason.contains("255-byte limit")
+        assert !std.sys.Fs.exists("/b/long_out")?
+
+        std.sys.Fs.make_dir_all("/b/ok_long_in")?
+        let ok_long_name = "b".repeat(251)
+        std.sys.Fs.write("/b/ok_long_in/$ok_long_name", tiny_png)?
+        let ok_long = prepare_image_batch("/b/ok_long_in", "/b/ok_long_out", .Jpeg, .Auto, false)?
+        assert ok_long.items.len() == 1
+        assert ok_long.items[0].target_path == "/b/ok_long_out/$ok_long_name.jpg"
+        assert !std.sys.Fs.exists("/b/ok_long_out")?
+    }
+
+    // 11. Multi-core HT /proc/cpuinfo reports accurate physical_cores (4) and logical_cpus (8).
     let ht_cpu = std.bytes.Bytes.new()
     for t in 0u64..8 {
         let core = t % 4

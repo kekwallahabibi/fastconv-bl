@@ -7,6 +7,15 @@ pub const MAX_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024
 /// Conservative per-worker RAM estimate (256 MiB) used to size heavy 4K image batches.
 pub const DEFAULT_BATCH_WORKER_EST_BYTES: u64 = 256 * 1024 * 1024
 
+/// Maximum batch entries retained during preflight and domain validation (`R-MEM-02`).
+pub const MAX_BATCH_ENTRIES: u64 = 100000
+
+/// Maximum aggregate UTF-8 path bytes retained across batch-preflight metadata (`R-MEM-02`).
+pub const MAX_BATCH_PATH_BYTES: u64 = 64 * 1024 * 1024
+
+/// Maximum generated target filename length in bytes (POSIX `NAME_MAX = 255`).
+pub const MAX_TARGET_FILENAME_BYTES: u64 = 255
+
 /// Error handling policy for batch execution.
 /// - `FailFast`: cancel remaining siblings on the first failure and preserve the root cause.
 /// - `ContinueOnError`: record each item's failure and complete remaining items.
@@ -109,6 +118,19 @@ pub fn validate_batch_plan(items: [BatchPathPair]) -> () fails { Error } {
         fail .EmptyBatch
     }
     let n = items.len()
+    if n > MAX_BATCH_ENTRIES {
+        fail .BudgetExceeded
+    }
+    let total_path_bytes: u64 = 0
+    for item in items {
+        let sl = item.canonical_source.len()
+        let tl = item.canonical_target.len()
+        let rem = MAX_BATCH_PATH_BYTES - total_path_bytes
+        if sl > rem || tl > rem - sl {
+            fail .BudgetExceeded
+        }
+        total_path_bytes += sl + tl
+    }
     let sources: Vec<str> = Vec.with_capacity(n)
     let targets: Vec<str> = Vec.with_capacity(n)
     for item in items {

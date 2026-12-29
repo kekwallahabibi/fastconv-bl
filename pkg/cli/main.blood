@@ -161,6 +161,12 @@ priv fn run_convert_batch(
             return 1
         },
     }
+    let desktop_max_mem: u64 = 3 * 1024 * 1024 * 1024
+    let max_mem = if host.total_ram_bytes < desktop_max_mem {
+        host.total_ram_bytes
+    } else {
+        desktop_max_mem
+    }
     let workers: u32 = match host.threads_override {
         .Some(w) => w,
         .None => {
@@ -168,17 +174,11 @@ priv fn run_convert_batch(
             let rec = fastconv.domain.recommended_batch_workers(
                 host.logical_cpus.to_u64(),
                 phys,
-                host.total_ram_bytes,
+                max_mem,
                 fastconv.domain.DEFAULT_BATCH_WORKER_EST_BYTES,
             )
             rec.to_u32()
         },
-    }
-    let desktop_max_mem: u64 = 3 * 1024 * 1024 * 1024
-    let max_mem = if host.total_ram_bytes < desktop_max_mem {
-        host.total_ram_bytes
-    } else {
-        desktop_max_mem
     }
     let stream_cap = if max_mem < 256 * 1024 * 1024 { max_mem } else { 256 * 1024 * 1024 }
     let budget = fastconv.domain.ResourceBudget.from_limits(max_mem, stream_cap, workers) catch {

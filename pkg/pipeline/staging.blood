@@ -582,8 +582,18 @@ pub fn StagingTarget.commit_if(
     move s: StagingTarget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let cancelled = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
-    if cancelled {
+    StagingTarget.commit_if_any(move s, cancel, .None)?
+}
+
+/// Pre-commit cancellation gate polling up to two cooperative `CancelToken`s before rename.
+pub fn StagingTarget.commit_if_any(
+    move s: StagingTarget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let c1 = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    let c2 = if secondary_cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    if c1 || c2 {
         StagingTarget.abort(move s)
         fail .Cancelled
     }
