@@ -511,23 +511,25 @@ pub fn decode_jpeg_into_with_workers(
     opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(opts, slice_mem)
     check_cancelled(cancel)?
 
+    // Both serial and parallel paths decode planes once so `pb.peak()` always charges
+    // the coexisting decoded planes alongside the output buffer.
+    let planes = fc.jpeg_dec.decode_jpeg_planes(data, opts) catch {
+        err => fail jpeg_decode_fail(path, err, pb),
+    }
+    let plane_bytes = planes.plane_bytes()
+    let _ = pb.reserve(plane_bytes, "jpeg decoded planes")?
+    let c_res = try { check_cancelled(cancel)? }
+    match c_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            pb.release(plane_bytes)
+            fail err
+        },
+    }
+    let h64 = h.to_u64()
     let use_par = max_workers > 1u32 && pixels >= JPEG_PAR_MIN_PIXELS && h >= 2u32
     if use_par {
-        let planes = fc.jpeg_dec.decode_jpeg_planes(data, opts) catch {
-            err => fail jpeg_decode_fail(path, err, pb),
-        }
-        let plane_bytes = planes.plane_bytes()
-        let _ = pb.reserve(plane_bytes, "jpeg decoded planes")?
-        let c_res = try { check_cancelled(cancel)? }
-        match c_res {
-            .Ok(_) => (),
-            .Err(err) => {
-                pb.release(plane_bytes)
-                fail err
-            },
-        }
         let group_h = planes.row_group_height()
-        let h64 = h.to_u64()
         let row_bytes = w.to_u64() * format.bpp()
         let total_groups = (h64 + group_h - 1) / group_h
         let w_count = std.num.min(max_workers.to_u64(), total_groups)
@@ -564,9 +566,13 @@ pub fn decode_jpeg_into_with_workers(
             fail jpeg_decode_err(path, "parallel JPEG colour conversion failed")
         }
     } else {
-        fc.jpeg_dec.decode_jpeg_slice_into(data, opts, mut out.slice_mut(0, out_len)) catch {
-            err => fail jpeg_decode_fail(path, err, pb),
+        let conv_res = try {
+            fc.jpeg_dec.DecodedJpegPlanes.convert_rows(planes, 0u64, h64, mut out.slice_mut(0, out_len)) catch {
+                err => fail jpeg_decode_fail(path, err, pb),
+            }
         }
+        pb.release(plane_bytes)
+        conv_res?
     }
     FrameMeta { width: w, height: h, format: format }
 }

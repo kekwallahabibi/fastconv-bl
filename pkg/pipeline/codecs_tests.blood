@@ -1142,7 +1142,7 @@ test "grayscale jpeg decode reserves second input copy while dec and ldec coexis
         let ok_out = std.bytes.Bytes.new()
         let dm = decode_jpeg_into("g.jpg", enc_out.view_of(), mut ok_out, mut ok_pb, .None)?
         assert dm.width == 8 && dm.height == 8 && dm.format == .Gray8
-        assert ok_pb.peak() == 64
+        assert ok_pb.peak() == 128
         assert ok_pb.live() == 64
     }
 }
@@ -1344,7 +1344,7 @@ priv fn build_nonuniform_420_dc_jpeg(width: u16, height: u16) -> Vec<u8> {
     for _ in 0u64..64u64 {
         out.push(16u8)
     }
-    // DHT: DC table 0 (`0` -> size 0, `10` -> size 1, `110` -> size 2, `111` -> size 3)
+    // DHT: DC table 0 (`0` -> size 0, `10` -> size 1, `110` -> size 2, `1110` -> size 3; no all-ones code)
     out.push(0xFFu8)
     out.push(0xC4u8)
     out.push(0x00u8)
@@ -1352,8 +1352,9 @@ priv fn build_nonuniform_420_dc_jpeg(width: u16, height: u16) -> Vec<u8> {
     out.push(0x00u8) // class 0 (DC), id 0
     out.push(1u8)
     out.push(1u8)
-    out.push(2u8)
-    for _ in 0u64..13u64 { out.push(0u8) }
+    out.push(1u8)
+    out.push(1u8)
+    for _ in 0u64..12u64 { out.push(0u8) }
     out.push(0u8)
     out.push(1u8)
     out.push(2u8)
