@@ -835,7 +835,7 @@ pub fn convert_image_file_inner(
             fail err
         },
     }
-    let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
+    let read_res = try { read_file_bounded_any(source_path, read_cap, mut scratch.input, cancel, secondary_cancel)? }
     match read_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -934,7 +934,7 @@ pub fn convert_image_file_inner(
             fail err
         },
     }
-    let wr_res = try { staging.write_all(scratch.encoded.view_of(), cancel)? }
+    let wr_res = try { staging.write_all_any(scratch.encoded.view_of(), cancel, secondary_cancel)? }
     match wr_res {
         .Ok(_) => (),
         .Err(err) => {

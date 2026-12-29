@@ -324,11 +324,6 @@ pub fn BatchSummary.first_failure(s: BatchSummary) -> Option<Error> {
     }
 }
 
-priv struct IndexedBatchOutcome {
-    priv job_idx: u64
-    priv outcome: BatchOutcome
-}
-
 /// Derive a per-worker memory budget so concurrent workers share `budget.max_memory_bytes()`.
 ///
 /// Always forces inner `max_workers = 1` (`R-MEM-06`) even when `workers <= 1`, preventing
@@ -447,9 +442,10 @@ pub fn execute_batch_with_policy(
         per_buf_budget
     }
 
-    let worker_results = std.tasks.run_workers(capped_w, |_worker_idx| {
+    let outcomes_shared = std.sync.Shared.new_mutex(move outcomes)
+
+    let _ = std.tasks.run_workers(capped_w, |_worker_idx| {
         let scratch = CodecScratch.new()
-        let local: Vec<IndexedBatchOutcome> = []
         loop {
             if cancel is .Some(tok) {
                 if tok.is_cancelled() {
@@ -465,17 +461,15 @@ pub fn execute_batch_with_policy(
             }
             if cancel is .Some(tok) {
                 if tok.is_cancelled() {
-                    local.push(IndexedBatchOutcome {
-                        job_idx: job_idx,
-                        outcome: .Failed { err: .Cancelled },
+                    std.sync.Shared.with_mutex(outcomes_shared, |mut outs| {
+                        outs[job_idx] = .Failed { err: .Cancelled }
                     })
                     break
                 }
             }
             if error_policy == .FailFast && failed_flag.value.load(std.sync.Ordering.Acquire) != 0 {
-                local.push(IndexedBatchOutcome {
-                    job_idx: job_idx,
-                    outcome: .Failed { err: .Cancelled },
+                std.sync.Shared.with_mutex(outcomes_shared, |mut outs| {
+                    outs[job_idx] = .Failed { err: .Cancelled }
                 })
                 break
             }
@@ -498,9 +492,8 @@ pub fn execute_batch_with_policy(
             }
             match res {
                 .Ok(bytes) => {
-                    local.push(IndexedBatchOutcome {
-                        job_idx: job_idx,
-                        outcome: .Succeeded { bytes_written: bytes },
+                    std.sync.Shared.with_mutex(outcomes_shared, |mut outs| {
+                        outs[job_idx] = .Succeeded { bytes_written: bytes }
                     })
                 },
                 .Err(err) => {
@@ -508,9 +501,8 @@ pub fn execute_batch_with_policy(
                         failed_flag.value.store(1u64, std.sync.Ordering.Release)
                         fail_cancel.cancel()
                     }
-                    local.push(IndexedBatchOutcome {
-                        job_idx: job_idx,
-                        outcome: .Failed { err: err },
+                    std.sync.Shared.with_mutex(outcomes_shared, |mut outs| {
+                        outs[job_idx] = .Failed { err: err.clone() }
                     })
                 },
             }
@@ -518,13 +510,18 @@ pub fn execute_batch_with_policy(
             let done = completed.value.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
             report_pre_commit(progress, done)
         }
-        local
     })
 
-    for batch_part in worker_results {
-        for entry in batch_part {
-            outcomes[entry.job_idx] = entry.outcome.clone()
-        }
+    let outcomes = match std.sync.Shared.try_unwrap_mutex(move outcomes_shared) {
+        .Ok(v) => v,
+        .Err(still_shared) => {
+            let fallback: Vec<BatchOutcome> = []
+            std.sync.Shared.with_mutex(still_shared, |mut outs| {
+                std.mem.swap(mut outs, mut fallback)
+            })
+            std.sync.Shared.release_mutex(move still_shared)
+            fallback
+        },
     }
 
     let ext_cancelled = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
