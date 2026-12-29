@@ -480,3 +480,233 @@ test "PoolTasks real multi-worker batch respects max_workers and produces exact 
         assert got.pixels.view_of() == orig.pixels.view_of()
     }
 }
+
+test "streaming WAV passthrough handles multi-chunk PCM, odd pad, non-zero data offset, RF64, Durable, and trailing metadata rejection" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("fc-pipe-wavstream-")?
+        defer { td.close_quiet() }
+        let base = td.path()
+        let budget = rt_budget(64 * 1024 * 1024, 1u32)?
+
+        // 1. Multi-chunk (> 256 KiB) 16-bit stereo PCM round-trips bit-exact with Durable policy.
+        let spec16 = fc.wav.WavSpec.new(2u16, 48000u32, 16u16, .Int)?
+        let total_samples: u64 = 160_000u64 // 320,000 bytes (> 256 KiB)
+        let pcm16: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+        for i in 0u64..total_samples {
+            pcm16.push(((i.to_i64() * 37) % 65536 - 32768).to_i16())
+        }
+        let (w16, h16) = fc.wav.WavWriter.new(spec16)?
+        let src16 = std.bytes.Bytes.with_capacity(h16.len() + total_samples * 2u64)
+        src16.push_bytes(h16.view_of())
+        fc.wav.WavWriter.write_i16_slice(mut w16, pcm16.view_of(), mut src16) catch {
+            err => { fc.wav.WavWriter.abort(move w16); fail err },
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w16, mut src16)?
+        let p_in16 = "$base/in16.wav"
+        let p_out16 = "$base/out16.wav"
+        std.sys.Fs.write(p_in16, std.bytes.Bytes.into_vec(src16.clone()))?
+        let scratch = CodecScratch.new()
+        let out_len16 = convert_wav_file_with_options(
+            p_in16,
+            p_out16,
+            .None,
+            budget,
+            .None,
+            .None,
+            mut scratch,
+            1u64,
+            .NoReplace,
+            .Durable,
+        )?
+        assert out_len16 == src16.len()
+        assert std.sys.Fs.read(p_out16)?.view_of() == src16.view_of()
+
+        // 2. Odd data_len (8-bit mono, 5 samples) preserves trailing pad byte.
+        let spec8 = fc.wav.WavSpec.new(1u16, 8000u32, 8u16, .Int)?
+        let (w8, h8) = fc.wav.WavWriter.new(spec8)?
+        let src8 = std.bytes.Bytes.new()
+        src8.push_bytes(h8.view_of())
+        for i in 0u64..5 {
+            fc.wav.WavWriter.write_sample_u8(mut w8, (100u64 + i).to_u8(), mut src8) catch {
+                err => { fc.wav.WavWriter.abort(move w8); fail err },
+            }
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w8, mut src8)?
+        let p_in8 = "$base/in8.wav"
+        let p_out8 = "$base/out8.wav"
+        std.sys.Fs.write(p_in8, std.bytes.Bytes.into_vec(src8.clone()))?
+        let out_len8 = convert_wav_file(p_in8, p_out8, budget, .None, .None)?
+        assert out_len8 == src8.len()
+        assert std.sys.Fs.read(p_out8)?.view_of() == src8.view_of()
+
+        // 3. Trailing unpreserved LIST chunk after data is rejected before publishing output.
+        let with_list = std.bytes.Bytes.from_vec(std.bytes.Bytes.into_vec(src8.clone()))
+        with_list.push_str("LIST")
+        with_list.push_u32_le(4u32)
+        with_list.push_str("INFO")
+        with_list.put_u32_le(4u64, (with_list.len() - 8u64).to_u32())
+        let p_list = "$base/in_list.wav"
+        let p_list_out = "$base/out_list.wav"
+        std.sys.Fs.write(p_list, std.bytes.Bytes.into_vec(move with_list))?
+        assert (try { convert_wav_file(p_list, p_list_out, budget, .None, .None)? }) is .Err(.UnsupportedAudioConversion { .. })
+        assert !std.sys.Fs.exists(p_list_out)?
+
+        // 4. Non-zero data_offset past initial 256 KiB buffer (300 KiB JUNK chunk before fmt/data).
+        let junk_len: u64 = 300 * 1024
+        let payload_len: u64 = 1024
+        let with_junk = std.bytes.Bytes.with_capacity(12u64 + 8u64 + junk_len + 24u64 + 8u64 + payload_len)
+        with_junk.push_str("RIFF")
+        with_junk.push_u32_le(0u32)
+        with_junk.push_str("WAVE")
+        with_junk.push_str("JUNK")
+        with_junk.push_u32_le(junk_len.to_u32())
+        with_junk.resize(with_junk.len() + junk_len, 0x5Au8)
+        with_junk.push_str("fmt ")
+        with_junk.push_u32_le(16u32)
+        with_junk.push_u16_le(1u16)
+        with_junk.push_u16_le(2u16)
+        with_junk.push_u32_le(48000u32)
+        with_junk.push_u32_le(48000u32 * 4u32)
+        with_junk.push_u16_le(4u16)
+        with_junk.push_u16_le(16u16)
+        with_junk.push_str("data")
+        with_junk.push_u32_le(payload_len.to_u32())
+        let k: u64 = 0
+        while (k < payload_len) {
+            with_junk.push_byte((k & 255u64).to_u8())
+            k += 1
+        }
+        with_junk.put_u32_le(4u64, (with_junk.len() - 8u64).to_u32())
+        let p_junk = "$base/in_junk.wav"
+        let p_junk_out = "$base/out_junk.wav"
+        let junk_raw = with_junk.view_of()
+        let junk_data_start = junk_raw.len() - payload_len
+        std.sys.Fs.write(p_junk, std.bytes.Bytes.into_vec(with_junk.clone()))?
+        let out_junk_len = convert_wav_file(p_junk, p_junk_out, budget, .None, .None)?
+        assert out_junk_len == 44u64 + payload_len
+        let out_junk = std.sys.Fs.read(p_junk_out)?
+        assert out_junk.view_of()[44..out_junk.len()] == with_junk.view_of()[junk_data_start..with_junk.len()]
+
+        // 5. RF64 streaming passthrough round-trips container and PCM bytes identically.
+        let p_rf64_in = "$base/in_rf64.wav"
+        let p_rf64_out = "$base/out_rf64.wav"
+        let rf64_bytes = convert_wav_bytes(src16.view_of(), .Some(.Rf64), budget, .None)?
+        std.sys.Fs.write(p_rf64_in, rf64_bytes)?
+        let out_rf64_len = convert_wav_file(p_rf64_in, p_rf64_out, budget, .None, .None)?
+        assert out_rf64_len == rf64_bytes.len()
+        assert std.sys.Fs.read(p_rf64_out)?.view_of() == rf64_bytes.view_of()
+    }
+}
+
+test "streaming WAV enforces retained scratch budget, distinguishes RF64 ds64 budget vs format cap, and read_file_bounded avoids doubling" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("fc-pipe-cr1-")?
+        defer { td.close_quiet() }
+        let base = td.path()
+
+        // 1. Retained scratch exceeding budget rejects streaming WAV passthrough before reading/writing.
+        let spec16 = fc.wav.WavSpec.new(2u16, 48000u32, 16u16, .Int)?
+        let (w16, h16) = fc.wav.WavWriter.new(spec16)?
+        let src16 = std.bytes.Bytes.new()
+        src16.push_bytes(h16.view_of())
+        let samples: [i16; 4] = [1i16, -2i16, 3i16, -4i16]
+        fc.wav.WavWriter.write_i16_slice(mut w16, samples, mut src16) catch {
+            err => { fc.wav.WavWriter.abort(move w16); fail err },
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move w16, mut src16)?
+        let p_pcm = "$base/pcm.wav"
+        let p_pcm_out = "$base/pcm_out.wav"
+        std.sys.Fs.write(p_pcm, std.bytes.Bytes.into_vec(move src16))?
+        let tight_budget = rt_budget(262_144u64, 1u32)?
+        let full_scratch = CodecScratch.new()
+        full_scratch.encoded = std.bytes.Bytes.with_capacity(262_144u64)
+        assert (try {
+            convert_wav_file_with_options(
+                p_pcm,
+                p_pcm_out,
+                .None,
+                tight_budget,
+                .None,
+                .None,
+                mut full_scratch,
+                1u64,
+                .Replace,
+                .Standard,
+            )?
+        }) is .Err(.BudgetExceeded { .. })
+        assert !std.sys.Fs.exists(p_pcm_out)?
+
+        // 2. Valid RF64 > 256 KiB with 1 ds64 table entry under a 262,144 B budget fails
+        //    with BudgetExceeded (not DecodeFailed), whereas > MAX_DS64_ENTRIES fails DecodeFailed.
+        let payload_len: u64 = 270_000u64
+        let ds64_len: u64 = 28u64 + 12u64
+        let rf64_total: u64 = 12u64 + 8u64 + ds64_len + 24u64 + 8u64 + payload_len
+        let rf64_one = std.bytes.Bytes.with_capacity(rf64_total)
+        rf64_one.push_str("RF64")
+        rf64_one.push_u32_le(0xFFFF_FFFFu32)
+        rf64_one.push_str("WAVE")
+        rf64_one.push_str("ds64")
+        rf64_one.push_u32_le(ds64_len.to_u32())
+        rf64_one.push_u64_le(rf64_total - 8u64)
+        rf64_one.push_u64_le(payload_len)
+        rf64_one.push_u64_le(payload_len / 4u64)
+        rf64_one.push_u32_le(1u32)
+        rf64_one.push_str("JUNK")
+        rf64_one.push_u64_le(0u64)
+        rf64_one.push_str("fmt ")
+        rf64_one.push_u32_le(16u32)
+        rf64_one.push_u16_le(1u16)
+        rf64_one.push_u16_le(2u16)
+        rf64_one.push_u32_le(48000u32)
+        rf64_one.push_u32_le(48000u32 * 4u32)
+        rf64_one.push_u16_le(4u16)
+        rf64_one.push_u16_le(16u16)
+        rf64_one.push_str("data")
+        rf64_one.push_u32_le(0xFFFF_FFFFu32)
+        rf64_one.resize(rf64_total, 0u8)
+        let p_rf64_one = "$base/rf64_one.wav"
+        let p_rf64_one_out = "$base/rf64_one_out.wav"
+        std.sys.Fs.write(p_rf64_one, std.bytes.Bytes.into_vec(move rf64_one))?
+        assert (try { convert_wav_file(p_rf64_one, p_rf64_one_out, tight_budget, .None, .None)? }) is .Err(.BudgetExceeded { .. })
+
+        let cap_entries = fc.wav.MAX_DS64_ENTRIES + 1u64
+        let cap_ds64_len = 28u64 + cap_entries * 12u64
+        let rf64_cap_total = 12u64 + 8u64 + cap_ds64_len + 24u64 + 8u64
+        let rf64_cap = std.bytes.Bytes.with_capacity(rf64_cap_total)
+        rf64_cap.push_str("RF64")
+        rf64_cap.push_u32_le(0xFFFF_FFFFu32)
+        rf64_cap.push_str("WAVE")
+        rf64_cap.push_str("ds64")
+        rf64_cap.push_u32_le(cap_ds64_len.to_u32())
+        rf64_cap.push_u64_le(rf64_cap_total - 8u64)
+        rf64_cap.push_u64_le(0u64)
+        rf64_cap.push_u64_le(0u64)
+        rf64_cap.push_u32_le(cap_entries.to_u32())
+        rf64_cap.resize(12u64 + 8u64 + cap_ds64_len, 0u8)
+        rf64_cap.push_str("fmt ")
+        rf64_cap.push_u32_le(16u32)
+        rf64_cap.push_u16_le(1u16)
+        rf64_cap.push_u16_le(2u16)
+        rf64_cap.push_u32_le(48000u32)
+        rf64_cap.push_u32_le(48000u32 * 4u32)
+        rf64_cap.push_u16_le(4u16)
+        rf64_cap.push_u16_le(16u16)
+        rf64_cap.push_str("data")
+        rf64_cap.push_u32_le(0xFFFF_FFFFu32)
+        let p_rf64_cap = "$base/rf64_cap.wav"
+        let p_rf64_cap_out = "$base/rf64_cap_out.wav"
+        std.sys.Fs.write(p_rf64_cap, std.bytes.Bytes.into_vec(move rf64_cap))?
+        assert (try { convert_wav_file(p_rf64_cap, p_rf64_cap_out, tight_budget, .None, .None)? }) is .Err(.DecodeFailed { .. })
+
+        // 3. read_file_bounded on a stable 300 KiB file under a 512 KiB limit does not double out.cap().
+        let stable_len: u64 = 300 * 1024
+        let stable = std.bytes.Bytes.with_capacity(stable_len)
+        stable.resize(stable_len, 0x33u8)
+        let p_stable = "$base/stable.bin"
+        std.sys.Fs.write(p_stable, std.bytes.Bytes.into_vec(move stable))?
+        let rbuf = std.bytes.Bytes.new()
+        let read_n = read_file_bounded(p_stable, 512 * 1024, mut rbuf, .None)?
+        assert read_n == stable_len
+        assert rbuf.cap() == stable_len
+    }
+}

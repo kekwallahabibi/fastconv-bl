@@ -991,3 +991,92 @@ test "patch plan rejects invalid op len before mutating target" {
     // Valid plan still applies cleanly.
     assert try { PatchPlan.apply_bytes(plan, mut sink)? } is .Ok(_)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_i16_chunk_loop_zero_alloc(
+    mut r: WavReader,
+    mut w: WavWriter,
+    mut scratch: [i16],
+    mut sink: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let total: u64 = 0
+    loop {
+        let got = r.read_i16_chunk(mut scratch)?
+        if got == 0 {
+            break
+        }
+        WavWriter.write_i16_slice(mut w, scratch[0..got], mut sink)?
+        total += got
+    }
+    total
+}
+
+test "chunked i16 read/write matches sample-by-sample and allocates zero times in steady loop" {
+    let spec = WavSpec.new(2u16, 48000u32, 16u16, .Int)?
+    let total_samples: u64 = WAV_CHUNK_SAMPLES + 138u64
+    let (src_w, src_hdr) = WavWriter.new(spec)?
+    let src_bytes = std.bytes.Bytes.with_capacity(src_hdr.len() + total_samples * 2u64)
+    src_bytes.push_bytes(src_hdr.view_of())
+    let samples: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+    let i: u64 = 0
+    while (i < total_samples) {
+        let s = if i == 0 {
+            -32768i16
+        } else if i == 1 {
+            32767i16
+        } else if i == 2 {
+            -1i16
+        } else {
+            ((i.to_i64() * 257) % 65536 - 32768).to_i16()
+        }
+        samples.push(s)
+        i += 1
+    }
+    WavWriter.write_i16_slice(mut src_w, samples.view_of(), mut src_bytes) catch {
+        err => {
+            WavWriter.abort(move src_w)
+            fail err
+        },
+    }
+    let _src_plan = WavWriter.finalize_into(move src_w, mut src_bytes)?
+
+    // Pre-allocate scratch and sink before entering @budget(max_heap_allocs: 0) loop.
+    let reader = WavReader.from_bytes(src_bytes.view_of())?
+    let (dst_w, dst_hdr) = WavWriter.new(spec)?
+    let dst_bytes = std.bytes.Bytes.with_capacity(src_bytes.len())
+    dst_bytes.push_bytes(dst_hdr.view_of())
+    let chunk_buf: Vec<i16> = Vec.filled(WAV_CHUNK_SAMPLES, 0i16)
+    let chunk_slice = chunk_buf.slice_mut(0, WAV_CHUNK_SAMPLES)
+    let copied = run_i16_chunk_loop_zero_alloc(mut reader, mut dst_w, mut chunk_slice, mut dst_bytes) catch {
+        err => {
+            WavWriter.abort(move dst_w)
+            fail err
+        },
+    }
+    assert copied == total_samples
+    let _dst_plan = WavWriter.finalize_into(move dst_w, mut dst_bytes)?
+    assert dst_bytes.view_of() == src_bytes.view_of()
+
+    // Error paths leave cursor unchanged and poison writer properly.
+    let bf = encode_f32_vec(mono_spec(32, .Float), .Riff, [0.5])?
+    let rf = WavReader.from_bytes(bf)?
+    let rem_f = rf.remaining()
+    assert try { rf.read_i16_chunk(mut chunk_slice[0..1])? } is .Err(.InvalidSampleFormat)
+    assert rf.remaining() == rem_f
+
+    let b8 = encode_i32_vec(mono_spec(8, .Int), .Riff, [0, 1])?
+    let r8 = WavReader.from_bytes(b8)?
+    let rem_8 = r8.remaining()
+    assert try { r8.read_i16_chunk(mut chunk_slice[0..1])? } is .Err(.UnsupportedBits(8))
+    assert r8.remaining() == rem_8
+
+    let (wf, _h) = WavWriter.new(mono_spec(32, .Float))?
+    let dummy_sink = std.bytes.Bytes.new()
+    assert try { WavWriter.write_i16_slice(mut wf, [1i16, 2i16], mut dummy_sink)? } is .Err(.InvalidSampleFormat)
+    assert try { WavWriter.finalize(move wf)? } is .Err(.InvalidSampleFormat)
+
+    // build_canonical_header matches WavWriter.finalize_into byte-for-byte.
+    let (canon_hdr, canon_plan) = build_canonical_header(spec, .Riff, .None, total_samples * 2u64)?
+    assert canon_plan.total_bytes == src_bytes.len()
+    assert canon_hdr.view_of() == src_bytes.view_of()[0..canon_hdr.len()]
+}

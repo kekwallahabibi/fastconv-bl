@@ -31,7 +31,8 @@ pub fn execute_plan_with_scratch(
     )?
 }
 
-/// Execute one validated `ExecutionPlan` with explicit `PublishPolicy` and `PnmSubtype`.
+/// Execute one validated `ExecutionPlan` with explicit `PublishPolicy` and `PnmSubtype`
+/// (default `DurabilityPolicy.Standard`).
 pub fn execute_plan_with_options(
     plan: fastconv.domain.ValidatedPlan,
     source_path: str,
@@ -44,9 +45,39 @@ pub fn execute_plan_with_options(
     publish_policy: PublishPolicy,
     pnm_subtype: PnmSubtype,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    execute_plan_with_durability(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        pnm_subtype,
+        .Standard,
+    )?
+}
+
+/// Execute one validated `ExecutionPlan` with explicit `PublishPolicy`, `PnmSubtype`,
+/// and `DurabilityPolicy`.
+pub fn execute_plan_with_durability(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    pnm_subtype: PnmSubtype,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
         .ImageCpu { source, target, compression } => {
-            convert_image_file_with_options(
+            convert_image_file_with_durability(
                 source,
                 target,
                 pnm_subtype,
@@ -59,6 +90,7 @@ pub fn execute_plan_with_options(
                 mut scratch,
                 staging_tag,
                 publish_policy,
+                durability,
             )?
         },
         .AudioCpu { codec, target } => {
@@ -69,7 +101,7 @@ pub fn execute_plan_with_options(
                 finish_progress_for_error(progress, err)
                 fail err
             }
-            convert_wav_file_with_policy(
+            convert_wav_file_with_options(
                 source_path,
                 target_path,
                 .None,
@@ -79,6 +111,7 @@ pub fn execute_plan_with_options(
                 mut scratch,
                 staging_tag,
                 publish_policy,
+                durability,
             )?
         },
         .ImageGpuHeic { .. } => {
@@ -163,7 +196,7 @@ pub fn execute_plan(
 }
 
 /// Execute one validated `ExecutionPlan` atomically without replacing any existing output,
-/// honoring `pnm_subtype` for Netpbm targets.
+/// honoring `pnm_subtype` for Netpbm targets and using `DurabilityPolicy.Standard`.
 pub fn execute_plan_noreplace(
     plan: fastconv.domain.ValidatedPlan,
     source_path: str,
@@ -173,8 +206,32 @@ pub fn execute_plan_noreplace(
     progress: Option<view ProgressTracker>,
     pnm_subtype: PnmSubtype,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    execute_plan_noreplace_with_durability(
+        plan,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        progress,
+        pnm_subtype,
+        .Standard,
+    )?
+}
+
+/// Execute one validated `ExecutionPlan` atomically without replacing any existing output,
+/// honoring `pnm_subtype` for Netpbm targets and explicit `DurabilityPolicy`.
+pub fn execute_plan_noreplace_with_durability(
+    plan: fastconv.domain.ValidatedPlan,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    pnm_subtype: PnmSubtype,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let scratch = CodecScratch.new()
-    execute_plan_with_options(
+    execute_plan_with_durability(
         plan,
         source_path,
         target_path,
@@ -185,6 +242,7 @@ pub fn execute_plan_noreplace(
         0u64,
         .NoReplace,
         pnm_subtype,
+        durability,
     )?
 }
 

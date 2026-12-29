@@ -4,6 +4,18 @@ namespace fastconv.domain
 pub const MAX_WORKERS: u32 = 256
 pub const MAX_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024
 
+/// Output durability policy for atomic file publication.
+///
+/// - `Standard`: exclusive `0o600` temp file + atomic `link_os`/`rename_os` + rollback
+///   without `fsync` or parent-directory sync (matches `ffmpeg` and Rust `fastconv`).
+/// - `Durable`: additionally calls `fsync` on the staged file before close and
+///   `sync_dir_os` on the parent directory after publication.
+@derive(Copy, Eq)
+pub enum DurabilityPolicy {
+    Standard,
+    Durable,
+}
+
 /// Closed error type for invalid domain invariants and forbidden execution plans.
 @derive(Copy, Eq)
 pub enum Error {

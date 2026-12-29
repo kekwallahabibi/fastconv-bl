@@ -526,22 +526,5 @@ pub fn admit_conversion_scratch(
 
 /// Zero-fill `buf` to exact length `target_len`, assuming caller already charged `PeakBudget`.
 pub fn resize_bytes_zero(mut buf: std.bytes.Bytes, target_len: u64) {
-    if buf.len() > target_len {
-        buf.truncate(target_len)
-        return
-    }
-    let missing = target_len - buf.len()
-    if missing == 0 {
-        return
-    }
-    buf.reserve(missing)
-    let remaining = missing
-    let zeros: [u8; 256] = [0u8; 256]
-    while (remaining >= 256) {
-        buf.push_bytes(zeros)
-        remaining -= 256
-    }
-    if remaining > 0 {
-        buf.push_bytes(zeros[0..remaining])
-    }
+    buf.resize(target_len, 0u8)
 }

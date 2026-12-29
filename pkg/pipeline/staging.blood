@@ -13,8 +13,11 @@ namespace fastconv.pipeline
 // partial writes at wider permissions. Virtual filesystems reporting `mode == 0`
 // are unaffected.
 //
-// Parent-dir sync / durability: `commit` calls `std.sys.Fs.sync(fd, .Data)`
-// before `close` and `std.sys.Fs.sync_dir_os(parent)` after `rename_os`.
+// Parent-dir sync / durability: default `DurabilityPolicy.Standard` uses exclusive
+// `0o600` temp file creation + atomic `link_os`/`rename_os` + rollback without
+// `fsync` or `sync_dir_os` (matching `ffmpeg` and Rust `fastconv`). Opt into
+// `DurabilityPolicy.Durable` (`--durable`) to call `std.sys.Fs.sync(fd, .Stable)`
+// before `close` and `std.sys.Fs.sync_dir_os(parent)` after publication.
 // Note: Blood 0.0.23's `std.sys.Fs` does not expose parent-dir-fd-relative
 // `renameat`/`unlinkat` without `std.os.Libc`; callers needing directory-swap
 // resistance across untrusted ancestors must provide an external directory-fd
@@ -25,7 +28,7 @@ namespace fastconv.pipeline
 
 priv const STAGING_MAX_ATTEMPTS: u64 = 64
 priv const STAGING_MODE_OWNER_ONLY: u32 = 0o600
-priv const IO_CHUNK_BYTES: u64 = 65536
+priv const IO_CHUNK_BYTES: u64 = 262144
 
 /// Split a path string into `(parent, leaf)` without slicing across UTF-8 boundaries.
 priv fn split_parent_leaf(path: str) -> (str, str) {
@@ -174,6 +177,7 @@ pub linear struct StagingTarget {
     priv bytes_written: u64
     priv poisoned: bool
     priv publish_policy: PublishPolicy
+    priv durability: fastconv.domain.DurabilityPolicy
 }
 
 /// Fail immediately if anything already stands at `target_path` (no symlink follow).
@@ -220,14 +224,15 @@ priv fn check_existing_target_mode(target_path: str) -> () needs { std.sys.Fs } 
     }
 }
 
-/// Reserve a unique staging file beside `target_path` with mode `0o600` and explicit `PublishPolicy`.
-/// When `ensure_parent_dir` is true, creates missing parent directories first
-/// (callers must complete input validation beforehand per `R-IO-04`).
-pub fn StagingTarget.reserve_with_policy(
+/// Reserve a unique staging file beside `target_path` with mode `0o600`, explicit `PublishPolicy`,
+/// and explicit `DurabilityPolicy`. When `ensure_parent_dir` is true, creates missing parent
+/// directories first (callers must complete input validation beforehand per `R-IO-04`).
+pub fn StagingTarget.reserve_with_options(
     target_path: str,
     tag: u64,
     ensure_parent_dir: bool,
     policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
 ) -> StagingTarget needs { std.sys.Fs } fails { Error } {
     let (parent, leaf) = validate_target_path(target_path)?
     if ensure_parent_dir && !parent.is_empty() && parent != "/" {
@@ -245,7 +250,7 @@ pub fn StagingTarget.reserve_with_policy(
         let serial = seed_nonce ^ std.sync.next_unique_id()
         let temp_name = format_temp_name(pid, serial, tag)
         let candidate = join_sibling(parent, temp_name)
-        let res = reserve_at_exact_path(parent, candidate, target_path, policy)
+        let res = reserve_at_exact_path(parent, candidate, target_path, policy, durability)
         match res {
             .Ok(st) => return st,
             .Err(.StagingExhausted { .. }) => {
@@ -258,7 +263,18 @@ pub fn StagingTarget.reserve_with_policy(
     fail .StagingExhausted { path: target_path.clone() }
 }
 
-/// Reserve a unique staging file beside `target_path` with mode `0o600` (`.Replace` policy).
+/// Reserve a unique staging file beside `target_path` with mode `0o600`, explicit `PublishPolicy`,
+/// and default `DurabilityPolicy.Standard`.
+pub fn StagingTarget.reserve_with_policy(
+    target_path: str,
+    tag: u64,
+    ensure_parent_dir: bool,
+    policy: PublishPolicy,
+) -> StagingTarget needs { std.sys.Fs } fails { Error } {
+    StagingTarget.reserve_with_options(target_path, tag, ensure_parent_dir, policy, .Standard)?
+}
+
+/// Reserve a unique staging file beside `target_path` with mode `0o600` (`.Replace`, `.Standard`).
 /// When `ensure_parent_dir` is true, creates missing parent directories first
 /// (callers must complete input validation beforehand per `R-IO-04`).
 pub fn StagingTarget.reserve(
@@ -266,7 +282,7 @@ pub fn StagingTarget.reserve(
     tag: u64,
     ensure_parent_dir: bool,
 ) -> StagingTarget needs { std.sys.Fs } fails { Error } {
-    StagingTarget.reserve_with_policy(target_path, tag, ensure_parent_dir, .Replace)?
+    StagingTarget.reserve_with_options(target_path, tag, ensure_parent_dir, .Replace, .Standard)?
 }
 
 /// Internal helper attempting exclusive `ReadWriteCreateNew` (`0o600`) at one exact temp path.
@@ -276,6 +292,7 @@ priv fn reserve_at_exact_path(
     temp_path: str,
     target_path: str,
     policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
 ) -> std.Result<StagingTarget, Error> needs { std.sys.Fs } {
     let temp_os = std.path.OsPath.from_str(temp_path)
     let open_res = try { std.sys.Fs.open_mode_os(temp_os, .ReadWriteCreateNew, STAGING_MODE_OWNER_ONLY)? }
@@ -288,6 +305,7 @@ priv fn reserve_at_exact_path(
             bytes_written: 0u64,
             poisoned: false,
             publish_policy: policy,
+            durability: durability,
         }),
         .Err(err) => {
             if err.kind == .Exists {
@@ -315,7 +333,7 @@ priv fn reserve_with_candidates(
     check_existing_target_mode(target_path)?
     for cand in candidates {
         let full = join_sibling(parent, cand)
-        match reserve_at_exact_path(parent, full, target_path, .Replace) {
+        match reserve_at_exact_path(parent, full, target_path, .Replace, .Standard) {
             .Ok(st) => return st,
             .Err(.StagingExhausted { .. }) => continue,
             .Err(err) => fail err,
@@ -339,7 +357,7 @@ pub fn StagingTarget.bytes_written(s: StagingTarget) -> u64 {
     s.bytes_written
 }
 
-/// Write all of `data` to the staging descriptor in bounded chunks (`<= 64 KiB`),
+/// Write all of `data` to the staging descriptor in bounded chunks (`<= 256 KiB`),
 /// polling `cancel` between chunks and interrupted retries.
 pub fn StagingTarget.write_all(
     mut s: StagingTarget,
@@ -390,7 +408,7 @@ pub fn StagingTarget.write_all(
     }
 }
 
-/// Append `data` into reusable `scratch`, flushing to disk whenever `scratch` fills past 64 KiB.
+/// Append `data` into reusable `scratch`, flushing to disk whenever `scratch` fills past 256 KiB.
 pub fn StagingTarget.write_buffered(
     mut s: StagingTarget,
     data: [u8],
@@ -448,11 +466,12 @@ pub fn StagingTarget.flush_buf(
     res?
 }
 
-/// Sync and close the staging descriptor (surfacing sync/close errors), atomically rename
-/// over `target_path`, and sync the parent directory. Cleans up `temp_os` if poisoned,
-/// sync/close fails, or rename fails.
+/// Close the staging descriptor (calling `fsync` first when `durability == .Durable`),
+/// atomically publish over `target_path`, and sync the parent directory when
+/// `durability == .Durable`. Cleans up `temp_os` if poisoned, sync/close fails,
+/// or publish fails.
 pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fails { Error } {
-    let StagingTarget { parent_path, temp_path, target_path, fd, bytes_written: _, poisoned, publish_policy } = s
+    let StagingTarget { parent_path, temp_path, target_path, fd, bytes_written: _, poisoned, publish_policy, durability } = s
     let temp_os = std.path.OsPath.from_str(temp_path)
     if poisoned {
         std.sys.Fs.close_quiet(move fd)
@@ -463,14 +482,16 @@ pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fa
             detail: "staging handle is poisoned by an earlier write error",
         }
     }
-    let sync_res = try { std.sys.Fs.sync(fd, .Stable)? }
-    match sync_res {
-        .Ok(_) => (),
-        .Err(err) => {
-            std.sys.Fs.close_quiet(move fd)
-            cleanup_temp_quiet(temp_os)
-            fail map_io_error(temp_path, err)
-        },
+    if durability == .Durable {
+        let sync_res = try { std.sys.Fs.sync(fd, .Stable)? }
+        match sync_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                cleanup_temp_quiet(temp_os)
+                fail map_io_error(temp_path, err)
+            },
+        }
     }
     let close_res = try { std.sys.Fs.close(move fd)? }
     match close_res {
@@ -505,40 +526,53 @@ pub fn StagingTarget.commit(move s: StagingTarget) -> () needs { std.sys.Fs } fa
                     fail map_io_error(target_path, err)
                 },
             }
-            let parent_os = std.path.OsPath.from_str(parent_path)
-            let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+            if durability == .Durable {
+                let parent_os = std.path.OsPath.from_str(parent_path)
+                let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+                if unlink_err is .Some(uerr) {
+                    let msg = std.sys.IoKind.message(uerr.kind)
+                    let detail = match dsync {
+                        .Ok(_) => "published target but failed removing staging hard link: $msg",
+                        .Err(derr) => "published target but failed removing staging hard link ($msg) and syncing parent dir (${std.sys.IoKind.message(derr.kind)})",
+                    }
+                    fail .PublishedUnsynced {
+                        path: target_path,
+                        kind: uerr.kind,
+                        detail: detail,
+                    }
+                }
+                match dsync {
+                    .Ok(_) => (),
+                    .Err(err) => fail .PublishedUnsynced {
+                        path: target_path,
+                        kind: err.kind,
+                        detail: std.sys.IoKind.message(err.kind),
+                    },
+                }
+                return
+            }
             if unlink_err is .Some(uerr) {
                 let msg = std.sys.IoKind.message(uerr.kind)
-                let detail = match dsync {
-                    .Ok(_) => "published target but failed removing staging hard link: $msg",
-                    .Err(derr) => "published target but failed removing staging hard link ($msg) and syncing parent dir (${std.sys.IoKind.message(derr.kind)})",
-                }
                 fail .PublishedUnsynced {
                     path: target_path,
                     kind: uerr.kind,
-                    detail: detail,
+                    detail: "published target but failed removing staging hard link: $msg",
                 }
-            }
-            match dsync {
-                .Ok(_) => (),
-                .Err(err) => fail .PublishedUnsynced {
-                    path: target_path,
-                    kind: err.kind,
-                    detail: std.sys.IoKind.message(err.kind),
-                },
             }
             return
         },
     }
-    let parent_os = std.path.OsPath.from_str(parent_path)
-    let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
-    match dsync {
-        .Ok(_) => (),
-        .Err(err) => fail .PublishedUnsynced {
-            path: target_path,
-            kind: err.kind,
-            detail: std.sys.IoKind.message(err.kind),
-        },
+    if durability == .Durable {
+        let parent_os = std.path.OsPath.from_str(parent_path)
+        let dsync = try { std.sys.Fs.sync_dir_os(parent_os)? }
+        match dsync {
+            .Ok(_) => (),
+            .Err(err) => fail .PublishedUnsynced {
+                path: target_path,
+                kind: err.kind,
+                detail: std.sys.IoKind.message(err.kind),
+            },
+        }
     }
 }
 
@@ -558,7 +592,7 @@ pub fn StagingTarget.commit_if(
 
 /// Close the staging descriptor and remove the invocation-owned temp file.
 pub fn StagingTarget.abort(move s: StagingTarget) needs { std.sys.Fs } {
-    let StagingTarget { parent_path: _, temp_path, target_path: _, fd, bytes_written: _, poisoned: _ } = s
+    let StagingTarget { parent_path: _, temp_path, target_path: _, fd, bytes_written: _, poisoned: _, publish_policy: _, durability: _ } = s
     std.sys.Fs.close_quiet(move fd)
     cleanup_temp_quiet(std.path.OsPath.from_str(temp_path))
 }
@@ -583,6 +617,13 @@ pub fn read_file_bounded(
     }
     if !(st.kind is .File) {
         fail .InvalidInput { reason: "source '$path' is not a regular file" }
+    }
+    // Pre-reserve exact capacity bounded by `max_bytes` (and `MAX_SIGNED_LEN`) to eliminate
+    // repeated doubling reallocations and memcpys during bounded reads (`R-MEM-02`).
+    let bounded_len = if st.len < max_bytes { st.len } else { max_bytes }
+    let reserve_len = if bounded_len < MAX_SIGNED_LEN { bounded_len } else { MAX_SIGNED_LEN }
+    if reserve_len > out.cap() {
+        out = std.bytes.Bytes.with_capacity(reserve_len)
     }
     let total: u64 = 0
     loop {
@@ -611,7 +652,71 @@ pub fn read_file_bounded(
             }
         }
         let rem = max_bytes - total
-        let step = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
+        // Bound each read to the remaining initial stat length so the tail chunk
+        // fits inside `out.cap()` without triggering unnecessary growth before EOF.
+        let st_rem = if total < st.len { st.len - total } else { 0u64 }
+        let want = if st_rem > 0 && st_rem < rem { st_rem } else { rem }
+        let step = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+        let spare = if out.cap() > total { out.cap() - total } else { 0u64 }
+        // Probe 1 byte at the initial stat length so `read_at` does not double an
+        // exact-sized buffer past `max_bytes` on a stable file at EOF.
+        if total == st.len && st.len > 0 && step > spare {
+            let probe = std.bytes.Bytes.with_capacity(1u64)
+            let p_res = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? }
+            match p_res {
+                .Ok(got) => {
+                    if got == 0 {
+                        return total
+                    }
+                    let cap_ceiling = if max_bytes < MAX_SIGNED_LEN { max_bytes } else { MAX_SIGNED_LEN }
+                    let need = total + got
+                    let min_target = if need < cap_ceiling { need } else { cap_ceiling }
+                    let chunk_target = if cap_ceiling >= IO_CHUNK_BYTES && out.cap() <= cap_ceiling - IO_CHUNK_BYTES {
+                        out.cap() + IO_CHUNK_BYTES
+                    } else {
+                        cap_ceiling
+                    }
+                    let target_cap = if out.cap() < cap_ceiling / 2 {
+                        let dbl = out.cap() * 2
+                        let best = if dbl > chunk_target { dbl } else { chunk_target }
+                        if best > min_target { best } else { min_target }
+                    } else {
+                        cap_ceiling
+                    }
+                    if target_cap > out.cap() {
+                        let next = std.bytes.Bytes.with_capacity(target_cap)
+                        next.push_bytes(out.view_of())
+                        out = next
+                    }
+                    out.push_bytes(probe.view_of()[0..got])
+                    total += got
+                    continue
+                },
+                .Err(err) => {
+                    if std.sys.IoKind.is_interrupted(err.kind) {
+                        continue
+                    }
+                    fail map_io_error(path, err)
+                },
+            }
+        }
+        if step > spare {
+            // Cap buffer growth explicitly so `read_at` never doubles past `max_bytes`.
+            let cap_ceiling = if max_bytes < MAX_SIGNED_LEN { max_bytes } else { MAX_SIGNED_LEN }
+            let need = total + step
+            let min_target = if need < cap_ceiling { need } else { cap_ceiling }
+            let target_cap = if out.cap() < cap_ceiling / 2 {
+                let dbl = out.cap() * 2
+                if dbl > min_target { dbl } else { min_target }
+            } else {
+                cap_ceiling
+            }
+            if target_cap > out.cap() {
+                let next = std.bytes.Bytes.with_capacity(target_cap)
+                next.push_bytes(out.view_of())
+                out = next
+            }
+        }
         let read_res = try { std.sys.Fs.read_at(fd, total, step, mut out)? }
         match read_res {
             .Ok(got) => {

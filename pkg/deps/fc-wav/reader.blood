@@ -106,6 +106,45 @@ pub fn WavReader.next_i8(mut r: WavReader) -> Option<i8> fails { Error } {
     }
 }
 
+/// Read up to `dst.len()` 16-bit signed integer PCM samples into `dst` in one
+/// hoisted-check loop, returning the number of samples read (`0` at EOF).
+///
+/// Format, bounds, and alignment checks run once per chunk (typically
+/// `WAV_CHUNK_SAMPLES = 65536`). Fails without advancing the cursor if the
+/// stream is not 16-bit integer PCM or ends with a truncated odd byte.
+pub fn WavReader.read_i16_chunk(mut r: WavReader, mut dst: [i16]) -> u64 fails { Error } {
+    if r.info.spec.sample_format != .Int {
+        fail .InvalidSampleFormat
+    }
+    if r.info.spec.bits_per_sample != 16 || r.info.bytes_per_sample != 2 {
+        if r.info.bytes_per_sample > 2 {
+            fail .TooWide
+        }
+        fail .UnsupportedBits(r.info.spec.bits_per_sample)
+    }
+    if dst.len() == 0 || r.remaining == 0 {
+        return 0u64
+    }
+    if r.remaining == 1 {
+        fail .UnexpectedEof
+    }
+    let avail_samples = r.remaining / 2u64
+    let count = if dst.len() < avail_samples { dst.len() } else { avail_samples }
+    let byte_count = count * 2u64
+    if byte_count > r.bytes.len() - r.pos {
+        fail .UnexpectedEof
+    }
+    let src = r.bytes[r.pos..(r.pos + byte_count)]
+    let i: u64 = 0
+    while (i < count) {
+        dst[i] = std.bytes.load_u16_le(src, i * 2u64).to_i16()
+        i += 1
+    }
+    r.pos += byte_count
+    r.remaining -= byte_count
+    count
+}
+
 /// Read the next sample as `i16` (8-bit or 16-bit PCM), or `.None` at EOF.
 pub fn WavReader.next_i16(mut r: WavReader) -> Option<i16> fails { Error } {
     match peek_sample_slice(r)? {

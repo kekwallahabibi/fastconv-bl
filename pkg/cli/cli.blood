@@ -31,6 +31,7 @@ pub struct ConvertArgs {
     pub lossless: bool
     pub threads: Option<u32>
     pub backend: fastconv.domain.BackendChoice
+    pub durability: fastconv.domain.DurabilityPolicy
 }
 
 priv enum ConvertParse {
@@ -61,7 +62,7 @@ pub fn probe_help() -> str {
 
 /// Dedicated help text for `fastconv-bl convert`.
 pub fn convert_help() -> str {
-    "Usage:\n  fastconv-bl convert <input> <output> [options]\n\nConvert between supported Phase 1 image formats or normalize WAV audio.\n\nOptions:\n  --to <fmt>            Override target format (otherwise inferred from output basename)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (defaults to host / BLOOD_THREADS)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  -h, --help            Show this help message\n\nOverwrite policy:\n  Refuses to overwrite an existing output file, symlink, or hardlink.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
+    "Usage:\n  fastconv-bl convert <input> <output> [options]\n\nConvert between supported Phase 1 image formats or normalize WAV audio.\n\nOptions:\n  --to <fmt>            Override target format (otherwise inferred from output basename)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (defaults to host / BLOOD_THREADS)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  --durable             Call fsync + parent-dir sync before completing publication\n  -h, --help            Show this help message\n\nOverwrite policy:\n  Refuses to overwrite an existing output file, symlink, or hardlink.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
 }
 
 /// Lowercase ASCII characters in `s` without affecting non-ASCII bytes.
@@ -171,9 +172,9 @@ pub fn parse_phase1_target_format(raw: str) -> TargetFormat fails { Error } {
         "webp" | "tif" | "tiff" | "jxl" | "avif" | "gif" | "heic" | "heif" | "heics" | "heifs" | "apng" |
         "flac" | "opus" | "ogg" | "mp3" | "aac" | "m4a" | "alac" | "aiff" |
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "ts" =>
-            fail cli_err("format '$norm' is not supported in Phase 1 (supported: png, jpg, bmp, qoi, pnm, ico, wav)"),
+            fail cli_err("format '$norm' is not supported in Phase 1 (supported: png, jpg, bmp, qoi, pbm, pgm, ppm, pam, ico, wav)"),
         _ =>
-            fail cli_err("unknown format '$norm' (supported: png, jpg, bmp, qoi, pnm, ico, wav)"),
+            fail cli_err("unknown format '$norm' (supported: png, jpg, bmp, qoi, pbm, pgm, ppm, pam, ico, wav)"),
     }
 }
 
@@ -240,6 +241,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     let lossless = false
     let threads: Option<u32> = .None
     let backend_opt: Option<fastconv.domain.BackendChoice> = .None
+    let durable = false
     let end_of_flags = false
 
     let i: u64 = 0
@@ -309,6 +311,15 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
                     let v = take_flag_value(args, mut i, "--backend", inline_val)?
                     backend_opt = .Some(parse_backend(v)?)
                 },
+                "--durable" => {
+                    if inline_val.is_some() {
+                        fail cli_err("--durable does not take a value")
+                    }
+                    if durable {
+                        fail cli_err("duplicate flag --durable")
+                    }
+                    durable = true
+                },
                 _ => fail cli_err("unknown option '$flag'"),
             }
         } else {
@@ -346,6 +357,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
         .Auto
     }
     let backend = backend_opt ?? .Auto
+    let durability: fastconv.domain.DurabilityPolicy = if durable { .Durable } else { .Standard }
     .Args(ConvertArgs {
         input: input,
         output: output,
@@ -355,6 +367,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
         lossless: lossless,
         threads: threads,
         backend: backend,
+        durability: durability,
     })
 }
 

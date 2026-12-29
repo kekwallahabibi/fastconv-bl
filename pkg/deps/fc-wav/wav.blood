@@ -4,6 +4,10 @@ namespace fc.wav
 /// cannot request an unbounded allocation.
 pub const MAX_I16_BUFFER: u64 = 2_097_152
 
+/// Default sample chunk size (65,536 samples = 128 KiB for 16-bit PCM) for
+/// hoisted-check chunked `i16` reads and writes.
+pub const WAV_CHUNK_SAMPLES: u64 = 65536
+
 /// Maximum number of override table entries accepted in an RF64 `ds64` chunk.
 pub const MAX_DS64_ENTRIES: u64 = 1024
 
