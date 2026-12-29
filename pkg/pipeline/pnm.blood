@@ -475,18 +475,6 @@ pub fn decode_pnm_into(
     FrameMeta { width: hdr.width, height: hdr.height, format: format }
 }
 
-/// Requested Netpbm/PAM output subtype.
-/// - `Auto`: pick `P5` (`Gray8`), `P6` (`Rgb8`), or `P7` (`GrayAlpha8`/`Rgba8`).
-/// - `Pbm`/`Pgm`/`Ppm`/`Pam`: require the exact subtype (fail explicitly if pixel format mismatches).
-@derive(Copy, Eq)
-pub enum PnmSubtype {
-    Auto,
-    Pbm,
-    Pgm,
-    Ppm,
-    Pam,
-}
-
 /// Encode an 8-bit frame into canonical binary Netpbm/PAM inside reusable `out`:
 /// `Gray8` -> `P5`, `Rgb8` -> `P6`, `GrayAlpha8` -> `P7 GRAYSCALE_ALPHA`, `Rgba8` -> `P7 RGB_ALPHA`.
 pub fn encode_pnm_into(
@@ -505,7 +493,7 @@ pub fn encode_pnm_subtype_into(
     path: str,
     pixels: [u8],
     meta: FrameMeta,
-    subtype: PnmSubtype,
+    subtype: fastconv.domain.PnmSubtype,
     mut out: std.bytes.Bytes,
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,

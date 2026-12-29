@@ -1307,3 +1307,87 @@ test "coderabbit round-1 regressions: host ids, dot target, jpeg/bmp/pam/cur/rf6
     for _ in 0u64..data_bytes { rf_huge.push_byte(0u8) }
     assert (try { probe_wav_bytes(rf_huge.view_of(), "huge_junk.wav")? }) is .Err(.ScanBudgetExceeded { .. })
 }
+
+test "prepare_image_batch enforces R-IO-04, skips dotfiles/subdirs, rejects collisions/aliases/links" {
+    let tiny_png = make_png_bytes(4u32, 4u32, 8u8, 2u8, false, true)
+    let tiny_bmp = make_bmp_bytes(4i32, 4i32, 24u16, 0u32, 0u32, 0u64, [0u32, 0u32, 0u32, 0u32], false, 48u64)
+
+    provide { std.sys.MemFs } {
+        // 1. Valid dir skips dotfiles and subdirectories, never creates missing dst_dir.
+        std.sys.Fs.make_dir_all("/b/in/subdir")?
+        std.sys.Fs.write("/b/in/.hidden.png", tiny_png)?
+        std.sys.Fs.write("/b/in/b.png", tiny_png)?
+        std.sys.Fs.write("/b/in/a.png", tiny_png)?
+        std.sys.Fs.write("/b/in/subdir/nested.png", tiny_png)?
+        let batch = prepare_image_batch("/b/in", "/b/out_missing", .Jpeg, .Auto, false)?
+        assert !batch.dst_dir_exists
+        assert batch.items.len() == 2
+        assert batch.items[0].source_path == "/b/in/a.png"
+        assert batch.items[0].target_path == "/b/out_missing/a.jpg"
+        assert batch.items[1].source_path == "/b/in/b.png"
+        assert batch.items[1].target_path == "/b/out_missing/b.jpg"
+        assert !std.sys.Fs.exists("/b/out_missing")?
+
+        // 2. Empty directory (only dotfiles/subdirs) fails without creating dst_dir.
+        std.sys.Fs.make_dir_all("/b/empty/sub")?
+        std.sys.Fs.write("/b/empty/.dot.png", tiny_png)?
+        assert (try { prepare_image_batch("/b/empty", "/b/empty_out", .Jpeg, .Auto, false)? }) is .Err(.InvalidPath { .. })
+        assert !std.sys.Fs.exists("/b/empty_out")?
+
+        // 3. Existing non-directory dst_dir fails NotADirectory.
+        std.sys.Fs.write("/b/not_a_dir", std.bytes.of_str("x"))?
+        assert (try { prepare_image_batch("/b/in", "/b/not_a_dir", .Jpeg, .Auto, false)? }) is .Err(.NotADirectory { .. })
+
+        // 4. Symlink entry in src_dir fails SymlinkRejected without creating dst_dir.
+        std.sys.Fs.make_dir_all("/b/sym_in")?
+        std.sys.Fs.write("/b/sym_in/real.png", tiny_png)?
+        std.sys.Fs.symlink("/b/sym_in/real.png", "/b/sym_in/link.png")?
+        assert (try { prepare_image_batch("/b/sym_in", "/b/sym_out", .Jpeg, .Auto, false)? }) is .Err(.SymlinkRejected { .. })
+        assert !std.sys.Fs.exists("/b/sym_out")?
+
+        // 5. Duplicate canonical target (a.png + a.bmp -> a.jpg) rejected before creating dst_dir.
+        std.sys.Fs.make_dir_all("/b/dup_in")?
+        std.sys.Fs.write("/b/dup_in/a.png", tiny_png)?
+        std.sys.Fs.write("/b/dup_in/a.bmp", tiny_bmp)?
+        assert (try { prepare_image_batch("/b/dup_in", "/b/dup_out", .Jpeg, .Auto, false)? }) is .Err(.InvalidDomain { err: .DuplicateBatchTarget })
+        assert !std.sys.Fs.exists("/b/dup_out")?
+
+        // 6. Source/target alias (in-place same extension) fails before TargetExists.
+        assert (try { prepare_image_batch("/b/in", "/b/in", .Png, .Auto, false)? }) is .Err(.InvalidDomain { err: .BatchSourceTargetAlias })
+
+        // 7. Existing target fails TargetExists when !allow_overwrite, succeeds when allow_overwrite.
+        std.sys.Fs.make_dir_all("/b/exist_out")?
+        std.sys.Fs.write("/b/exist_out/a.jpg", std.bytes.of_str("existing"))?
+        assert (try { prepare_image_batch("/b/in", "/b/exist_out", .Jpeg, .Auto, false)? }) is .Err(.TargetExists { .. })
+        let ov_batch = prepare_image_batch("/b/in", "/b/exist_out", .Jpeg, .Auto, true)?
+        assert ov_batch.dst_dir_exists
+        assert ov_batch.items.len() == 2
+
+        // 8. Explicit PNM subtype sets canonical target extension.
+        let ppm_batch = prepare_image_batch("/b/in", "/b/ppm_out", .Pnm, .Ppm, false)?
+        assert ppm_batch.items[0].target_path == "/b/ppm_out/a.ppm"
+        assert !std.sys.Fs.exists("/b/ppm_out")?
+    }
+
+    // 9. Hardlink rejection via MemFs link_os (no .Process cap needed) + HT physical_cores accuracy.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/b/hl_in")?
+        std.sys.Fs.write("/b/hl_in/one.png", tiny_png)?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("/b/hl_in/one.png"),
+            std.path.OsPath.from_str("/b/hl_in/hard.png"),
+        )?
+        assert (try { prepare_image_batch("/b/hl_in", "/b/hl_out", .Jpeg, .Auto, false)? }) is .Err(.HardlinkRejected { .. })
+        assert !std.sys.Fs.exists("/b/hl_out")?
+    }
+
+    // 10. Multi-core HT /proc/cpuinfo reports accurate physical_cores (4) and logical_cpus (8).
+    let ht_cpu = std.bytes.Bytes.new()
+    for t in 0u64..8 {
+        let core = t % 4
+        ht_cpu.push_str("processor\t: $t\nmodel name\t: Test HT CPU\nphysical id\t: 0\ncore id\t\t: $core\ncpu cores\t: 4\n\n")
+    }
+    let parsed_ht = parse_cpuinfo(std.text.from_utf8(std.bytes.Bytes.into_vec(move ht_cpu))?)?
+    assert parsed_ht.logical_cpus == 8u32
+    assert parsed_ht.physical_cores == .Some(4u32)
+}

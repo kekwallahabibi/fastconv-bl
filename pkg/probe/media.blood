@@ -2294,3 +2294,242 @@ pub fn probe_media(path: str) -> ProbedMedia needs { std.sys.Fs } fails { Error 
     input.close()
     res?
 }
+
+/// One validated source/target image item produced by `prepare_image_batch`.
+pub struct BatchImageItem {
+    pub source_path: str
+    pub target_path: str
+    pub canonical_source: str
+    pub canonical_target: str
+    pub source_media: ProbedImage
+}
+
+/// Validated directory batch ready for domain plan construction and execution.
+/// `prepare_image_batch` never creates `dst_dir` (`R-IO-04`).
+pub struct PreparedImageBatch {
+    pub src_dir: str
+    pub dst_dir: str
+    pub dst_dir_exists: bool
+    pub items: Vec<BatchImageItem>
+}
+
+priv struct IndexedFileId {
+    priv id: std.sys.FileId
+    priv path: str
+}
+
+priv fn compare_u64_ord(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_file_id(a: std.sys.FileId, b: std.sys.FileId) -> std.Ordering {
+    let d = compare_u64_ord(a.dev, b.dev)
+    if d != .Equal {
+        return d
+    }
+    let l = compare_u64_ord(a.low, b.low)
+    if l != .Equal {
+        return l
+    }
+    compare_u64_ord(a.high, b.high)
+}
+
+priv fn validate_entry_name(dir: str, name: str) -> () fails { Error } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail .InvalidPath { path: dir.clone(), reason: "unsafe directory entry name '$name'" }
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == '/' {
+            fail .InvalidPath { path: dir.clone(), reason: "unsafe directory entry name '$name'" }
+        }
+    }
+}
+
+priv fn extract_output_stem(dir: str, name: str) -> str fails { Error } {
+    let n = name.len()
+    let dot = n
+    let found = false
+    while (dot > 0) {
+        dot -= 1
+        if name.byte(dot) == '.' {
+            found = true
+            break
+        }
+    }
+    let stem = if found && dot > 0 && dot + 1 < n {
+        name[0..dot].clone()
+    } else {
+        name.clone()
+    }
+    if stem.is_empty() || stem == "." || stem == ".." {
+        fail .InvalidPath { path: dir.clone(), reason: "cannot derive safe output name from '$name'" }
+    }
+    stem
+}
+
+/// Inspect and validate a directory image batch WITHOUT creating `dst_dir` (`R-IO-04`).
+///
+/// - Skips dotfiles (entries starting with `.`) and subdirectories.
+/// - Rejects non-UTF-8 or unsafe entries, symlinks, hardlinks (`nlink > 1`),
+///   non-regular files, an existing non-directory `dst_dir`, and empty source dirs.
+/// - Validates every source image header via a single `ReadNonBlockNoFollow` descriptor.
+/// - Rejects canonical-path and `(dev, inode, inode_hi)` source/target aliases,
+///   duplicate target collisions (e.g. `a.png` + `a.bmp` -> `a.jpg`), and existing
+///   targets when `!allow_overwrite`.
+pub fn prepare_image_batch(
+    src_dir: str,
+    dst_dir: str,
+    target_fmt: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    allow_overwrite: bool,
+) -> PreparedImageBatch needs { std.sys.Fs } fails { Error } {
+    let _src_vp = validate_existing_directory(src_dir)?
+    validate_non_empty_no_nul(dst_dir)?
+    let dst_lstat = try { std.sys.Fs.lstat(dst_dir)? }
+    let dst_dir_exists = match dst_lstat {
+        .Ok(st) => match st.kind {
+            .Symlink => fail .SymlinkRejected { path: dst_dir.clone() },
+            .File | .Other => fail .NotADirectory { path: dst_dir.clone(), kind: st.kind },
+            .Dir => true,
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail map_io_error(dst_dir, err)
+            }
+            false
+        },
+    }
+    let dst_canonical_dir = canonical_or_parent(dst_dir)?
+
+    let listing = std.sys.Fs.list_lossless(src_dir) catch {
+        err => fail map_io_error(src_dir, err),
+    }
+    if listing.invalid.len() > 0 {
+        fail .InvalidPath {
+            path: src_dir.clone(),
+            reason: "source directory contains non-UTF-8 entry name",
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity(listing.entries.len())
+    for entry in listing.entries {
+        validate_entry_name(src_dir, entry.name)?
+        if entry.name.starts_with(".") {
+            continue
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+
+    let out_ext = fastconv.domain.image_output_extension(target_fmt, pnm_subtype)
+    let items: Vec<BatchImageItem> = []
+    let pairs: Vec<fastconv.domain.BatchPathPair> = []
+    let src_ids: Vec<IndexedFileId> = []
+    let dst_ids: Vec<IndexedFileId> = []
+    let existing_targets: Vec<str> = []
+
+    for name in names {
+        let src_path = std.path.join(src_dir, name)
+        let st = std.sys.Fs.lstat(src_path) catch {
+            err => fail map_io_error(src_path, err),
+        }
+        match st.kind {
+            .Dir => continue,
+            .Symlink => fail .SymlinkRejected { path: src_path },
+            .Other => fail .NotAFile { path: src_path, kind: .Other },
+            .File => {
+                if st.nlink > 1 {
+                    fail .HardlinkRejected { path: src_path, nlink: st.nlink }
+                }
+            },
+        }
+        let stem = extract_output_stem(src_dir, name)?
+        let target_name = "$stem.$out_ext"
+        let target_path = std.path.join(dst_dir, target_name)
+
+        let dst_canonical = if dst_dir_exists {
+            // Check alias, symlink, hardlink, and directory rules before TargetExists.
+            let dst_vp = validate_output_target(target_path, true)?
+            if dst_vp.file_id() is .Some(did) {
+                dst_ids.push(IndexedFileId { id: did, path: target_path.clone() })
+            }
+            if dst_vp.metadata.is_some() {
+                existing_targets.push(target_path.clone())
+            }
+            "${dst_vp.canonical()}"
+        } else {
+            std.path.join(dst_canonical_dir, target_name)
+        }
+
+        let input = open_source(src_path)?
+        let src_canonical = "${input.canonical()}"
+        let src_id_opt = input.stat().file_id()
+        let img_res = try { probe_image_fd(input)? }
+        input.close()
+        let img = img_res?
+
+        if src_id_opt is .Some(sid) {
+            src_ids.push(IndexedFileId { id: sid, path: src_path.clone() })
+        }
+        pairs.push(fastconv.domain.BatchPathPair {
+            canonical_source: src_canonical.clone(),
+            canonical_target: dst_canonical.clone(),
+        })
+        items.push(BatchImageItem {
+            source_path: src_path,
+            target_path: target_path,
+            canonical_source: src_canonical,
+            canonical_target: dst_canonical,
+            source_media: img,
+        })
+    }
+
+    if items.is_empty() {
+        fail .InvalidPath {
+            path: src_dir.clone(),
+            reason: "source directory contains no image files",
+        }
+    }
+
+    fastconv.domain.validate_batch_plan(pairs.view_of()) catch {
+        dom_err => fail .InvalidDomain { err: dom_err },
+    }
+
+    // Check `(dev, inode, inode_hi)` collisions across all sources and existing targets
+    // in O(N log N) time (catches bind-mount aliases where canonical paths differ).
+    src_ids.sort_by(|a, b| compare_file_id(a.id, b.id))
+    dst_ids.sort_by(|a, b| compare_file_id(a.id, b.id))
+    let di: u64 = 1
+    while (di < dst_ids.len()) {
+        if dst_ids[di].id == dst_ids[di - 1].id {
+            fail .InvalidDomain { err: .DuplicateBatchTarget }
+        }
+        di += 1
+    }
+    let si: u64 = 0
+    let ti: u64 = 0
+    while (si < src_ids.len() && ti < dst_ids.len()) {
+        let ord = compare_file_id(src_ids[si].id, dst_ids[ti].id)
+        if ord == .Equal {
+            fail .InputOutputAlias {
+                source: src_ids[si].path.clone(),
+                target: dst_ids[ti].path.clone(),
+            }
+        } else if ord == .Less {
+            si += 1
+        } else {
+            ti += 1
+        }
+    }
+
+    if !allow_overwrite && existing_targets.len() > 0 {
+        fail .TargetExists { path: existing_targets[0].clone() }
+    }
+
+    PreparedImageBatch {
+        src_dir: src_dir.clone(),
+        dst_dir: dst_dir.clone(),
+        dst_dir_exists: dst_dir_exists,
+        items: items,
+    }
+}

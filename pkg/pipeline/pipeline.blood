@@ -43,7 +43,7 @@ pub fn execute_plan_with_options(
     mut scratch: CodecScratch,
     staging_tag: u64,
     publish_policy: PublishPolicy,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     execute_plan_with_durability(
         plan,
@@ -72,7 +72,7 @@ pub fn execute_plan_with_durability(
     mut scratch: CodecScratch,
     staging_tag: u64,
     publish_policy: PublishPolicy,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
@@ -204,7 +204,7 @@ pub fn execute_plan_noreplace(
     budget: fastconv.domain.ResourceBudget,
     cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     execute_plan_noreplace_with_durability(
         plan,
@@ -227,7 +227,7 @@ pub fn execute_plan_noreplace_with_durability(
     budget: fastconv.domain.ResourceBudget,
     cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let scratch = CodecScratch.new()
@@ -246,14 +246,17 @@ pub fn execute_plan_noreplace_with_durability(
     )?
 }
 
-/// One validated job submitted to `execute_batch`.
+/// One validated job submitted to `execute_batch` / `execute_batch_with_policy`.
 pub struct BatchJob {
     pub source_path: str
     pub target_path: str
     pub plan: fastconv.domain.ValidatedPlan
+    pub pnm_subtype: fastconv.domain.PnmSubtype
+    pub publish_policy: PublishPolicy
+    pub durability: fastconv.domain.DurabilityPolicy
 }
 
-/// Per-job outcome returned in input order by `execute_batch`.
+/// Per-job outcome returned in input order by batch runners.
 @derive(Eq)
 pub enum BatchOutcome {
     Pending,
@@ -270,15 +273,39 @@ pub struct BatchSummary {
     pub effective_workers: u32
 }
 
+/// Return the first non-cancellation failure in input order (falling back to `.Cancelled`),
+/// preserving root-cause error precedence (`R-CORE-02`).
+pub fn BatchSummary.first_failure(s: BatchSummary) -> Option<Error> {
+    let saw_cancel = false
+    for item in s.outcomes {
+        if item is .Failed { err } {
+            if err != .Cancelled {
+                return .Some(err.clone())
+            }
+            saw_cancel = true
+        }
+    }
+    if saw_cancel {
+        .Some(.Cancelled)
+    } else {
+        .None
+    }
+}
+
+priv struct IndexedBatchOutcome {
+    priv job_idx: u64
+    priv outcome: BatchOutcome
+}
+
 /// Derive a per-worker memory budget so concurrent workers share `budget.max_memory_bytes()`.
+///
+/// Always forces inner `max_workers = 1` (`R-MEM-06`) even when `workers <= 1`, preventing
+/// nested oversubscription when inner codecs add parallel strip processing.
 pub fn per_worker_budget(
     budget: fastconv.domain.ResourceBudget,
     workers: u32,
 ) -> fastconv.domain.ResourceBudget fails { fastconv.domain.Error } {
-    if workers <= 1 {
-        return budget
-    }
-    let w = workers.to_u64()
+    let w: u64 = if workers <= 1 { 1u64 } else { workers.to_u64() }
     let max_mem = budget.max_memory_bytes() / w
     let clamped_mem = if max_mem == 0 { 1u64 } else { max_mem }
     let stream_cap = budget.streaming_video_cap_bytes() / w
@@ -292,16 +319,28 @@ pub fn per_worker_budget(
     fastconv.domain.ResourceBudget.from_limits(clamped_mem, clamped_stream, 1u32)?
 }
 
-/// Execute a batch of validated jobs using `std.tasks.par_for_chunks_mut`.
-///
-/// Splits jobs into at most `budget.max_workers()` contiguous chunks so
-/// `par_for_chunks_mut` never spawns more workers than `budget.max_workers()`,
-/// reusing one `CodecScratch` per worker chunk across all jobs in that chunk.
-/// Reports strictly monotonic pre-commit progress (`< 100%`) and publishes the
-/// terminal event only after all chunks finish.
+/// Execute a batch of validated jobs with `BatchErrorPolicy.ContinueOnError`.
 pub fn execute_batch(
     jobs: [BatchJob],
     budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+) -> BatchSummary needs { std.sys.Fs, std.tasks.Tasks } {
+    execute_batch_with_policy(jobs, budget, .ContinueOnError, cancel, progress)
+}
+
+/// Execute a batch of validated jobs using dynamic work-stealing workers.
+///
+/// Spawns `eff_w = min(budget.max_workers(), Tasks.width(), jobs.len())` workers via
+/// `std.tasks.run_workers`, claiming job indices dynamically from a `@align(128)`
+/// `CachePadded<Atomic<u64>>` counter (`R-CORE-02`). Forces inner `max_workers = 1`
+/// per worker (`R-MEM-06`), retains `pixels` up to 32 MiB while keeping other scratch
+/// buffers capped at 16 MiB, and honors `BatchErrorPolicy` (`FailFast` cancels
+/// remaining siblings on the first non-cancellation failure).
+pub fn execute_batch_with_policy(
+    jobs: [BatchJob],
+    budget: fastconv.domain.ResourceBudget,
+    error_policy: fastconv.domain.BatchErrorPolicy,
     cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
 ) -> BatchSummary needs { std.sys.Fs, std.tasks.Tasks } {
@@ -325,19 +364,7 @@ pub fn execute_batch(
     let desired_w: u64 = if max_w.to_u64() < n { max_w.to_u64() } else { n }
     let capped_w_u64: u64 = if avail_w < desired_w { avail_w } else { desired_w }
     let capped_w: u64 = if capped_w_u64 == 0 { 1u64 } else { capped_w_u64 }
-    let chunk_len = if capped_w == 1 || n == 1 {
-        n
-    } else {
-        match checked_div_ceil_u64(n, capped_w) {
-            .Some(v) => if v == 0 { 1u64 } else { v },
-            .None => n,
-        }
-    }
-    let actual_chunks_u64 = match checked_div_ceil_u64(n, chunk_len) {
-        .Some(v) => if v == 0 { 1u64 } else { v },
-        .None => 1u64,
-    }
-    let eff_w: u32 = actual_chunks_u64.to_u32()
+    let eff_w: u32 = capped_w.to_u32()
     let worker_budget = per_worker_budget(budget, eff_w) catch {
         dom_err => {
             let i: u64 = 0
@@ -357,78 +384,120 @@ pub fn execute_batch(
             }
         },
     }
-    let completed = std.sync.Atomic.new(0u64)
+
+    let next_idx = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let completed = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let failed_flag = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let fail_cancel = std.tasks.CancelSource.new()
+    defer { fail_cancel.close() }
+    let worker_cancel: Option<std.tasks.CancelToken> =
+        if error_policy == .FailFast && cancel.is_none() {
+            .Some(fail_cancel.token())
+        } else {
+            cancel
+        }
+
     let per_buf_budget = worker_budget.max_memory_bytes() / 5u64
-    let retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
+    let other_retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
         DEFAULT_SCRATCH_RETAIN_BYTES
     } else {
         per_buf_budget
     }
+    let pixels_retain_cap = if DEFAULT_PIXELS_RETAIN_BYTES < per_buf_budget {
+        DEFAULT_PIXELS_RETAIN_BYTES
+    } else {
+        per_buf_budget
+    }
 
-    if eff_w == 1 || n == 1 {
+    let worker_results = std.tasks.run_workers(capped_w, |_worker_idx| {
         let scratch = CodecScratch.new()
-        let i: u64 = 0
-        while (i < n) {
-            let job = jobs[i]
+        let local: Vec<IndexedBatchOutcome> = []
+        loop {
+            if cancel is .Some(tok) {
+                if tok.is_cancelled() {
+                    break
+                }
+            }
+            if error_policy == .FailFast && failed_flag.value.load(std.sync.Ordering.Acquire) != 0 {
+                break
+            }
+            let job_idx = next_idx.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if job_idx >= n {
+                break
+            }
+            if cancel is .Some(tok) {
+                if tok.is_cancelled() {
+                    local.push(IndexedBatchOutcome {
+                        job_idx: job_idx,
+                        outcome: .Failed { err: .Cancelled },
+                    })
+                    break
+                }
+            }
+            if error_policy == .FailFast && failed_flag.value.load(std.sync.Ordering.Acquire) != 0 {
+                local.push(IndexedBatchOutcome {
+                    job_idx: job_idx,
+                    outcome: .Failed { err: .Cancelled },
+                })
+                break
+            }
+            let job = jobs[job_idx]
             let res = try {
-                execute_plan_with_scratch(
+                execute_plan_with_durability(
                     job.plan,
                     job.source_path,
                     job.target_path,
                     worker_budget,
-                    cancel,
+                    worker_cancel,
                     .None,
                     mut scratch,
-                    i,
+                    job_idx,
+                    job.publish_policy,
+                    job.pnm_subtype,
+                    job.durability,
                 )?
             }
             match res {
-                .Ok(bytes) => outcomes[i] = .Succeeded { bytes_written: bytes },
-                .Err(err) => outcomes[i] = .Failed { err: err },
+                .Ok(bytes) => {
+                    local.push(IndexedBatchOutcome {
+                        job_idx: job_idx,
+                        outcome: .Succeeded { bytes_written: bytes },
+                    })
+                },
+                .Err(err) => {
+                    if error_policy == .FailFast && err != .Cancelled {
+                        failed_flag.value.store(1u64, std.sync.Ordering.Release)
+                        fail_cancel.cancel()
+                    }
+                    local.push(IndexedBatchOutcome {
+                        job_idx: job_idx,
+                        outcome: .Failed { err: err },
+                    })
+                },
             }
-            scratch.reset_for_next(retain_cap)
-            let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
+            scratch.reset_for_next_split(pixels_retain_cap, other_retain_cap)
+            let done = completed.value.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
             report_pre_commit(progress, done)
-            i += 1
         }
-    } else {
-        let out_slice = outcomes.slice_mut(0, n)
-        std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, |chunk_idx, mut chunk| {
-            let base = chunk_idx * chunk_len
-            let scratch = CodecScratch.new()
-            let k: u64 = 0
-            while (k < chunk.len()) {
-                let job_idx = base + k
-                let job = jobs[job_idx]
-                let res = try {
-                    execute_plan_with_scratch(
-                        job.plan,
-                        job.source_path,
-                        job.target_path,
-                        worker_budget,
-                        cancel,
-                        .None,
-                        mut scratch,
-                        job_idx,
-                    )?
-                }
-                match res {
-                    .Ok(bytes) => chunk[k] = .Succeeded { bytes_written: bytes },
-                    .Err(err) => chunk[k] = .Failed { err: err },
-                }
-                scratch.reset_for_next(retain_cap)
-                let done = completed.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
-                report_pre_commit(progress, done)
-                k += 1
-            }
-        })
+        local
+    })
+
+    for batch_part in worker_results {
+        for entry in batch_part {
+            outcomes[entry.job_idx] = entry.outcome
+        }
     }
+
+    let ext_cancelled = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    let fail_fast_triggered = error_policy == .FailFast && failed_flag.value.load(std.sync.Ordering.Acquire) != 0
+    let pending_is_cancelled = ext_cancelled || fail_fast_triggered
 
     let succeeded: u64 = 0
     let failed: u64 = 0
     let cancelled: u64 = 0
-    for item in outcomes {
-        match item {
+    let oi: u64 = 0
+    while (oi < n) {
+        match outcomes[oi] {
             .Succeeded { .. } => succeeded += 1,
             .Failed { err } => {
                 if err == .Cancelled {
@@ -437,8 +506,16 @@ pub fn execute_batch(
                     failed += 1
                 }
             },
-            .Pending => failed += 1,
+            .Pending => {
+                if pending_is_cancelled {
+                    outcomes[oi] = .Failed { err: .Cancelled }
+                    cancelled += 1
+                } else {
+                    failed += 1
+                }
+            },
         }
+        oi += 1
     }
     if progress is .Some(p) {
         if cancelled > 0 && succeeded == 0 && failed == 0 {

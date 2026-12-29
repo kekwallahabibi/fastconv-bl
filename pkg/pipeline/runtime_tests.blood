@@ -388,7 +388,14 @@ test "deterministic batch execution, cancellation rollback, and steady-state scr
             let sp = "/batch/in/img_$i.qoi"
             let tp = "/batch/out/img_$i.png"
             std.sys.Fs.write(sp, seed)?
-            jobs.push(BatchJob { source_path: sp, target_path: tp, plan: vp })
+            jobs.push(BatchJob {
+                source_path: sp,
+                target_path: tp,
+                plan: vp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            })
         }
 
         let budget = rt_budget(32 * 1024 * 1024, 2u32)?
@@ -408,11 +415,20 @@ test "deterministic batch execution, cancellation rollback, and steady-state scr
         cs.cancel()
         let pt_c = ProgressTracker.recording(4u64)
         let cancel_jobs: Vec<BatchJob> = [
-            BatchJob { source_path: "/batch/in/img_0.qoi", target_path: "/batch/out/c0.png", plan: vp },
+            BatchJob {
+                source_path: "/batch/in/img_0.qoi",
+                target_path: "/batch/out/c0.png",
+                plan: vp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
         ]
         let c_sum = execute_batch(cancel_jobs.view_of(), budget, .Some(cs.token()), .Some(pt_c))
         cs.close()
         assert c_sum.cancelled == 1u64
+        assert c_sum.outcomes[0] == .Failed { err: .Cancelled }
+        assert c_sum.first_failure() == .Some(.Cancelled)
         assert pt_c.is_cancelled_terminal()
         ProgressTracker.close(move pt_c)
         assert !std.sys.Fs.exists("/batch/out/c0.png")?
@@ -460,7 +476,14 @@ test "PoolTasks real multi-worker batch respects max_workers and produces exact 
             let sp = "$base/in_$i.qoi"
             let tp = "$base/out_$i.bmp"
             std.sys.Fs.write(sp, seed)?
-            jobs.push(BatchJob { source_path: sp, target_path: tp, plan: vp })
+            jobs.push(BatchJob {
+                source_path: sp,
+                target_path: tp,
+                plan: vp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            })
         }
         let budget = rt_budget(64 * 1024 * 1024, 2u32)?
         let pt = ProgressTracker.recording(6u64)
@@ -478,6 +501,154 @@ test "PoolTasks real multi-worker batch respects max_workers and produces exact 
         let got = decode_image_bytes(.Bmp, "got", got_bytes.view_of(), budget, .None)?
         assert got.width == orig.width && got.height == orig.height
         assert got.pixels.view_of() == orig.pixels.view_of()
+
+        // 32 MiB pixels retain cap keeps a 24 MiB 4K RGB8 buffer while dropping >16 MiB scratch.
+        let rs = CodecScratch.new()
+        rs.pixels = std.bytes.Bytes.with_capacity(24 * 1024 * 1024)
+        rs.input = std.bytes.Bytes.with_capacity(18 * 1024 * 1024)
+        rs.encoded = std.bytes.Bytes.with_capacity(18 * 1024 * 1024)
+        rs.row_a = std.bytes.Bytes.with_capacity(18 * 1024 * 1024)
+        rs.reset_for_next_split(DEFAULT_PIXELS_RETAIN_BYTES, DEFAULT_SCRATCH_RETAIN_BYTES)
+        assert rs.pixels.cap() >= 24 * 1024 * 1024
+        assert rs.pixels.len() == 0
+        assert rs.input.cap() == 0
+        assert rs.encoded.cap() == 0
+        assert rs.row_a.cap() == 0
+    }
+}
+
+test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pixels retain, and input release" {
+    // R-MEM-06: per_worker_budget always forces inner max_workers == 1 even when workers <= 1.
+    let big_b = fastconv.domain.ResourceBudget.desktop_default(8u32)?
+    assert per_worker_budget(big_b, 1u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 2u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 4u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 4u32)?.max_memory_bytes() == big_b.max_memory_bytes() / 4u64
+
+    // VM-friendly check of split retain caps + exact 4K RGBA8 constant coverage.
+    assert DEFAULT_PIXELS_RETAIN_BYTES == 32 * 1024 * 1024
+    assert DEFAULT_PIXELS_RETAIN_BYTES > 3840u64 * 2160u64 * 4u64
+    assert DEFAULT_SCRATCH_RETAIN_BYTES == 16 * 1024 * 1024
+    let rs = CodecScratch.new()
+    rs.pixels = std.bytes.Bytes.with_capacity(200u64)
+    rs.input = std.bytes.Bytes.with_capacity(200u64)
+    rs.encoded = std.bytes.Bytes.with_capacity(200u64)
+    rs.row_a = std.bytes.Bytes.with_capacity(200u64)
+    rs.reset_for_next_split(256u64, 128u64)
+    assert rs.pixels.cap() >= 200u64
+    assert rs.pixels.len() == 0
+    assert rs.input.cap() == 0
+    assert rs.encoded.cap() == 0
+    assert rs.row_a.cap() == 0
+
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/bp/in")?
+        std.sys.Fs.make_dir_all("/bp/ff_out")?
+        std.sys.Fs.make_dir_all("/bp/ce_out")?
+        std.sys.Fs.make_dir_all("/bp/nr_out")?
+        let seed = make_seed_qoi(8u32, 8u32)?
+        std.sys.Fs.write("/bp/in/ok1.qoi", seed)?
+        std.sys.Fs.write("/bp/in/ok2.qoi", seed)?
+        let vp_bmp = fastconv.domain.plan_image(.Qoi, .Bmp, false, .None, .Cpu)?
+        let vp_ppm = fastconv.domain.plan_image(.Qoi, .Pnm, false, .None, .Cpu)?
+        let budget = rt_budget(64 * 1024 * 1024, 4u32)?
+
+        // scratch.input is released immediately after decode_image_into finishes.
+        let s_rel = CodecScratch.new()
+        let _w = convert_image_file_with_durability(
+            .Qoi, .Bmp, .Auto, .Default,
+            "/bp/in/ok1.qoi", "/bp/ce_out/rel.bmp",
+            budget, .None, .None, mut s_rel, 99u64, .NoReplace, .Standard,
+        )?
+        assert s_rel.input.cap() == 0
+        assert s_rel.pixels.cap() > 0
+
+        // FailFast cancels remaining jobs after the first failure and preserves root cause.
+        let ff_jobs: Vec<BatchJob> = [
+            BatchJob {
+                source_path: "/bp/in/missing.qoi",
+                target_path: "/bp/ff_out/0.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+            BatchJob {
+                source_path: "/bp/in/ok1.qoi",
+                target_path: "/bp/ff_out/1.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+            BatchJob {
+                source_path: "/bp/in/ok2.qoi",
+                target_path: "/bp/ff_out/2.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+        ]
+        let ff_sum = execute_batch_with_policy(ff_jobs.view_of(), budget, .FailFast, .None, .None)
+        assert ff_sum.succeeded == 0u64
+        assert ff_sum.failed == 1u64
+        assert ff_sum.cancelled == 2u64
+        assert ff_sum.first_failure() is .Some(.Io { kind: .NotFound, .. })
+        assert !std.sys.Fs.exists("/bp/ff_out/1.bmp")?
+        assert !std.sys.Fs.exists("/bp/ff_out/2.bmp")?
+
+        // ContinueOnError completes remaining items and honors explicit PnmSubtype.Ppm.
+        let ce_jobs: Vec<BatchJob> = [
+            BatchJob {
+                source_path: "/bp/in/missing.qoi",
+                target_path: "/bp/ce_out/0.ppm",
+                plan: vp_ppm,
+                pnm_subtype: .Ppm,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+            BatchJob {
+                source_path: "/bp/in/ok1.qoi",
+                target_path: "/bp/ce_out/1.ppm",
+                plan: vp_ppm,
+                pnm_subtype: .Ppm,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+            BatchJob {
+                source_path: "/bp/in/ok2.qoi",
+                target_path: "/bp/ce_out/2.ppm",
+                plan: vp_ppm,
+                pnm_subtype: .Ppm,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+        ]
+        let ce_sum = execute_batch_with_policy(ce_jobs.view_of(), budget, .ContinueOnError, .None, .None)
+        assert ce_sum.succeeded == 2u64
+        assert ce_sum.failed == 1u64
+        assert ce_sum.cancelled == 0u64
+        let ppm_bytes = std.sys.Fs.read("/bp/ce_out/1.ppm")?
+        assert ppm_bytes[0] == 'P' && ppm_bytes[1] == '6'
+
+        // NoReplace refuses to overwrite an existing target file.
+        std.sys.Fs.write("/bp/nr_out/exist.bmp", std.bytes.of_str("KEEP"))?
+        let nr_jobs: Vec<BatchJob> = [
+            BatchJob {
+                source_path: "/bp/in/ok1.qoi",
+                target_path: "/bp/nr_out/exist.bmp",
+                plan: vp_bmp,
+                pnm_subtype: .Auto,
+                publish_policy: .NoReplace,
+                durability: .Standard,
+            },
+        ]
+        let nr_sum = execute_batch_with_policy(nr_jobs.view_of(), budget, .FailFast, .None, .None)
+        assert nr_sum.succeeded == 0u64
+        assert nr_sum.failed == 1u64
+        assert nr_sum.first_failure() is .Some(.Io { kind: .Exists, .. })
+        assert std.sys.Fs.read_text("/bp/nr_out/exist.bmp")? == "KEEP"
     }
 }
 

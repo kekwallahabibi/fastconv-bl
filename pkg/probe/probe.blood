@@ -131,6 +131,9 @@ priv fn domain_error_label(err: fastconv.domain.Error) -> str {
         .GpuZeroCopyRejectsCpuFilters => "GPU zero-copy rejects CPU filters",
         .GpuZeroCopyRejectsAudio => "GPU zero-copy rejects audio transcode",
         .InvalidCodecCopy => "invalid stream copy codec",
+        .EmptyBatch => "batch must contain at least one item",
+        .DuplicateBatchTarget => "multiple batch inputs map to the same output target",
+        .BatchSourceTargetAlias => "batch output target aliases a batch source file",
     }
 }
 

@@ -19,8 +19,12 @@ pub const MAX_SIGNED_LEN: u64 = 9223372036854775807
 /// Default JPEG quality used when `ImageCompression.Default` is requested.
 pub const DEFAULT_JPEG_QUALITY: u8 = 90
 
-/// Default maximum retained bytes per scratch buffer across batch items (16 MiB).
+/// Default maximum retained bytes per non-pixel scratch buffer across batch items (16 MiB).
 pub const DEFAULT_SCRATCH_RETAIN_BYTES: u64 = 16 * 1024 * 1024
+
+/// Default maximum retained bytes for decoded pixel buffers across batch items (32 MiB).
+/// Reuses a full 4K RGB8 (23.73 MiB) or RGBA8 (31.64 MiB) buffer with zero reallocs.
+pub const DEFAULT_PIXELS_RETAIN_BYTES: u64 = 32 * 1024 * 1024
 
 /// Closed error type returned by `fastconv.pipeline` codecs, staging, and runners.
 @derive(Eq)
@@ -75,6 +79,9 @@ priv fn domain_error_label(err: fastconv.domain.Error) -> str {
         .GpuZeroCopyRejectsCpuFilters => "GPU zero-copy rejects CPU filters",
         .GpuZeroCopyRejectsAudio => "GPU zero-copy rejects audio transcode",
         .InvalidCodecCopy => "invalid stream copy codec",
+        .EmptyBatch => "batch must contain at least one item",
+        .DuplicateBatchTarget => "multiple batch inputs map to the same output target",
+        .BatchSourceTargetAlias => "batch output target aliases a batch source file",
     }
 }
 
@@ -463,11 +470,21 @@ priv fn clear_or_drop_bytes(mut buf: std.bytes.Bytes, max_retain: u64) {
 
 /// Clear all scratch buffers while retaining capacity up to `max_retain_bytes` each.
 pub fn CodecScratch.reset_for_next(mut s: CodecScratch, max_retain_bytes: u64) {
-    clear_or_drop_bytes(mut s.input, max_retain_bytes)
-    clear_or_drop_bytes(mut s.pixels, max_retain_bytes)
-    clear_or_drop_bytes(mut s.encoded, max_retain_bytes)
-    clear_or_drop_bytes(mut s.row_a, max_retain_bytes)
-    clear_or_drop_bytes(mut s.row_b, max_retain_bytes)
+    CodecScratch.reset_for_next_split(mut s, max_retain_bytes, max_retain_bytes)
+}
+
+/// Clear all scratch buffers while retaining `pixels` up to `pixels_retain_bytes`
+/// and `input`/`encoded`/`row_a`/`row_b` up to `other_retain_bytes`.
+pub fn CodecScratch.reset_for_next_split(
+    mut s: CodecScratch,
+    pixels_retain_bytes: u64,
+    other_retain_bytes: u64,
+) {
+    clear_or_drop_bytes(mut s.input, other_retain_bytes)
+    clear_or_drop_bytes(mut s.pixels, pixels_retain_bytes)
+    clear_or_drop_bytes(mut s.encoded, other_retain_bytes)
+    clear_or_drop_bytes(mut s.row_a, other_retain_bytes)
+    clear_or_drop_bytes(mut s.row_b, other_retain_bytes)
 }
 
 /// Sum retained capacities of `pixels`, `encoded`, `row_a`, and `row_b` (checked).
