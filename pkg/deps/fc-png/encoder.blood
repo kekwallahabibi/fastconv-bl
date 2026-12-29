@@ -352,27 +352,53 @@ priv fn filter_image(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// One compressed horizontal PNG band produced by `encode_png_strip` for parallel assembly.
+/// One compressed horizontal PNG band produced by `encode_png_strip` / `StripEncoder`.
 pub struct EncodedStrip {
     /// Raw RFC 1951 DEFLATE bytes (sync-flushed for non-final strips, `BFINAL = 1` for final).
-    pub data: Vec<u8>
+    priv data: Vec<u8>
     /// Uncompressed Adler-32 checksum covering this band's filtered scanlines.
-    pub adler: u32
+    priv adler: u32
     /// Exact byte count of this band's filtered scanlines (including 1-byte filter tags).
-    pub raw_len: u64
+    priv raw_len: u64
 }
 
-/// Encode rows `[row_start, row_end)` of an 8-bit image into a raw RFC 1951 strip
-/// borrowing read-only `pixels` (no `prev_row` copy and no full-frame filtered buffer).
-pub fn encode_png_strip(
-    pixels: [u8],
+/// Allocated capacity of this strip's compressed output buffer in bytes.
+pub fn EncodedStrip.cap(s: EncodedStrip) -> u64 {
+    s.data.cap()
+}
+
+priv fn strip_deflate_err(err: fc.deflate.Error) -> EncodingError {
+    if err == .OutputTooLarge {
+        .Parameter("encoded PNG strip exceeds memory budget")
+    } else {
+        .Deflate(err)
+    }
+}
+
+/// Linear incremental encoder for one horizontal 8-bit PNG band with optional output cap.
+/// Allows callers to poll cancellation between row chunks while keeping `fc.png` effect-free.
+pub linear struct StripEncoder {
+    priv row_end: u32
+    priv next_row: u32
+    priv row: u64
+    priv tagged: u64
+    priv bpp: u64
+    priv adaptive: bool
+    priv scratch: EncodeScratch
+    priv zstream: fc.deflate.ZlibStripEncoder
+}
+
+/// Initialize a `StripEncoder` covering rows `[row_start, row_end)` of an 8-bit frame.
+/// When `max_output_bytes` is `.Some(lim)`, the deflate output buffer never grows past `lim`.
+pub fn StripEncoder.new(
+    pixels_len: u64,
     width: u32,
     row_start: u32,
     row_end: u32,
     color: ColorType,
     compression: Compression,
-    is_last: bool,
-) -> EncodedStrip fails { EncodingError } {
+    max_output_bytes: Option<u64>,
+) -> StripEncoder fails { EncodingError } {
     if width == 0 || row_end < row_start {
         fail .Parameter("invalid PNG strip row range")
     }
@@ -387,7 +413,7 @@ pub fn encode_png_strip(
         .Some(v) => v,
         .None => fail .Format("image size overflows"),
     }
-    if pixels.len() < need_end {
+    if pixels_len < need_end {
         fail .Parameter("pixel buffer is smaller than strip row range")
     }
     let tagged = match checked_add_u64(row, 1) {
@@ -406,28 +432,139 @@ pub fn encode_png_strip(
     }
     ensure_scratch_len(mut scratch.best_row, tagged, false)
     let band_raw = std.u64.saturating_mul(tagged, (row_end - row_start).to_u64())
-    let init_out = std.u64.saturating_add(band_raw / 4, 1024)
-    let zstream = fc.deflate.ZlibStripEncoder.new(deflate_level(compression), init_out)
-    let y = row_start.to_u64()
-    let y_end = row_end.to_u64()
+    let raw_init = std.u64.saturating_add(band_raw / 4, 1024)
+    let zstream = match max_output_bytes {
+        .Some(lim) => fc.deflate.ZlibStripEncoder.new_bounded(
+            deflate_level(compression),
+            std.num.min(raw_init, lim),
+            lim,
+        ) catch {
+            err => fail strip_deflate_err(err),
+        },
+        .None => fc.deflate.ZlibStripEncoder.new(deflate_level(compression), raw_init),
+    }
+    StripEncoder {
+        row_end: row_end,
+        next_row: row_start,
+        row: row,
+        tagged: tagged,
+        bpp: bpp,
+        adaptive: adaptive,
+        scratch: scratch,
+        zstream: zstream,
+    }
+}
+
+/// Filter and feed rows `[y0, y1)` sequentially into this strip encoder.
+pub fn StripEncoder.encode_rows(
+    mut se: StripEncoder,
+    pixels: [u8],
+    y0: u32,
+    y1: u32,
+) -> () fails { EncodingError } {
+    if y0 != se.next_row || y1 < y0 || y1 > se.row_end {
+        fail .Parameter("invalid PNG strip row chunk")
+    }
+    let need_end = match checked_mul_u64(se.row, y1.to_u64()) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows"),
+    }
+    if pixels.len() < need_end {
+        fail .Parameter("pixel buffer is smaller than strip row range")
+    }
+    let y = y0.to_u64()
+    let y_end = y1.to_u64()
     while (y < y_end) {
-        let start = y * row
-        let line = pixels[start..(start + row)]
+        let start = y * se.row
+        let line = pixels[start..(start + se.row)]
         let prev: [u8] = if y == 0 {
-            scratch.prev_row.view_of()
+            se.scratch.prev_row.view_of()
         } else {
-            pixels[(start - row)..start]
+            pixels[(start - se.row)..start]
         }
-        select_filtered_row_tagged(line, prev, bpp, adaptive, mut scratch)?
-        fc.deflate.ZlibStripEncoder.push(mut zstream, scratch.best_row.view_of()[0..tagged])
+        select_filtered_row_tagged(line, prev, se.bpp, se.adaptive, mut se.scratch)?
+        fc.deflate.ZlibStripEncoder.push_checked(mut se.zstream, se.scratch.best_row.view_of()[0..se.tagged]) catch {
+            err => fail strip_deflate_err(err),
+        }
         y += 1
     }
-    let (data, adler, raw_len) = fc.deflate.ZlibStripEncoder.finish(move zstream, is_last)
+    se.next_row = y1
+}
+
+/// Finalize the strip returning an opaque `EncodedStrip` (sync-flushed when `!is_last`).
+pub fn StripEncoder.finish(move se: StripEncoder, is_last: bool) -> EncodedStrip fails { EncodingError } {
+    let StripEncoder {
+        row_end,
+        next_row,
+        row,
+        tagged,
+        bpp,
+        adaptive,
+        scratch,
+        zstream,
+    } = se
+    let _ = row
+    let _ = tagged
+    let _ = bpp
+    let _ = adaptive
+    let _ = scratch
+    if next_row != row_end {
+        let _ = zstream
+        fail .Parameter("PNG strip finished before all rows were encoded")
+    }
+    let (data, adler, raw_len) = fc.deflate.ZlibStripEncoder.finish_checked(move zstream, is_last) catch {
+        err => fail strip_deflate_err(err),
+    }
     EncodedStrip {
         data: data,
         adler: adler,
         raw_len: raw_len,
     }
+}
+
+/// Discard an in-progress `StripEncoder` cleanly on cancellation or failure.
+pub fn StripEncoder.abort(move se: StripEncoder) {
+    let StripEncoder {
+        row_end,
+        next_row,
+        row,
+        tagged,
+        bpp,
+        adaptive,
+        scratch,
+        zstream,
+    } = se
+    let _ = row_end
+    let _ = next_row
+    let _ = row
+    let _ = tagged
+    let _ = bpp
+    let _ = adaptive
+    let _ = scratch
+    let _ = zstream
+}
+
+/// Encode rows `[row_start, row_end)` of an 8-bit image into a raw RFC 1951 strip
+/// borrowing read-only `pixels` (no `prev_row` copy and no full-frame filtered buffer).
+pub fn encode_png_strip(
+    pixels: [u8],
+    width: u32,
+    row_start: u32,
+    row_end: u32,
+    color: ColorType,
+    compression: Compression,
+    is_last: bool,
+) -> EncodedStrip fails { EncodingError } {
+    let se = StripEncoder.new(pixels.len(), width, row_start, row_end, color, compression, .None)?
+    let enc_res = try { StripEncoder.encode_rows(mut se, pixels, row_start, row_end)? }
+    match enc_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            StripEncoder.abort(move se)
+            fail err
+        },
+    }
+    StripEncoder.finish(move se, is_last)?
 }
 
 /// Assemble an 8-bit PNG from ordered `EncodedStrip` bands, emitting `IHDR`, chunked `IDAT`

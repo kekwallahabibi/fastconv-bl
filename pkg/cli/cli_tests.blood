@@ -288,12 +288,12 @@ test "build_conversion_plan delegates domain legality and rejects cross-family c
     assert p_best.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Best }
 
     let c_bad_lvl = try { parse_convert_args(["a.bmp", "b.png", "--compression-level", "ultra"])? }
-    assert c_bad_lvl is .Err(_)
+    assert c_bad_lvl is .Err(err) && err.message == "invalid --compression-level 'ultra' (expected fast, balanced, or best)"
     let c_dup_lvl = try { parse_convert_args(["a.bmp", "b.png", "--compression-level", "fast", "--compression-level", "best"])? }
-    assert c_dup_lvl is .Err(_)
+    assert c_dup_lvl is .Err(err) && err.message == "duplicate flag --compression-level"
 
     let c_jpg_lvl = parse_convert_args(["a.png", "b.jpg", "--compression-level", "fast"])?
-    assert (try { build_conversion_plan(img_media, c_jpg_lvl)? }) is .Err(_)
+    assert (try { build_conversion_plan(img_media, c_jpg_lvl)? }) is .Err(err) && err.message == "--compression-level is only supported for PNG output"
     let c_wav_lvl = parse_convert_args(["a.wav", "b.wav", "--compression-level", "fast"])?
-    assert (try { build_conversion_plan(aud_media, c_wav_lvl)? }) is .Err(_)
+    assert (try { build_conversion_plan(aud_media, c_wav_lvl)? }) is .Err(err) && err.message == "--compression-level is not supported for WAV audio"
 }

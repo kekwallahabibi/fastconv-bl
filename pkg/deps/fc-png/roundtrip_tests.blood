@@ -368,4 +368,23 @@ test "multi-strip encode_png_strip and assemble_striped_png roundtrip exact" {
     let (rdec, rdw, rdh) = test_decode_first_frame(rpng.view_of(), Transformations.default())?
     assert rdw == 19u32 && rdh == 4u32
     assert_bytes_eq(rdec.view_of(), rgba.view_of())
+
+    // Bounded StripEncoder rejects output exceeding max_output_bytes with typed memory-budget error.
+    let se_bad = StripEncoder.new(pv.len(), w, 0u32, 60u32, .Rgb, .Fast, .Some(64u64))?
+    let se_res = try { StripEncoder.encode_rows(mut se_bad, pv, 0u32, 60u32)? }
+    match se_res {
+        .Ok(_) => {
+            let fin_res = try { StripEncoder.finish(move se_bad, false)? }
+            assert fin_res is .Err(.Parameter(msg)) && msg.contains("memory budget")
+        },
+        .Err(err) => {
+            StripEncoder.abort(move se_bad)
+            assert err is .Parameter(msg) && msg.contains("memory budget")
+        },
+    }
+}
+
+test "sad_cost_simd handles 2^31 boundary without i32 overflow" {
+    let huge = Vec.filled(16 * 1024 * 1024, 128u8)
+    assert sad_cost_simd(huge.view_of()) == 2147483648u64
 }

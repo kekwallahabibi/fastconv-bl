@@ -207,70 +207,142 @@ pub fn encode_png_into_with_options(
         .Rgba8 => .Rgba,
     }
 
-    // Parallel multi-strip Deflate when outer budget permits multiple workers (batch always passes 1).
+    // Parallel multi-strip Deflate when outer budget permits multiple workers (batch always passes 1)
+    // and the complete coexisting bound (worker scratch + strip outputs + PNG assembly) fits.
     if max_workers > 1u32 && expected >= PNG_PARALLEL_STRIP_MIN_BYTES && meta.height >= 4u32 {
         let h64 = meta.height.to_u64()
         let w_cap = std.num.min(max_workers.to_u64(), PNG_MAX_PARALLEL_STRIPS)
         let w_count = std.num.min(w_cap, h64)
         if w_count >= 2u64 {
+            let row_tagged_opt = checked_add_u64(meta.width.to_u64() * meta.format.bpp(), 1u64)
             if fc.png.striped_worker_workspace_bytes(meta.width, color) is .Some(per_ws) {
-                let total_ws = checked_mul_u64(per_ws, w_count) ?? MAX_SIGNED_LEN
-                if total_ws <= pb.remaining() {
-                    let _ = pb.reserve(total_ws, "png parallel strip workspaces")?
-                    let out_budget = pb.remaining()
-                    let band_h = h64 / w_count
-                    let results = std.tasks.for_n_bounded(w_count, w_count, |idx| {
-                        let y0 = (idx * band_h).to_u32()
-                        let y1: u32 = if idx + 1 == w_count {
-                            meta.height
-                        } else {
-                            ((idx + 1) * band_h).to_u32()
-                        }
-                        let is_last = idx + 1 == w_count
-                        let res = try {
-                            fc.png.encode_png_strip(pixels, meta.width, y0, y1, color, png_comp, is_last)?
-                        }
-                        res
-                    })
-                    let c_res = try { check_cancelled(cancel)? }
-                    match c_res {
-                        .Ok(_) => (),
-                        .Err(err) => {
-                            pb.release(total_ws)
-                            fail err
-                        },
-                    }
-                    let strips: Vec<fc.png.EncodedStrip> = Vec.with_capacity(w_count)
-                    for item in move results {
-                        match item {
-                            .Ok(strip) => strips.push(move strip),
+                if row_tagged_opt is .Some(row_tagged) {
+                    let max_band_rows = (h64 + w_count - 1u64) / w_count
+                    let max_band_raw = checked_mul_u64(row_tagged, max_band_rows) ?? MAX_SIGNED_LEN
+                    let band_stored_ovh = (max_band_raw / 65535u64 + 1u64) * 5u64 + 16u64
+                    let strip_out_cap = checked_add_u64(max_band_raw, band_stored_ovh) ?? MAX_SIGNED_LEN
+                    let total_ws = checked_mul_u64(per_ws, w_count) ?? MAX_SIGNED_LEN
+                    let total_strip_out = checked_mul_u64(strip_out_cap, w_count) ?? MAX_SIGNED_LEN
+                    let total_frame_raw = checked_mul_u64(row_tagged, h64) ?? MAX_SIGNED_LEN
+                    let asm_ovh = (total_frame_raw / 65535u64 + 1u64) * 5u64 + w_count * 16u64 + 64u64
+                    let asm_max = checked_add_u64(total_frame_raw, asm_ovh) ?? MAX_SIGNED_LEN
+                    let encode_peak = checked_add_u64(total_ws, total_strip_out) ?? MAX_SIGNED_LEN
+                    let asm_peak = checked_add_u64(total_strip_out, asm_max) ?? MAX_SIGNED_LEN
+                    let peak_required = std.num.max(encode_peak, asm_peak)
+                    if peak_required <= pb.remaining() {
+                        let _ = pb.reserve(encode_peak, "png parallel strip encode")?
+                        let band_h = h64 / w_count
+                        let results = std.tasks.for_n_bounded(w_count, w_count, |idx| {
+                            let y0 = (idx * band_h).to_u32()
+                            let y1: u32 = if idx + 1 == w_count {
+                                meta.height
+                            } else {
+                                ((idx + 1) * band_h).to_u32()
+                            }
+                            let is_last = idx + 1 == w_count
+                            let res = try {
+                                check_cancelled(cancel)?
+                                let se = fc.png.StripEncoder.new(
+                                    pixels.len(),
+                                    meta.width,
+                                    y0,
+                                    y1,
+                                    color,
+                                    png_comp,
+                                    .Some(strip_out_cap),
+                                ) catch {
+                                    err => fail png_encode_fail(path, err, pb, strip_out_cap),
+                                }
+                                let y = y0
+                                while (y < y1) {
+                                    if ((y - y0) & 15u32) == 0u32 {
+                                        let r_c = try { check_cancelled(cancel)? }
+                                        match r_c {
+                                            .Ok(_) => (),
+                                            .Err(err) => {
+                                                fc.png.StripEncoder.abort(move se)
+                                                fail err
+                                            },
+                                        }
+                                    }
+                                    let chunk_end = std.num.min(y + 16u32, y1)
+                                    let r_e = try {
+                                        fc.png.StripEncoder.encode_rows(mut se, pixels, y, chunk_end)?
+                                    }
+                                    match r_e {
+                                        .Ok(_) => (),
+                                        .Err(err) => {
+                                            fc.png.StripEncoder.abort(move se)
+                                            fail png_encode_fail(path, err, pb, strip_out_cap)
+                                        },
+                                    }
+                                    y = chunk_end
+                                }
+                                fc.png.StripEncoder.finish(move se, is_last) catch {
+                                    err => fail png_encode_fail(path, err, pb, strip_out_cap),
+                                }
+                            }
+                            res
+                        })
+                        let c_res = try { check_cancelled(cancel)? }
+                        match c_res {
+                            .Ok(_) => (),
                             .Err(err) => {
+                                pb.release(encode_peak)
+                                fail err
+                            },
+                        }
+                        let strips: Vec<fc.png.EncodedStrip> = Vec.with_capacity(w_count)
+                        let actual_strips_cap: u64 = 0
+                        for item in move results {
+                            match item {
+                                .Ok(strip) => {
+                                    actual_strips_cap = checked_add_u64(actual_strips_cap, strip.cap()) ?? MAX_SIGNED_LEN
+                                    strips.push(move strip)
+                                },
+                                .Err(err) => {
+                                    pb.release(encode_peak)
+                                    fail err
+                                },
+                            }
+                        }
+                        // Workers' scratch is released; reconcile strip charge to actual retained capacities.
+                        pb.release(encode_peak)
+                        let s_res = try { pb.reserve(actual_strips_cap, "png parallel strip outputs")? }
+                        match s_res {
+                            .Ok(_) => (),
+                            .Err(err) => fail err,
+                        }
+                        let out_budget = pb.remaining()
+                        let png_vec = fc.png.assemble_striped_png(
+                            meta.width,
+                            meta.height,
+                            color,
+                            png_comp,
+                            strips.view_of(),
+                            .Some(out_budget),
+                        ) catch {
+                            err => {
                                 let mapped = png_encode_fail(path, err, pb, out_budget)
-                                pb.release(total_ws)
+                                pb.release(actual_strips_cap)
                                 fail mapped
                             },
                         }
+                        let old_out_cap = out.cap()
+                        let png_cap = png_vec.cap()
+                        let p_res = try { pb.reserve(png_cap, "png encoded vector")? }
+                        match p_res {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                pb.release(actual_strips_cap)
+                                fail err
+                            },
+                        }
+                        pb.release(actual_strips_cap)
+                        out = std.bytes.Bytes.from_vec(move png_vec)
+                        pb.release(old_out_cap)
+                        return
                     }
-                    let png_vec = fc.png.assemble_striped_png(
-                        meta.width,
-                        meta.height,
-                        color,
-                        png_comp,
-                        strips.view_of(),
-                        .Some(out_budget),
-                    ) catch {
-                        err => {
-                            let mapped = png_encode_fail(path, err, pb, out_budget)
-                            pb.release(total_ws)
-                            fail mapped
-                        },
-                    }
-                    pb.release(total_ws)
-                    let png_cap = png_vec.cap()
-                    let _ = pb.reserve(png_cap, "png encoded vector")?
-                    out = std.bytes.Bytes.from_vec(move png_vec)
-                    pb.release(png_cap)
-                    return
                 }
             }
         }
@@ -345,10 +417,11 @@ pub fn encode_png_into_with_options(
         },
     }
     pb.release(ws_bytes)
+    let old_out_cap = out.cap()
     let png_cap = png_vec.cap()
     let _ = pb.reserve(png_cap, "png encoded vector")?
     out = std.bytes.Bytes.from_vec(move png_vec)
-    pb.release(png_cap)
+    pb.release(old_out_cap)
 }
 
 priv fn jpeg_decode_fail(path: str, err: fc.jpeg_dec.Error, pb: PeakBudget) -> Error {

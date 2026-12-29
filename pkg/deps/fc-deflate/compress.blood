@@ -819,6 +819,9 @@ priv fn flush_sliding_block(
     is_last: bool,
     sync_flush: bool,
 ) {
+    if writer.overflowed {
+        return
+    }
     let n = pending.len()
     let data_len = n - block_start
     if data_len == 0 && !is_last && !sync_flush {
@@ -975,6 +978,27 @@ pub fn ZlibStripEncoder.new(level: Compression, initial_out_cap: u64) -> ZlibStr
     }
 }
 
+/// Start a bounded raw RFC 1951 strip encoder whose output buffer never grows past `max_output_bytes`.
+pub fn ZlibStripEncoder.new_bounded(
+    level: Compression,
+    initial_out_cap: u64,
+    max_output_bytes: u64,
+) -> ZlibStripEncoder fails { Error } {
+    let writer = bw_with_limit(initial_out_cap, max_output_bytes)?
+    let token_cap: u64 = if level == .Stored { 0 } else { BLOCK_INPUT }
+    let pend_cap: u64 = if level == .Stored { BLOCK_INPUT } else { PENDING_CAP }
+    ZlibStripEncoder {
+        writer: writer,
+        scratch: deflate_scratch_new(token_cap),
+        level: level,
+        params: search_params(level),
+        pending: std.bytes.Bytes.with_capacity(pend_cap),
+        block_start: 0u64,
+        adler: 1u32,
+        raw_len: 0u64,
+    }
+}
+
 /// Feed uncompressed bytes into the strip encoder, preserving 32 KiB history across internal blocks.
 pub fn ZlibStripEncoder.push(mut enc: ZlibStripEncoder, data: [u8]) {
     if data.len() == 0 {
@@ -1005,6 +1029,43 @@ pub fn ZlibStripEncoder.push(mut enc: ZlibStripEncoder, data: [u8]) {
     }
 }
 
+/// Feed uncompressed bytes into the strip encoder, failing with `.OutputTooLarge` immediately
+/// if a flushed block exceeds the bound configured via `new_bounded`.
+pub fn ZlibStripEncoder.push_checked(mut enc: ZlibStripEncoder, data: [u8]) -> () fails { Error } {
+    if data.len() == 0 {
+        return
+    }
+    if enc.writer.overflowed {
+        fail .OutputTooLarge
+    }
+    enc.adler = adler32_update(enc.adler, data)
+    enc.raw_len += data.len()
+    let pos: u64 = 0
+    let total = data.len()
+    while (pos < total) {
+        let block_used = enc.pending.len() - enc.block_start
+        let space = BLOCK_INPUT - block_used
+        let take = std.num.min(space, total - pos)
+        enc.pending.push_bytes(data[pos..(pos + take)])
+        pos += take
+        if enc.pending.len() - enc.block_start == BLOCK_INPUT {
+            flush_sliding_block(
+                mut enc.writer,
+                mut enc.scratch,
+                enc.level,
+                enc.params,
+                mut enc.pending,
+                mut enc.block_start,
+                false,
+                false,
+            )
+            if enc.writer.overflowed {
+                fail .OutputTooLarge
+            }
+        }
+    }
+}
+
 /// Finalize the strip returning `(deflate_bytes, strip_adler32, strip_raw_len)`.
 /// When `is_last == false`, appends a byte-aligned RFC 1951 empty stored sync-flush block.
 pub fn ZlibStripEncoder.finish(move enc: ZlibStripEncoder, is_last: bool) -> (Vec<u8>, u32, u64) {
@@ -1019,6 +1080,23 @@ pub fn ZlibStripEncoder.finish(move enc: ZlibStripEncoder, is_last: bool) -> (Ve
         !is_last,
     )
     let out = bw_finish_bytes(move enc.writer)
+    (std.bytes.Bytes.into_vec(move out), enc.adler, enc.raw_len)
+}
+
+/// Finalize a bounded strip returning `(deflate_bytes, strip_adler32, strip_raw_len)`,
+/// failing with `.OutputTooLarge` if output exceeded the configured cap.
+pub fn ZlibStripEncoder.finish_checked(move enc: ZlibStripEncoder, is_last: bool) -> (Vec<u8>, u32, u64) fails { Error } {
+    flush_sliding_block(
+        mut enc.writer,
+        mut enc.scratch,
+        enc.level,
+        enc.params,
+        mut enc.pending,
+        mut enc.block_start,
+        is_last,
+        !is_last,
+    )
+    let out = bw_try_finish_bytes(move enc.writer)?
     (std.bytes.Bytes.into_vec(move out), enc.adler, enc.raw_len)
 }
 

@@ -237,3 +237,22 @@ test "steady-state tokenize_block and adler32 perform zero heap allocations" {
     check_zero_alloc_tokenize(mut scratch, dv, params)
     assert scratch.tokens.len() > 0
 }
+
+test "ZlibStripEncoder.new_bounded enforces cap and inflate max_rem checks distance first" {
+    assert (try { ZlibStripEncoder.new_bounded(.Fast, 1024, 0)? }) is .Err(.OutputTooLarge)
+    let data = test_xorshift(0x55AA_1234, 16 * 1024)
+    let enc = ZlibStripEncoder.new_bounded(.Fast, 4096, 64)?
+    let push_res = try {
+        ZlibStripEncoder.push_checked(mut enc, data.view_of())?
+        ZlibStripEncoder.finish_checked(move enc, false)?
+    }
+    assert push_res is .Err(.OutputTooLarge)
+
+    // CodeRabbit trigger: zlib stream with length-3 dist-3 match right after 2 literals.
+    // Both expected_len=1 (hits max_rem==0) and expected_len=2 (hits batch) must return .InvalidDistanceTooFar.
+    let bad_dist: [u8; 11] = [0x78, 0x01, 0x73, 0x74, 0x02, 0x22, 0x00, 0x00, 0xC6, 0x00, 0x84]
+    let r1 = try { zlib_decompress_with_hint(bad_dist, 2, 1)? }
+    let r2 = try { zlib_decompress_with_hint(bad_dist, 2, 2)? }
+    assert r1 is .Err(.InvalidDistanceTooFar)
+    assert r2 is .Err(.InvalidDistanceTooFar)
+}

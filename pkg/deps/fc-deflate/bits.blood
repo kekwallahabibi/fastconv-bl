@@ -149,6 +149,8 @@ priv struct BitWriter {
     priv out: std.bytes.Bytes
     priv acc: u64
     priv nbits: u32
+    priv max_bytes: Option<u64>
+    priv overflowed: bool
 }
 
 /// Construct a BitWriter with pre-reserved backing capacity.
@@ -157,13 +159,61 @@ priv fn bw_with_capacity(capacity: u64) -> BitWriter {
         out: std.bytes.Bytes.with_capacity(capacity),
         acc: 0,
         nbits: 0,
+        max_bytes: .None,
+        overflowed: false,
     }
+}
+
+/// Construct a bounded BitWriter whose output buffer never grows past `max_bytes`.
+priv fn bw_with_limit(capacity: u64, max_bytes: u64) -> BitWriter fails { Error } {
+    if max_bytes == 0 {
+        fail .OutputTooLarge
+    }
+    let init_cap = std.num.min(capacity, max_bytes)
+    BitWriter {
+        out: std.bytes.Bytes.with_capacity(init_cap),
+        acc: 0,
+        nbits: 0,
+        max_bytes: .Some(max_bytes),
+        overflowed: false,
+    }
+}
+
+/// Ensure `w.out` can accept `need` bytes without exceeding `w.max_bytes`.
+/// When bounded and doubling would exceed the cap, reallocates to an exact capped capacity.
+priv fn bw_ensure_spare(mut w: BitWriter, need: u64) -> bool {
+    let .Some(lim) = w.max_bytes else {
+        return true
+    }
+    if w.overflowed {
+        return false
+    }
+    let cur = w.out.len()
+    if cur > lim || need > lim - cur {
+        w.overflowed = true
+        return false
+    }
+    let cap = w.out.cap()
+    if cap >= cur && cap - cur >= need {
+        return true
+    }
+    let required = cur + need
+    let dbl = std.u64.saturating_mul(cap, 2)
+    let target = std.num.min(lim, std.num.max(required, dbl))
+    let grown = std.bytes.Bytes.with_capacity(target)
+    if cur > 0 {
+        grown.push_bytes(w.out.view_of())
+    }
+    w.out = grown
+    true
 }
 
 /// Flush buffered whole 32-bit words so `w.nbits < 32` holds before a 32-bit append.
 priv fn bw_flush_word(mut w: BitWriter) {
     if w.nbits >= 32 {
-        w.out.push_u32_le((w.acc & 0xFFFF_FFFF).to_u32())
+        if bw_ensure_spare(mut w, 4) {
+            w.out.push_u32_le((w.acc & 0xFFFF_FFFF).to_u32())
+        }
         w.acc = w.acc >> 32
         w.nbits -= 32
     }
@@ -185,7 +235,9 @@ priv fn bw_write(mut w: BitWriter, value: u32, count: u32) {
 priv fn bw_flush_bytes(mut w: BitWriter) {
     bw_flush_word(mut w)
     while (w.nbits >= 8) {
-        w.out.push_byte((w.acc & 0xFF).to_u8())
+        if bw_ensure_spare(mut w, 1) {
+            w.out.push_byte((w.acc & 0xFF).to_u8())
+        }
         w.acc = w.acc >> 8
         w.nbits -= 8
     }
@@ -194,7 +246,7 @@ priv fn bw_flush_bytes(mut w: BitWriter) {
 /// Append a byte-aligned slice after flushing buffered bytes.
 priv fn bw_write_aligned_bytes(mut w: BitWriter, bytes: [u8]) {
     bw_flush_bytes(mut w)
-    if bytes.len() > 0 {
+    if bytes.len() > 0 && bw_ensure_spare(mut w, bytes.len()) {
         w.out.push_bytes(bytes)
     }
 }
@@ -215,8 +267,20 @@ priv fn bw_bit_len(w: BitWriter) -> u64 {
 /// Flush any final partial byte (zero-padded) and return the backing Bytes buffer.
 priv fn bw_finish_bytes(move w: BitWriter) -> std.bytes.Bytes {
     bw_flush_bytes(mut w)
-    if w.nbits > 0 {
+    if w.nbits > 0 && bw_ensure_spare(mut w, 1) {
         w.out.push_byte((w.acc & 0xFF).to_u8())
+    }
+    w.out
+}
+
+/// Flush any final partial byte and return the backing Bytes buffer, failing if `max_bytes` overflowed.
+priv fn bw_try_finish_bytes(move w: BitWriter) -> std.bytes.Bytes fails { Error } {
+    bw_flush_bytes(mut w)
+    if w.nbits > 0 && bw_ensure_spare(mut w, 1) {
+        w.out.push_byte((w.acc & 0xFF).to_u8())
+    }
+    if w.overflowed {
+        fail .OutputTooLarge
     }
     w.out
 }

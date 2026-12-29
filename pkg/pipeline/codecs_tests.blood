@@ -1167,52 +1167,105 @@ test "swizzle_bgr24_to_rgb24_row 4-pixel batch matches scalar across odd widths"
     }
 }
 
+priv fn check_parallel_png_strips_exact() -> () needs { std.tasks.Tasks } fails { Error } {
+    let w: u32 = 512
+    let h: u32 = 512
+    let rgb = make_rgb_pattern(w, h)
+    let meta = FrameMeta { width: w, height: h, format: .Rgb8 }
+    let levels: [fastconv.domain.CompressionLevel; 3] = [.Fast, .Balanced, .Best]
+    for lvl in levels {
+        let out_par = std.bytes.Bytes.new()
+        let pb_par = PeakBudget.from_limit(64 * 1024 * 1024)
+        encode_png_into_with_options(
+            "par.png",
+            rgb.view_of(),
+            meta,
+            .Lossless,
+            lvl,
+            4u32,
+            mut out_par,
+            mut pb_par,
+            .None,
+        )?
+        // Output ledger charge must remain live after moving png_vec into out_par.
+        assert pb_par.live() >= out_par.cap() && pb_par.live() >= out_par.len() && pb_par.live() > 0
+        let dec_par = std.bytes.Bytes.new()
+        let pb_dec = PeakBudget.from_limit(64 * 1024 * 1024)
+        let dm = decode_png_into("par.png", out_par.view_of(), mut dec_par, mut pb_dec, .None)?
+        assert dm == meta
+        assert dec_par.view_of() == rgb.view_of()
+
+        // Verify single-worker streaming path produces identical pixels and retains output charge.
+        let out_seq = std.bytes.Bytes.new()
+        let pb_seq = PeakBudget.from_limit(64 * 1024 * 1024)
+        encode_png_into_with_options(
+            "seq.png",
+            rgb.view_of(),
+            meta,
+            .Lossless,
+            lvl,
+            1u32,
+            mut out_seq,
+            mut pb_seq,
+            .None,
+        )?
+        assert pb_seq.live() >= out_seq.cap() && pb_seq.live() >= out_seq.len() && pb_seq.live() > 0
+        let dec_seq = std.bytes.Bytes.new()
+        let pb_dseq = PeakBudget.from_limit(64 * 1024 * 1024)
+        let dm2 = decode_png_into("seq.png", out_seq.view_of(), mut dec_seq, mut pb_dseq, .None)?
+        assert dm2 == meta
+        assert dec_seq.view_of() == rgb.view_of()
+    }
+    // Tight budget (enough for streaming, smaller than parallel strip peak) falls back cleanly to streaming.
+    let out_tight = std.bytes.Bytes.new()
+    let pb_tight = PeakBudget.from_limit(4 * 1024 * 1024)
+    encode_png_into_with_options(
+        "tight.png",
+        rgb.view_of(),
+        meta,
+        .Lossless,
+        .Fast,
+        4u32,
+        mut out_tight,
+        mut pb_tight,
+        .None,
+    )?
+    assert pb_tight.live() >= out_tight.cap() && pb_tight.live() >= out_tight.len() && pb_tight.live() > 0
+    assert pb_tight.peak() <= pb_tight.limit()
+    let dec_tight = std.bytes.Bytes.new()
+    let pb_dt = PeakBudget.from_limit(64 * 1024 * 1024)
+    let dm3 = decode_png_into("tight.png", out_tight.view_of(), mut dec_tight, mut pb_dt, .None)?
+    assert dm3 == meta
+    assert dec_tight.view_of() == rgb.view_of()
+
+    // Cancelled token aborts parallel PNG encode cleanly.
+    let cs = std.tasks.CancelSource.new()
+    cs.cancel()
+    let out_c = std.bytes.Bytes.new()
+    let pb_c = PeakBudget.from_limit(64 * 1024 * 1024)
+    let c_res = try {
+        encode_png_into_with_options(
+            "cancel.png",
+            rgb.view_of(),
+            meta,
+            .Lossless,
+            .Fast,
+            4u32,
+            mut out_c,
+            mut pb_c,
+            .Some(cs.token()),
+        )?
+    }
+    assert c_res is .Err(.Cancelled)
+    assert pb_c.live() == 0
+    cs.close()
+}
+
 test "parallel 4-strip PNG encode matches pixels exact across Fast, Balanced, and Best" {
     provide { std.tasks.PoolTasks } {
-        let w: u32 = 512
-        let h: u32 = 512
-        let rgb = make_rgb_pattern(w, h)
-        let meta = FrameMeta { width: w, height: h, format: .Rgb8 }
-        let levels: [fastconv.domain.CompressionLevel; 3] = [.Fast, .Balanced, .Best]
-        for lvl in levels {
-            let out_par = std.bytes.Bytes.new()
-            let pb_par = PeakBudget.from_limit(64 * 1024 * 1024)
-            encode_png_into_with_options(
-                "par.png",
-                rgb.view_of(),
-                meta,
-                .Lossless,
-                lvl,
-                4u32,
-                mut out_par,
-                mut pb_par,
-                .None,
-            )?
-            let dec_par = std.bytes.Bytes.new()
-            let pb_dec = PeakBudget.from_limit(64 * 1024 * 1024)
-            let dm = decode_png_into("par.png", out_par.view_of(), mut dec_par, mut pb_dec, .None)?
-            assert dm == meta
-            assert dec_par.view_of() == rgb.view_of()
-
-            // Verify single-worker streaming path produces identical pixels too.
-            let out_seq = std.bytes.Bytes.new()
-            let pb_seq = PeakBudget.from_limit(64 * 1024 * 1024)
-            encode_png_into_with_options(
-                "seq.png",
-                rgb.view_of(),
-                meta,
-                .Lossless,
-                lvl,
-                1u32,
-                mut out_seq,
-                mut pb_seq,
-                .None,
-            )?
-            let dec_seq = std.bytes.Bytes.new()
-            let pb_dseq = PeakBudget.from_limit(64 * 1024 * 1024)
-            let dm2 = decode_png_into("seq.png", out_seq.view_of(), mut dec_seq, mut pb_dseq, .None)?
-            assert dm2 == meta
-            assert dec_seq.view_of() == rgb.view_of()
-        }
+        check_parallel_png_strips_exact()?
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        check_parallel_png_strips_exact()?
     }
 }

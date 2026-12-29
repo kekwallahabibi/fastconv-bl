@@ -171,6 +171,25 @@ priv fn decode_huffman_block(
             if sym == 256 {
                 return
             }
+            if sym >= 257 {
+                let lidx = (sym - 257).to_u64()
+                if lidx >= 29 {
+                    fail .InvalidCode
+                }
+                let extra = LENGTH_EXTRA[lidx].to_u32()
+                let _ = br_read(mut r, input, extra)?
+                let dsym = decode_symbol(dist, mut r, input)?
+                let didx = dsym.to_u64()
+                if didx >= 30 {
+                    fail .InvalidCode
+                }
+                let dbase = DIST_BASE[didx].to_u64()
+                let dextra = DIST_EXTRA[didx].to_u32()
+                let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
+                if distance == 0 || distance > out.len() {
+                    fail .InvalidDistanceTooFar
+                }
+            }
             fail .OutputTooLarge
         }
         let batch = std.num.min(cur_spare, max_rem)
