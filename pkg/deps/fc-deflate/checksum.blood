@@ -1,8 +1,7 @@
 namespace fc.deflate
 
-/// Largest chunk processed by Adler-32 between modulo reductions (zlib NMAX).
-/// Keeps worst-case all-0xFF sums below u32.MAX when starting from reduced sums.
-priv const ADLER_CHUNK: u64 = 5552
+/// Largest 32-byte-aligned chunk processed by SIMD Adler-32 between modulo reductions (`173 * 32 <= 5552`).
+priv const ADLER_CHUNK_VEC: u64 = 5536
 
 /// Adler-32 prime modulus (largest prime below 2^16).
 priv const ADLER_MOD: u32 = 65521
@@ -319,49 +318,66 @@ pub fn crc32(data: [u8]) -> u32 {
     crc32_update(0, data)
 }
 
-/// Continue an Adler-32 checksum over `data` with 5552-byte modulo batching.
+/// Continue an Adler-32 checksum over `data` using SIMD `i16x16.widen_u8` + `madd`
+/// with 5536-byte (173 * 32) modulo batching.
+@overflow(wrap)
 pub fn adler32_update(adler: u32, data: [u8]) -> u32 {
     // Reduce incoming sums so even arbitrary unreduced seeds cannot overflow u32 inside a chunk.
     let a: u32 = (adler & 0xFFFF) % ADLER_MOD
     let b: u32 = (adler >> 16) % ADLER_MOD
     let i: u64 = 0
     let n = data.len()
-    while (i < n) {
-        let end = std.num.min(i + ADLER_CHUNK, n)
-        while (i + 8 <= end) {
-            let b0 = data[i].to_u32()
-            let b1 = data[i + 1].to_u32()
-            let b2 = data[i + 2].to_u32()
-            let b3 = data[i + 3].to_u32()
-            let b4 = data[i + 4].to_u32()
-            let b5 = data[i + 5].to_u32()
-            let b6 = data[i + 6].to_u32()
-            let b7 = data[i + 7].to_u32()
-            a += b0
-            b += a
-            a += b1
-            b += a
-            a += b2
-            b += a
-            a += b3
-            b += a
-            a += b4
-            b += a
-            a += b5
-            b += a
-            a += b6
-            b += a
-            a += b7
-            b += a
-            i += 8
+    let w_hi = std.simd.i16x16.from_array([
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    ])
+    let w_lo = std.simd.i16x16.from_array([
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+    ])
+    let ones = std.simd.i16x16.splat(1i16)
+    let mod64 = ADLER_MOD.to_u64()
+    while (i + 32 <= n) {
+        let max_end = i + ADLER_CHUNK_VEC
+        let end = if max_end < n { max_end } else { n }
+        let s1_vec = std.simd.i32x8.splat(0i32)
+        let s1_pref = std.simd.i32x8.splat(0i32)
+        let s2_acc = std.simd.i32x8.splat(0i32)
+        let blocks: u64 = 0
+        while (i + 32 <= end) {
+            let v0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(data, i))
+            let v1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(data, i + 16))
+            s1_pref = std.simd.i32x8.wrapping_add(s1_pref, s1_vec)
+            let p1 = std.simd.i32x8.wrapping_add(
+                std.simd.i16x16.madd(v0, ones),
+                std.simd.i16x16.madd(v1, ones),
+            )
+            let p2 = std.simd.i32x8.wrapping_add(
+                std.simd.i16x16.madd(v0, w_hi),
+                std.simd.i16x16.madd(v1, w_lo),
+            )
+            s1_vec = std.simd.i32x8.wrapping_add(s1_vec, p1)
+            s2_acc = std.simd.i32x8.wrapping_add(s2_acc, p2)
+            i += 32
+            blocks += 1
         }
-        while (i < end) {
-            a += data[i].to_u32()
-            b += a
+        let s1_sum = std.simd.i32x8.reduce_add(s1_vec).to_u64()
+        let s1_pref_sum = std.simd.i32x8.reduce_add(s1_pref).to_u64()
+        let s2_tail = std.simd.i32x8.reduce_add(s2_acc).to_u64()
+        let bytes_done = blocks * 32
+        let a_next = a.to_u64() + s1_sum
+        let b_next = b.to_u64() + bytes_done * a.to_u64() + 32 * s1_pref_sum + s2_tail
+        a = (a_next % mod64).to_u32()
+        b = (b_next % mod64).to_u32()
+    }
+    if i < n {
+        let a_rem = a.to_u64()
+        let b_rem = b.to_u64()
+        while (i < n) {
+            a_rem += data[i].to_u64()
+            b_rem += a_rem
             i += 1
         }
-        a = a % ADLER_MOD
-        b = b % ADLER_MOD
+        a = (a_rem % mod64).to_u32()
+        b = (b_rem % mod64).to_u32()
     }
     (b << 16) | a
 }
@@ -369,4 +385,19 @@ pub fn adler32_update(adler: u32, data: [u8]) -> u32 {
 /// Compute the Adler-32 checksum of `data`; empty input returns 1.
 pub fn adler32(data: [u8]) -> u32 {
     adler32_update(1, data)
+}
+
+/// Combine two RFC 1950 Adler-32 checksums where `adler2` covers `len2` bytes following `adler1`.
+@overflow(wrap)
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let base = ADLER_MOD.to_u64()
+    let rem = len2 % base
+    let a1 = (adler1 & 0xFFFF).to_u64() % base
+    let b1 = (adler1 >> 16).to_u64() % base
+    let a2 = (adler2 & 0xFFFF).to_u64() % base
+    let b2 = (adler2 >> 16).to_u64() % base
+    let a_adj = (a1 + base - 1) % base
+    let sum1 = (a_adj + a2) % base
+    let sum2 = (b1 + b2 + ((rem * a_adj) % base)) % base
+    ((sum2 << 16) | sum1).to_u32()
 }

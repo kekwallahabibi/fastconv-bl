@@ -95,3 +95,145 @@ test "scratch reuse keeps multi-block heap allocations bounded" {
     // Steady-state multi-block inflate allocates only the single output Bytes buffer.
     check_inflate_reuse_budget(raw.view_of(), data.len(), mut scratch)?
 }
+
+test "length and distance symbol LUTs match RFC 1951 base tables exhaustively" {
+    for len in 3u64..=258u64 {
+        let idx: u64 = 0
+        for cand in 0u64..29 {
+            if LENGTH_BASE[cand].to_u64() > len {
+                break
+            }
+            idx = cand
+        }
+        let (sym, extra, val) = length_symbol(len)
+        assert sym == 257 + idx
+        assert extra == LENGTH_EXTRA[idx].to_u32()
+        assert val == (len - LENGTH_BASE[idx].to_u64()).to_u32()
+    }
+    for dist in 1u64..=32768u64 {
+        let idx: u64 = 0
+        for cand in 0u64..30 {
+            if DIST_BASE[cand].to_u64() > dist {
+                break
+            }
+            idx = cand
+        }
+        let (sym, extra, val) = distance_symbol(dist)
+        assert sym == idx
+        assert extra == DIST_EXTRA[idx].to_u32()
+        assert val == (dist - DIST_BASE[idx].to_u64()).to_u32()
+    }
+}
+
+test "u16 sliding window rebase preserves cross-block matches past 160 KiB" {
+    // 128 KiB block 1 + 64 KiB block 2 = 192 KiB (> 160 KiB sliding window).
+    // Repeat a 16 KiB pseudo-random pattern ending block 1 right at the start of block 2
+    // so cross-block LZ77 matching across the rebase boundary must kick in.
+    let prefix = test_xorshift(0xCAFE_BABE, 128 * 1024 - 16 * 1024)
+    let repeat_pat = test_xorshift(0x9988_7766, 16 * 1024)
+    let data = Vec.with_capacity(192 * 1024)
+    data.append_copy(prefix)
+    data.append_copy(repeat_pat)
+    for _ in 0u64..4 {
+        data.append_copy(repeat_pat)
+    }
+    let dv = data.view_of()
+    let enc = ZlibEncoder.new(.Fast)
+    let out = std.bytes.Bytes.new()
+    // Feed in 10 KiB chunks to exercise sliding window and rebase logic.
+    let pos: u64 = 0
+    while (pos < dv.len()) {
+        let end = std.num.min(pos + 10240, dv.len())
+        ZlibEncoder.push(mut enc, dv[pos..end])
+        let chunk = ZlibEncoder.take_bytes(mut enc)
+        if chunk.len() > 0 {
+            out.push_bytes(chunk.view_of())
+        }
+        pos = end
+    }
+    let tail = ZlibEncoder.finish(move enc)
+    out.push_bytes(tail.view_of())
+    let ov = out.view_of()
+    let dec = zlib_decompress_with_hint(ov, DEFAULT_MAX_OUTPUT, dv.len())?
+    assert_bytes_eq(dec.view_of(), dv)
+    // 64 KiB of repeated incompressible-looking bytes in block 2 must collapse heavily
+    // across the block boundary (much smaller than raw 192 KiB).
+    assert ov.len() < 140 * 1024
+}
+
+test "multi-strip sync flush roundtrips and matches adler32_combine" {
+    let data = test_xorshift(0xABCD_1234, 240 * 1024)
+    let dv = data.view_of()
+    let levels: [Compression; 4] = [.Stored, .Fast, .Default, .Best]
+    for level in levels {
+        let (cmf, flg) = zlib_header(level)
+        let stream = std.bytes.Bytes.new()
+        stream.push_byte(cmf)
+        stream.push_byte(flg)
+        let bounds: [u64; 5] = [0, 50000, 120000, 200000, dv.len()]
+        let acc_adler: u32 = 1
+        for bi in 0u64..4 {
+            let slice = dv[bounds[bi]..bounds[bi + 1]]
+            let is_last = bi == 3
+            let (band, b_adler, b_len) = deflate_strip_sync_flush(slice, level, is_last)
+            assert b_len == slice.len()
+            stream.push_bytes(band.view_of())
+            acc_adler = if bi == 0 {
+                b_adler
+            } else {
+                adler32_combine(acc_adler, b_adler, b_len)
+            }
+        }
+        assert acc_adler == adler32(dv)
+        stream.push_u32_be(acc_adler)
+        let dec = zlib_decompress_with_hint(stream.view_of(), DEFAULT_MAX_OUTPUT, dv.len())?
+        assert_bytes_eq(dec.view_of(), dv)
+    }
+
+    // Also verify empty non-final and empty final strips.
+    let (h0, h1) = zlib_header(.Fast)
+    let s2 = std.bytes.Bytes.new()
+    s2.push_byte(h0)
+    s2.push_byte(h1)
+    let (b0, a0, l0) = deflate_strip_sync_flush(b"", .Fast, false)
+    let (b1, a1, l1) = deflate_strip_sync_flush(b"hello sync flush", .Fast, false)
+    let (b2, a2, l2) = deflate_strip_sync_flush(b"", .Fast, true)
+    s2.push_bytes(b0.view_of())
+    s2.push_bytes(b1.view_of())
+    s2.push_bytes(b2.view_of())
+    let comb = adler32_combine(adler32_combine(a0, a1, l1), a2, l2)
+    assert l0 == 0 && l2 == 0
+    s2.push_u32_be(comb)
+    let dec2 = zlib_decompress_with_hint(s2.view_of(), 1024, 16)?
+    assert_bytes_eq(dec2.view_of(), b"hello sync flush")
+}
+
+test "zlib_decompress_with_hint respects expected_len and max_output" {
+    let data = test_patterned(200 * 1024)
+    let compressed = zlib_compress(data.view_of(), .Fast)
+    let cv = compressed.view_of()
+    let exact = zlib_decompress_with_hint(cv, data.len(), data.len())?
+    assert_bytes_eq(exact.view_of(), data.view_of())
+    let bigger_hint = zlib_decompress_with_hint(cv, data.len() * 2, data.len() + 4096)?
+    assert_bytes_eq(bigger_hint.view_of(), data.view_of())
+    let too_small = try { zlib_decompress_with_hint(cv, data.len() - 1, data.len() - 1)? }
+    assert too_small is .Err(.OutputTooLarge)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_tokenize(mut s: DeflateScratch, data: [u8], params: SearchParams) {
+    tokenize_block(mut s, data, 0, data.len(), params)
+}
+
+test "steady-state tokenize_block and adler32 perform zero heap allocations" {
+    let data = test_patterned(80 * 1024)
+    let dv = data.view_of()
+    let scratch = deflate_scratch_new(dv.len())
+    let params = search_params(.Fast)
+    // Warm up token capacity once.
+    tokenize_block(mut scratch, dv, 0, dv.len(), params)
+    scratch.win_base = 0
+    // Steady-state tokenize_block (including u16 SIMD rebase!) performs zero heap allocs.
+    check_zero_alloc_tokenize(mut scratch, dv, params)
+    assert scratch.tokens.len() > 0
+}

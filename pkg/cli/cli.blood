@@ -30,6 +30,7 @@ pub struct ConvertArgs {
     pub pnm_subtype: fastconv.domain.PnmSubtype
     pub quality: Option<u8>
     pub lossless: bool
+    pub compression_level: Option<fastconv.domain.CompressionLevel>
     pub threads: Option<u32>
     pub backend: fastconv.domain.BackendChoice
     pub durability: fastconv.domain.DurabilityPolicy
@@ -64,7 +65,7 @@ pub fn probe_help() -> str {
 
 /// Dedicated help text for `fastconv-bl convert`.
 pub fn convert_help() -> str {
-    "Usage:\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl convert <src_dir> <dst_dir> --to <fmt> [options]\n\nConvert a single Phase 1 image or WAV file, or batch-convert all top-level image\nfiles in <src_dir> into <dst_dir> (skipping dotfiles and subdirectories).\n\nOptions:\n  --to <fmt>            Target format (required for directories; inferred from file basename otherwise)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (batch defaults to physical cores bounded by RAM)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  --continue-on-error   Directory batch only: finish remaining files after an error (exits 1 if any failed)\n  --durable             Call fsync + parent-dir sync before completing publication\n  -h, --help            Show this help message\n\nOverwrite & error policy:\n  Refuses to overwrite any existing output file, symlink, or hardlink.\n  Directory batches default to fail-fast and validate inputs/aliases/collisions before creating <dst_dir>.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav (single-file only)\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
+    "Usage:\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl convert <src_dir> <dst_dir> --to <fmt> [options]\n\nConvert a single Phase 1 image or WAV file, or batch-convert all top-level image\nfiles in <src_dir> into <dst_dir> (skipping dotfiles and subdirectories).\n\nOptions:\n  --to <fmt>            Target format (required for directories; inferred from file basename otherwise)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --compression-level <fast|balanced|best>\n                        PNG compression effort preset (default: fast)\n  --threads <1..256>    Override worker thread count (batch defaults to physical cores bounded by RAM)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  --continue-on-error   Directory batch only: finish remaining files after an error (exits 1 if any failed)\n  --durable             Call fsync + parent-dir sync before completing publication\n  -h, --help            Show this help message\n\nOverwrite & error policy:\n  Refuses to overwrite any existing output file, symlink, or hardlink.\n  Directory batches default to fail-fast and validate inputs/aliases/collisions before creating <dst_dir>.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav (single-file only)\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
 }
 
 /// Lowercase ASCII characters in `s` without affecting non-ASCII bytes.
@@ -180,6 +181,17 @@ pub fn parse_phase1_target_format(raw: str) -> TargetFormat fails { Error } {
     }
 }
 
+/// Validate `--compression-level` strictly: `fast`, `balanced`, or `best`.
+pub fn parse_compression_level(raw: str) -> fastconv.domain.CompressionLevel fails { Error } {
+    let norm = ascii_lower(raw.trim())
+    match norm {
+        "fast" => .Fast,
+        "balanced" => .Balanced,
+        "best" => .Best,
+        _ => fail cli_err("invalid --compression-level '$raw' (expected fast, balanced, or best)"),
+    }
+}
+
 /// Validate `--backend` strictly: only `cpu` and `auto` are implemented in Phase 1.
 pub fn parse_backend(raw: str) -> fastconv.domain.BackendChoice fails { Error } {
     let norm = ascii_lower(raw.trim())
@@ -241,6 +253,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     let to_raw: Option<str> = .None
     let quality: Option<u8> = .None
     let lossless = false
+    let compression_level: Option<fastconv.domain.CompressionLevel> = .None
     let threads: Option<u32> = .None
     let backend_opt: Option<fastconv.domain.BackendChoice> = .None
     let durable = false
@@ -292,6 +305,13 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
                         fail cli_err("duplicate flag --lossless")
                     }
                     lossless = true
+                },
+                "--compression-level" => {
+                    if compression_level.is_some() {
+                        fail cli_err("duplicate flag --compression-level")
+                    }
+                    let v = take_flag_value(args, mut i, "--compression-level", inline_val)?
+                    compression_level = .Some(parse_compression_level(v)?)
                 },
                 "--threads" => {
                     if threads.is_some() {
@@ -380,6 +400,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
         pnm_subtype: pnm_subtype,
         quality: quality,
         lossless: lossless,
+        compression_level: compression_level,
         threads: threads,
         backend: backend,
         durability: durability,
@@ -515,11 +536,16 @@ pub fn build_conversion_plan(
                 let s = image_format_label(img.format)
                 fail cli_err("input format '$s' is not supported in Phase 1")
             }
-            fastconv.domain.plan_image(
+            if args.compression_level.is_some() && dst_fmt != .Png {
+                fail cli_err("--compression-level is only supported for PNG output")
+            }
+            let comp_level = args.compression_level ?? .Fast
+            fastconv.domain.plan_image_with_level(
                 img.format,
                 dst_fmt,
                 args.lossless,
                 args.quality,
+                comp_level,
                 args.backend,
             ) catch {
                 err => fail cli_err(domain_error_message(err)),
@@ -534,6 +560,9 @@ pub fn build_conversion_plan(
             }
             if args.lossless {
                 fail cli_err("--lossless is not supported for WAV audio")
+            }
+            if args.compression_level.is_some() {
+                fail cli_err("--compression-level is not supported for WAV audio")
             }
             fastconv.domain.plan_audio(dst_fmt, .Some(.Pcm), args.backend) catch {
                 err => fail cli_err(domain_error_message(err)),

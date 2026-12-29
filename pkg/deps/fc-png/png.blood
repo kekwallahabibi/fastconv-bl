@@ -543,9 +543,22 @@ priv fn read_kind(src: [u8], at: u64) -> [u8; 4] {
     [src[at], src[at + 1], src[at + 2], src[at + 3]]
 }
 
-/// Copy `count` bytes from `src[src_at..]` into `dst[dst_at..]` (caller bounds-checks).
+/// Copy `count` bytes from `src[src_at..]` into `dst[dst_at..]` using `u8x32` SIMD chunks
+/// (caller bounds-checks both ranges).
 priv fn copy_slice_range(mut dst: [u8], dst_at: u64, src: [u8], src_at: u64, count: u64) {
-    for i in 0u64..count {
+    let i: u64 = 0
+    while (i + 32 <= count) {
+        let v = std.simd.u8x32.load(src, src_at + i)
+        std.simd.u8x32.store(v, mut dst, dst_at + i)
+        i += 32
+    }
+    while (i + 8 <= count) {
+        let w = std.bytes.load_u64_le(src, src_at + i)
+        std.bytes.store_u64_le_slice(mut dst, dst_at + i, w)
+        i += 8
+    }
+    while (i < count) {
         dst[dst_at + i] = src[src_at + i]
+        i += 1
     }
 }

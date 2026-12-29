@@ -1147,3 +1147,72 @@ test "grayscale jpeg decode reserves second input copy while dec and ldec coexis
         assert ok_pb.live() == 64
     }
 }
+
+test "swizzle_bgr24_to_rgb24_row 4-pixel batch matches scalar across odd widths" {
+    let widths: [u64; 8] = [0, 1, 2, 3, 4, 5, 7, 19]
+    for w in widths {
+        let len = w * 3
+        let src = Vec.with_capacity(len)
+        for i in 0u64..len {
+            src.push(((i * 37 + 13) & 255).to_u8())
+        }
+        let dst = Vec.filled(len, 0u8)
+        swizzle_bgr24_to_rgb24_row(src.view_of(), mut dst.view_of_mut(), w)
+        for x in 0u64..w {
+            let p = x * 3
+            assert dst[p] == src[p + 2]
+            assert dst[p + 1] == src[p + 1]
+            assert dst[p + 2] == src[p]
+        }
+    }
+}
+
+test "parallel 4-strip PNG encode matches pixels exact across Fast, Balanced, and Best" {
+    provide { std.tasks.PoolTasks } {
+        let w: u32 = 512
+        let h: u32 = 512
+        let rgb = make_rgb_pattern(w, h)
+        let meta = FrameMeta { width: w, height: h, format: .Rgb8 }
+        let levels: [fastconv.domain.CompressionLevel; 3] = [.Fast, .Balanced, .Best]
+        for lvl in levels {
+            let out_par = std.bytes.Bytes.new()
+            let pb_par = PeakBudget.from_limit(64 * 1024 * 1024)
+            encode_png_into_with_options(
+                "par.png",
+                rgb.view_of(),
+                meta,
+                .Lossless,
+                lvl,
+                4u32,
+                mut out_par,
+                mut pb_par,
+                .None,
+            )?
+            let dec_par = std.bytes.Bytes.new()
+            let pb_dec = PeakBudget.from_limit(64 * 1024 * 1024)
+            let dm = decode_png_into("par.png", out_par.view_of(), mut dec_par, mut pb_dec, .None)?
+            assert dm == meta
+            assert dec_par.view_of() == rgb.view_of()
+
+            // Verify single-worker streaming path produces identical pixels too.
+            let out_seq = std.bytes.Bytes.new()
+            let pb_seq = PeakBudget.from_limit(64 * 1024 * 1024)
+            encode_png_into_with_options(
+                "seq.png",
+                rgb.view_of(),
+                meta,
+                .Lossless,
+                lvl,
+                1u32,
+                mut out_seq,
+                mut pb_seq,
+                .None,
+            )?
+            let dec_seq = std.bytes.Bytes.new()
+            let pb_dseq = PeakBudget.from_limit(64 * 1024 * 1024)
+            let dm2 = decode_png_into("seq.png", out_seq.view_of(), mut dec_seq, mut pb_dseq, .None)?
+            assert dm2 == meta
+            assert dec_seq.view_of() == rgb.view_of()
+        }
+    }
+}

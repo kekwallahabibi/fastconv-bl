@@ -49,7 +49,7 @@ test "help texts match Phase 1 implemented surface only" {
     assert convert_help().contains("--continue-on-error")
     assert convert_help().contains("--durable")
     assert convert_help().contains("Refuses to overwrite")
-    assert !convert_help().contains("--compression-level")
+    assert convert_help().contains("--compression-level")
     assert !convert_help().contains("--chroma")
     assert !convert_help().contains("--overwrite")
 }
@@ -246,7 +246,7 @@ test "build_conversion_plan delegates domain legality and rejects cross-family c
     })
     let c_png_to_bmp = parse_convert_args(["a.png", "b.bmp", "--lossless"])?
     let p1 = build_conversion_plan(img_media, c_png_to_bmp)?
-    assert p1.as_plan() is .ImageCpu { source: .Png, target: .Bmp, compression: .Lossless }
+    assert p1.as_plan() is .ImageCpu { source: .Png, target: .Bmp, compression: .Lossless, compression_level: .Fast }
 
     let c_png_to_jpg_ll = parse_convert_args(["a.png", "b.jpg", "--lossless"])?
     assert (try { build_conversion_plan(img_media, c_png_to_jpg_ll)? }) is .Err(_)
@@ -269,4 +269,31 @@ test "build_conversion_plan delegates domain legality and rejects cross-family c
     let c_wav_ok = parse_convert_args(["a.wav", "b.wav"])?
     let p2 = build_conversion_plan(aud_media, c_wav_ok)?
     assert p2.as_plan() is .AudioCpu { codec: .Pcm, target: .Wav }
+
+    // --compression-level parsing, help parity, and target gating.
+    let help = convert_help()
+    assert help.contains("--compression-level")
+    assert !help.contains("--chroma")
+
+    let c_def = parse_convert_args(["a.bmp", "b.png"])?
+    let p_def = build_conversion_plan(img_media, c_def)?
+    assert p_def.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Fast }
+
+    let c_bal = parse_convert_args(["a.bmp", "b.png", "--compression-level", "balanced"])?
+    let p_bal = build_conversion_plan(img_media, c_bal)?
+    assert p_bal.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Balanced }
+
+    let c_best = parse_convert_args(["a.bmp", "b.png", "--compression-level=best"])?
+    let p_best = build_conversion_plan(img_media, c_best)?
+    assert p_best.as_plan() is .ImageCpu { source: .Png, target: .Png, compression: .Default, compression_level: .Best }
+
+    let c_bad_lvl = try { parse_convert_args(["a.bmp", "b.png", "--compression-level", "ultra"])? }
+    assert c_bad_lvl is .Err(_)
+    let c_dup_lvl = try { parse_convert_args(["a.bmp", "b.png", "--compression-level", "fast", "--compression-level", "best"])? }
+    assert c_dup_lvl is .Err(_)
+
+    let c_jpg_lvl = parse_convert_args(["a.png", "b.jpg", "--compression-level", "fast"])?
+    assert (try { build_conversion_plan(img_media, c_jpg_lvl)? }) is .Err(_)
+    let c_wav_lvl = parse_convert_args(["a.wav", "b.wav", "--compression-level", "fast"])?
+    assert (try { build_conversion_plan(aud_media, c_wav_lvl)? }) is .Err(_)
 }

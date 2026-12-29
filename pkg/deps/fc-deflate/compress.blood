@@ -21,11 +21,14 @@ priv const HASH_SIZE: u64 = 1u64 << 15
 /// Hash slot mask.
 priv const HASH_MASK: u64 = HASH_SIZE - 1
 
-/// Probe limit before recycling a clustered home slot.
-priv const MAX_PROBES: u64 = 64
+/// Maximum position relative to `win_base` before rebasing `u16` matcher tables (`+1` stays `<= 65535`).
+priv const MATCHER_REBASE_LIMIT: u64 = 65534 - MAX_MATCH
 
-/// Input bytes gathered per token block.
+/// Input bytes gathered per token block (exact multiple of `WINDOW` for zero-shift `prev` ring rebase).
 priv const BLOCK_INPUT: u64 = 128 * 1024
+
+/// Sliding pending buffer capacity (`32 KiB` retained history + `128 KiB` current block).
+priv const PENDING_CAP: u64 = WINDOW + BLOCK_INPUT
 
 /// Maximum payload bytes in a single stored block.
 priv const MAX_STORED: u64 = 65535
@@ -87,34 +90,29 @@ priv fn match_len(data: [u8], a: u64, b: u64, max_len: u64) -> u64 {
     len
 }
 
-/// Map a match length (3..=258) to `(symbol, extra_bits, extra_value)`.
+/// Map a match length (3..=258) to `(symbol, extra_bits, extra_value)` in O(1) via `LEN_SYM`.
 priv fn length_symbol(len: u64) -> (u64, u32, u32) {
-    let idx: u64 = 0
-    for cand in 0u64..29 {
-        if LENGTH_BASE[cand].to_u64() > len {
-            break
-        }
-        idx = cand
-    }
+    let idx = LEN_SYM[len].to_u64()
     (257 + idx, LENGTH_EXTRA[idx].to_u32(), (len - LENGTH_BASE[idx].to_u64()).to_u32())
 }
 
-/// Map a match distance (1..=32768) to `(symbol, extra_bits, extra_value)`.
+/// Map a match distance (1..=32768) to `(symbol, extra_bits, extra_value)` in O(1) via `DIST_SYM_LO`/`DIST_SYM_HI`.
 priv fn distance_symbol(dist: u64) -> (u64, u32, u32) {
-    let idx: u64 = 0
-    for cand in 0u64..30 {
-        if DIST_BASE[cand].to_u64() > dist {
-            break
-        }
-        idx = cand
+    let d = dist - 1
+    let idx: u64 = if d < 256 {
+        DIST_SYM_LO[d].to_u64()
+    } else {
+        DIST_SYM_HI[d >> 7].to_u64()
     }
     (idx, DIST_EXTRA[idx].to_u32(), (dist - DIST_BASE[idx].to_u64()).to_u32())
 }
 
 /// Reusable encoder scratch buffers eliminating per-block allocations across multi-block inputs.
+/// `head` (64 KiB) + `prev` (64 KiB) = 128 KiB total (`Vec<u16>`), fitting inside a 256 KiB L2 cache.
 priv struct DeflateScratch {
-    priv head: Vec<u64>
-    priv prev: Vec<u64>
+    priv head: Vec<u16>
+    priv prev: Vec<u16>
+    priv win_base: u64
     priv tokens: Vec<u32>
     priv litlen_freq: Vec<u32>
     priv dist_freq: Vec<u32>
@@ -159,8 +157,9 @@ priv fn deflate_scratch_new(token_cap: u64) -> DeflateScratch {
     let fixed_dist_codes = Vec.with_capacity(32)
     canonical_codes_into(fixed_dist_lens.view_of(), mut fixed_dist_codes, mut counts, mut next_code)
     DeflateScratch {
-        head: Vec.filled(HASH_SIZE, 0u64),
-        prev: Vec.filled(WINDOW, 0u64),
+        head: Vec.filled(HASH_SIZE, 0u16),
+        prev: Vec.filled(WINDOW, 0u16),
+        win_base: 0u64,
         tokens: Vec.with_capacity(token_cap),
         litlen_freq: Vec.filled(MAX_LITLEN_SYMS, 0u32),
         dist_freq: Vec.filled(30, 0u32),
@@ -189,51 +188,37 @@ priv fn deflate_scratch_new(token_cap: u64) -> DeflateScratch {
     }
 }
 
-/// Probe for the newest in-window position sharing the 3-byte hash at `pos`.
-priv fn matcher_find(s: DeflateScratch, data: [u8], pos: u64) -> Option<u64> {
-    if data.len() - pos < MIN_MATCH {
-        return .None
+/// Saturating SIMD rebase of L2-resident `u16` `head` and `prev` tables by `shift` positions,
+/// preserving exact 32 KiB sliding history without clearing matcher state.
+priv fn rebase_matcher(mut s: DeflateScratch, shift: u64) {
+    let sv = std.simd.u16x16.splat(shift.to_u16())
+    let hslice = s.head.view_of_mut()
+    let i: u64 = 0
+    while (i < HASH_SIZE) {
+        let v = std.simd.u16x16.load_slice(hslice, i)
+        std.simd.u16x16.store_slice(std.simd.u16x16.sat_sub(v, sv), mut hslice, i)
+        i += 16
     }
-    let h = hash3(data, pos)
-    let slot = h
-    for _ in 0u64..MAX_PROBES {
-        let value = s.head[slot]
-        if value == 0 {
-            return .None
-        }
-        let cand = value - 1
-        if cand + WINDOW >= pos && hash3(data, cand) == h {
-            return .Some(cand)
-        }
-        slot = (slot + 1) & HASH_MASK
+    let pslice = s.prev.view_of_mut()
+    let j: u64 = 0
+    while (j < WINDOW) {
+        let v = std.simd.u16x16.load_slice(pslice, j)
+        std.simd.u16x16.store_slice(std.simd.u16x16.sat_sub(v, sv), mut pslice, j)
+        j += 16
     }
-    .None
+    s.win_base += shift
 }
 
-/// Insert `pos` into the open-addressing hash table and chain any previous match.
+/// Insert `pos` into the direct-mapped hash table and chain the previous entry.
+/// Caller guarantees `pos >= s.win_base` and `pos - s.win_base < 65535`.
 priv fn matcher_insert(mut s: DeflateScratch, data: [u8], pos: u64) {
     if data.len() - pos < MIN_MATCH {
         return
     }
     let h = hash3(data, pos)
-    let slot = h
-    for _ in 0u64..MAX_PROBES {
-        let value = s.head[slot]
-        if value == 0 || (value - 1) + WINDOW < pos {
-            s.head[slot] = pos + 1
-            s.prev[pos & WINDOW_MASK] = 0
-            return
-        }
-        let cand = value - 1
-        if hash3(data, cand) == h {
-            s.prev[pos & WINDOW_MASK] = value
-            s.head[slot] = pos + 1
-            return
-        }
-        slot = (slot + 1) & HASH_MASK
-    }
-    s.head[h] = pos + 1
-    s.prev[pos & WINDOW_MASK] = 0
+    let slot = pos & WINDOW_MASK
+    s.prev[slot] = s.head[h]
+    s.head[h] = (pos - s.win_base + 1).to_u16()
 }
 
 /// Find the longest match at `pos` ending strictly before `limit`, returning `(len, dist)`.
@@ -247,19 +232,27 @@ priv fn matcher_find_match(
     if limit - pos < MIN_MATCH {
         return (0, 0)
     }
-    let .Some(cand_init) = matcher_find(s, data, pos) else {
+    let h = hash3(data, pos)
+    let value = s.head[h]
+    if value == 0 {
         return (0, 0)
     }
-    let cand = cand_init
+    let base = s.win_base
+    let cand = base + (value.to_u64() - 1)
     let max_len = std.num.min(MAX_MATCH, limit - pos)
     let best_len: u64 = MIN_MATCH - 1
     let best_dist: u64 = 0
+    let b0 = data[pos]
+    let b1 = data[pos + 1]
     for _ in 0u64..params.max_chain {
+        if cand >= pos {
+            break
+        }
         let dist = pos - cand
         if dist > WINDOW {
             break
         }
-        if data[cand + best_len] == data[pos + best_len] {
+        if data[cand + best_len] == data[pos + best_len] && data[cand] == b0 && data[cand + 1] == b1 {
             let len = match_len(data, cand, pos, max_len)
             if len > best_len {
                 best_len = len
@@ -273,7 +266,7 @@ priv fn matcher_find_match(
         if previous == 0 {
             break
         }
-        cand = previous - 1
+        cand = base + (previous.to_u64() - 1)
     }
     if best_len >= MIN_MATCH {
         (best_len, best_dist)
@@ -282,7 +275,7 @@ priv fn matcher_find_match(
     }
 }
 
-/// Tokenize `data[start..end]` into `s.tokens`, preserving hash history across blocks.
+/// Tokenize `data[start..end]` into `s.tokens`, preserving 32 KiB sliding hash history across blocks.
 priv fn tokenize_block(
     mut s: DeflateScratch,
     data: [u8],
@@ -293,6 +286,10 @@ priv fn tokenize_block(
     s.tokens.clear()
     let pos = start
     while (pos < end) {
+        if pos - s.win_base >= MATCHER_REBASE_LIMIT {
+            let shift = (pos - s.win_base) - WINDOW
+            rebase_matcher(mut s, shift)
+        }
         let (len, dist) = matcher_find_match(s, data, pos, end, params)
         if len < MIN_MATCH {
             matcher_insert(mut s, data, pos)
@@ -321,11 +318,9 @@ priv fn tokenize_block(
     }
 }
 
-/// Write one canonical Huffman symbol MSB-first into the LSB-first BitWriter.
+/// Write one pre-reversed canonical Huffman symbol directly into the LSB-first BitWriter.
 priv fn write_huff_sym(mut w: BitWriter, codes: [u16], lens: [u8], sym: u64) {
-    let len = lens[sym]
-    let rev = reverse_bits(codes[sym], len)
-    bw_write(mut w, rev.to_u32(), len.to_u32())
+    bw_write(mut w, codes[sym].to_u32(), lens[sym].to_u32())
 }
 
 /// Index one past the last non-zero code length, at least `minimum`.
@@ -693,10 +688,10 @@ priv fn deflate_fixed_table_bytes() -> u64 {
 }
 
 /// Conservative working-memory byte bound for `zlib_compress(input, level)`
-/// (covers `head`, `prev`, bounded `tokens`, frequency/code/RLE/package-merge tables,
-/// and initial output capacity).
+/// (covers L2-resident `u16` `head`+`prev` = 128 KiB, bounded `tokens`, frequency/code/RLE/package-merge
+/// tables, and initial output capacity).
 pub fn zlib_compress_scratch_bytes(input_len: u64) -> u64 {
-    let tables = HASH_SIZE * 8 + WINDOW * 8
+    let tables = HASH_SIZE * 2 + WINDOW * 2
     let token_cap = std.num.min(BLOCK_INPUT, input_len)
     let tokens_bytes = std.u64.saturating_mul(token_cap, 4)
     let huff_and_pm = deflate_fixed_table_bytes()
@@ -723,6 +718,11 @@ pub fn deflate(input: [u8], level: Compression) -> Vec<u8> {
 }
 
 /// Compute the two-byte RFC 1950 zlib header for `level`.
+pub fn zlib_header(level: Compression) -> (u8, u8) {
+    zlib_header_bytes(level)
+}
+
+/// Compute the two-byte RFC 1950 zlib header for `level`.
 priv fn zlib_header_bytes(level: Compression) -> (u8, u8) {
     let flevel: u8 = match level {
         .Stored => 0,
@@ -738,14 +738,32 @@ priv fn zlib_header_bytes(level: Compression) -> (u8, u8) {
     (cmf, flg)
 }
 
-/// Clear LZ77 matcher tables so the next streamed block starts with no stale indices.
-priv fn clear_matcher(mut s: DeflateScratch) {
-    for i in 0u64..HASH_SIZE {
-        s.head[i] = 0u64
+/// Emit an RFC 1951 empty stored sync-flush block (`BFINAL=0, BTYPE=00`, byte-align, `00 00 FF FF`).
+priv fn emit_sync_flush(mut w: BitWriter) {
+    bw_write(mut w, 0, 1)
+    bw_write(mut w, 0, 2)
+    bw_align_to_byte(mut w)
+    bw_write(mut w, 0x0000u32, 16)
+    bw_write(mut w, 0xFFFFu32, 16)
+    bw_flush_bytes(mut w)
+}
+
+/// Zero `head`/`prev` tables and reset `win_base` (only used when shift exceeds `u16.MAX`).
+priv fn reset_matcher(mut s: DeflateScratch) {
+    let zero = std.simd.u16x16.splat(0u16)
+    let hslice = s.head.view_of_mut()
+    let i: u64 = 0
+    while (i < HASH_SIZE) {
+        std.simd.u16x16.store_slice(zero, mut hslice, i)
+        i += 16
     }
-    for i in 0u64..WINDOW {
-        s.prev[i] = 0u64
+    let pslice = s.prev.view_of_mut()
+    let j: u64 = 0
+    while (j < WINDOW) {
+        std.simd.u16x16.store_slice(zero, mut pslice, j)
+        j += 16
     }
+    s.win_base = 0u64
 }
 
 /// Compress `input` to an RFC 1950 zlib stream (CMF 0x78, FLEVEL per level, Adler-32 trailer).
@@ -760,14 +778,15 @@ pub fn zlib_compress(input: [u8], level: Compression) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Streaming RFC 1950 zlib encoder that compresses input in bounded blocks
-/// (`<= BLOCK_INPUT` bytes) so callers never stage whole frames in memory.
+/// Streaming RFC 1950 zlib encoder using a 160 KiB sliding window (`32 KiB` retained history
+/// + `128 KiB` current block) and L2-resident `u16` hash tables.
 pub struct ZlibEncoder {
     priv writer: BitWriter
     priv scratch: DeflateScratch
     priv level: Compression
     priv params: SearchParams
-    priv pending: Vec<u8>
+    priv pending: std.bytes.Bytes
+    priv block_start: u64
     priv adler: u32
 }
 
@@ -778,45 +797,94 @@ pub fn ZlibEncoder.new(level: Compression) -> ZlibEncoder {
     bw_write(mut w, cmf.to_u32(), 8)
     bw_write(mut w, flg.to_u32(), 8)
     let token_cap: u64 = if level == .Stored { 0 } else { BLOCK_INPUT }
+    let pend_cap: u64 = if level == .Stored { BLOCK_INPUT } else { PENDING_CAP }
     ZlibEncoder {
         writer: w,
         scratch: deflate_scratch_new(token_cap),
         level: level,
         params: search_params(level),
-        pending: Vec.with_capacity(BLOCK_INPUT),
+        pending: std.bytes.Bytes.with_capacity(pend_cap),
+        block_start: 0u64,
         adler: 1u32,
     }
 }
 
-priv fn zlib_encoder_flush_block(mut enc: ZlibEncoder, is_last: bool) {
-    let n = enc.pending.len()
-    if n == 0 && !is_last {
+priv fn flush_sliding_block(
+    mut writer: BitWriter,
+    mut scratch: DeflateScratch,
+    level: Compression,
+    params: SearchParams,
+    mut pending: std.bytes.Bytes,
+    mut block_start: u64,
+    is_last: bool,
+    sync_flush: bool,
+) {
+    let n = pending.len()
+    let data_len = n - block_start
+    if data_len == 0 && !is_last && !sync_flush {
         return
     }
-    if n == 0 {
-        if enc.level == .Stored {
-            write_stored(mut enc.writer, enc.pending.view_of(), 0, 0, true)
+    if data_len == 0 {
+        if is_last {
+            if level == .Stored {
+                write_stored(mut writer, pending.view_of(), block_start, n, true)
+            } else {
+                bw_write(mut writer, 1, 1)
+                bw_write(mut writer, 1, 2)
+                bw_write(mut writer, 0, 7)
+            }
+        } else if sync_flush {
+            emit_sync_flush(mut writer)
+        }
+        return
+    }
+    if level == .Stored {
+        write_stored(mut writer, pending.view_of(), block_start, n, is_last)
+        if !is_last && sync_flush {
+            emit_sync_flush(mut writer)
+        }
+        pending.clear()
+        block_start = 0u64
+        return
+    }
+    tokenize_block(mut scratch, pending.view_of(), block_start, n, params)
+    emit_block(mut writer, pending.view_of(), block_start, n, is_last, mut scratch)
+    if is_last {
+        pending.clear()
+        block_start = 0u64
+        return
+    }
+    if sync_flush {
+        emit_sync_flush(mut writer)
+        pending.clear()
+        block_start = 0u64
+        return
+    }
+    // Slide down by a multiple of WINDOW so `prev` ring indices stay invariant across blocks.
+    let keep = std.num.min(n, WINDOW)
+    let drop = n - keep
+    if drop > 0 {
+        if drop >= scratch.win_base {
+            let shift = drop - scratch.win_base
+            if shift >= 65535 {
+                reset_matcher(mut scratch)
+            } else if shift > 0 {
+                rebase_matcher(mut scratch, shift)
+            }
         } else {
-            bw_write(mut enc.writer, 1, 1)
-            bw_write(mut enc.writer, 1, 2)
-            bw_write(mut enc.writer, 0, 7)
+            reset_matcher(mut scratch)
         }
-        return
-    }
-    if enc.level == .Stored {
-        write_stored(mut enc.writer, enc.pending.view_of(), 0, n, is_last)
-    } else {
-        tokenize_block(mut enc.scratch, enc.pending.view_of(), 0, n, enc.params)
-        emit_block(mut enc.writer, enc.pending.view_of(), 0, n, is_last, mut enc.scratch)
-        if !is_last {
-            clear_matcher(mut enc.scratch)
+        scratch.win_base = 0u64
+        if keep > 0 {
+            pending.copy_within(0u64, drop, keep)
         }
+        pending.truncate(keep)
+        block_start = keep
     }
-    enc.pending.clear()
 }
 
-/// Feed bytes into the streaming zlib encoder, flushing independent non-final blocks
-/// whenever the bounded `BLOCK_INPUT` staging buffer fills.
+/// Feed bytes into the streaming zlib encoder, flushing blocks whenever `BLOCK_INPUT`
+/// new bytes accumulate while keeping 32 KiB of sliding LZ77 history across blocks.
 pub fn ZlibEncoder.push(mut enc: ZlibEncoder, data: [u8]) {
     if data.len() == 0 {
         return
@@ -825,14 +893,22 @@ pub fn ZlibEncoder.push(mut enc: ZlibEncoder, data: [u8]) {
     let pos: u64 = 0
     let total = data.len()
     while (pos < total) {
-        let space = BLOCK_INPUT - enc.pending.len()
+        let block_used = enc.pending.len() - enc.block_start
+        let space = BLOCK_INPUT - block_used
         let take = std.num.min(space, total - pos)
-        let prev_len = enc.pending.len()
-        enc.pending.resize_u8(prev_len + take, 0u8)
-        enc.pending.copy_from_slice(prev_len, data, pos, take)
+        enc.pending.push_bytes(data[pos..(pos + take)])
         pos += take
-        if enc.pending.len() == BLOCK_INPUT {
-            zlib_encoder_flush_block(mut enc, false)
+        if enc.pending.len() - enc.block_start == BLOCK_INPUT {
+            flush_sliding_block(
+                mut enc.writer,
+                mut enc.scratch,
+                enc.level,
+                enc.params,
+                mut enc.pending,
+                mut enc.block_start,
+                false,
+                false,
+            )
         }
     }
 }
@@ -851,8 +927,105 @@ pub fn ZlibEncoder.take_bytes(mut enc: ZlibEncoder) -> Vec<u8> {
 /// Emit the final block, flush trailing bits, append the Adler-32 trailer, and return
 /// any remaining compressed bytes not already drained via `take_bytes`.
 pub fn ZlibEncoder.finish(move enc: ZlibEncoder) -> Vec<u8> {
-    zlib_encoder_flush_block(mut enc, true)
+    flush_sliding_block(
+        mut enc.writer,
+        mut enc.scratch,
+        enc.level,
+        enc.params,
+        mut enc.pending,
+        mut enc.block_start,
+        true,
+        false,
+    )
     let out = bw_finish_bytes(move enc.writer)
     out.push_u32_be(enc.adler)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Streaming raw RFC 1951 strip encoder for parallel multi-strip zlib compression (`pigz`-style).
+///
+/// Emits no 2-byte zlib header or 4-byte Adler-32 trailer. Non-final strips end with a
+/// byte-aligned 5-byte empty stored sync-flush block (`0x00, 0x00, 0xFF, 0xFF`); the final
+/// strip ends with `BFINAL = 1`. Callers concatenate strip outputs and combine Adler-32 values
+/// with `adler32_combine`.
+pub struct ZlibStripEncoder {
+    priv writer: BitWriter
+    priv scratch: DeflateScratch
+    priv level: Compression
+    priv params: SearchParams
+    priv pending: std.bytes.Bytes
+    priv block_start: u64
+    priv adler: u32
+    priv raw_len: u64
+}
+
+/// Start a new raw RFC 1951 strip encoder with `initial_out_cap` output bytes pre-reserved.
+pub fn ZlibStripEncoder.new(level: Compression, initial_out_cap: u64) -> ZlibStripEncoder {
+    let token_cap: u64 = if level == .Stored { 0 } else { BLOCK_INPUT }
+    let pend_cap: u64 = if level == .Stored { BLOCK_INPUT } else { PENDING_CAP }
+    ZlibStripEncoder {
+        writer: bw_with_capacity(initial_out_cap),
+        scratch: deflate_scratch_new(token_cap),
+        level: level,
+        params: search_params(level),
+        pending: std.bytes.Bytes.with_capacity(pend_cap),
+        block_start: 0u64,
+        adler: 1u32,
+        raw_len: 0u64,
+    }
+}
+
+/// Feed uncompressed bytes into the strip encoder, preserving 32 KiB history across internal blocks.
+pub fn ZlibStripEncoder.push(mut enc: ZlibStripEncoder, data: [u8]) {
+    if data.len() == 0 {
+        return
+    }
+    enc.adler = adler32_update(enc.adler, data)
+    enc.raw_len += data.len()
+    let pos: u64 = 0
+    let total = data.len()
+    while (pos < total) {
+        let block_used = enc.pending.len() - enc.block_start
+        let space = BLOCK_INPUT - block_used
+        let take = std.num.min(space, total - pos)
+        enc.pending.push_bytes(data[pos..(pos + take)])
+        pos += take
+        if enc.pending.len() - enc.block_start == BLOCK_INPUT {
+            flush_sliding_block(
+                mut enc.writer,
+                mut enc.scratch,
+                enc.level,
+                enc.params,
+                mut enc.pending,
+                mut enc.block_start,
+                false,
+                false,
+            )
+        }
+    }
+}
+
+/// Finalize the strip returning `(deflate_bytes, strip_adler32, strip_raw_len)`.
+/// When `is_last == false`, appends a byte-aligned RFC 1951 empty stored sync-flush block.
+pub fn ZlibStripEncoder.finish(move enc: ZlibStripEncoder, is_last: bool) -> (Vec<u8>, u32, u64) {
+    flush_sliding_block(
+        mut enc.writer,
+        mut enc.scratch,
+        enc.level,
+        enc.params,
+        mut enc.pending,
+        mut enc.block_start,
+        is_last,
+        !is_last,
+    )
+    let out = bw_finish_bytes(move enc.writer)
+    (std.bytes.Bytes.into_vec(move out), enc.adler, enc.raw_len)
+}
+
+/// Compress a complete strip slice into a raw RFC 1951 band ending in sync-flush (if `!is_last`)
+/// or `BFINAL = 1` (if `is_last`). Returns `(deflate_bytes, strip_adler32, strip_raw_len)`.
+pub fn deflate_strip_sync_flush(data: [u8], level: Compression, is_last: bool) -> (Vec<u8>, u32, u64) {
+    let enc = ZlibStripEncoder.new(level, initial_deflate_cap(data.len(), level))
+    ZlibStripEncoder.push(mut enc, data)
+    ZlibStripEncoder.finish(move enc, is_last)
 }
