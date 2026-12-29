@@ -142,8 +142,7 @@ pub fn decode_png_into(
     FrameMeta { width: frame_info.width, height: frame_info.height, format: format }
 }
 
-/// Encode an 8-bit frame to PNG using `fc.png.StreamWriter` row-by-row streaming
-/// with cancellation polling between rows and guaranteed linear `abort` on failure.
+/// Encode an 8-bit frame to PNG using `CompressionLevel.Fast` and single-strip streaming.
 pub fn encode_png_into(
     path: str,
     pixels: [u8],
@@ -153,10 +152,49 @@ pub fn encode_png_into(
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.tasks.Tasks } fails { Error } {
+    encode_png_into_with_options(
+        path,
+        pixels,
+        meta,
+        compression,
+        .Fast,
+        1u32,
+        mut out,
+        mut pb,
+        cancel,
+    )?
+}
+
+/// Threshold (512 KiB) above which multi-worker PNG encodes split into parallel sync-flushed strips.
+priv const PNG_PARALLEL_STRIP_MIN_BYTES: u64 = 512 * 1024
+
+/// Maximum number of horizontal strips used during parallel PNG Deflate encoding.
+priv const PNG_MAX_PARALLEL_STRIPS: u64 = 4
+
+/// Encode an 8-bit frame to PNG honoring `CompressionLevel` and `max_workers`.
+///
+/// When `max_workers > 1 && raw_bytes >= 512 KiB && height >= 4` (and workspace fits in `pb`),
+/// encodes `W = min(max_workers, 4)` horizontal bands in parallel via `std.tasks.for_n_bounded`
+/// with RFC 1951 `Z_SYNC_FLUSH` + `adler32_combine`. Otherwise streams row-by-row via `StreamWriter`.
+pub fn encode_png_into_with_options(
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
+    max_workers: u32,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     check_cancelled(cancel)?
-    let png_comp: fc.png.Compression = match compression {
-        .Default | .Lossless => .Balanced,
-        .Lossy { .. } => fail png_encode_err(path, "lossy quality mode is not supported for PNG"),
+    if compression is .Lossy { .. } {
+        fail png_encode_err(path, "lossy quality mode is not supported for PNG")
+    }
+    let png_comp: fc.png.Compression = match compression_level {
+        .Fast => .Fast,
+        .Balanced => .Balanced,
+        .Best => .High,
     }
     let expected = meta.byte_len("png encode")?
     if pixels.len() != expected {
@@ -168,6 +206,149 @@ pub fn encode_png_into(
         .Rgb8 => .Rgb,
         .Rgba8 => .Rgba,
     }
+
+    // Parallel multi-strip Deflate when outer budget permits multiple workers (batch always passes 1)
+    // and the complete coexisting bound (worker scratch + strip outputs + PNG assembly) fits.
+    if max_workers > 1u32 && expected >= PNG_PARALLEL_STRIP_MIN_BYTES && meta.height >= 4u32 {
+        let h64 = meta.height.to_u64()
+        let w_cap = std.num.min(max_workers.to_u64(), PNG_MAX_PARALLEL_STRIPS)
+        let w_count = std.num.min(w_cap, h64)
+        if w_count >= 2u64 {
+            let row_tagged_opt = checked_add_u64(meta.width.to_u64() * meta.format.bpp(), 1u64)
+            if fc.png.striped_worker_workspace_bytes(meta.width, color) is .Some(per_ws) {
+                if row_tagged_opt is .Some(row_tagged) {
+                    let band_h = h64 / w_count
+                    let band_rem = h64 % w_count
+                    let max_band_rows = band_h + (if band_rem > 0u64 { 1u64 } else { 0u64 })
+                    let max_band_raw = checked_mul_u64(row_tagged, max_band_rows) ?? MAX_SIGNED_LEN
+                    let num_band_blocks = max_band_raw / (128u64 * 1024u64) + 1u64
+                    let band_stored_ovh = (max_band_raw / 65535u64 + num_band_blocks + 1u64) * 5u64 + 16u64
+                    let strip_out_cap = checked_add_u64(max_band_raw, band_stored_ovh) ?? MAX_SIGNED_LEN
+                    let total_ws = checked_mul_u64(per_ws, w_count) ?? MAX_SIGNED_LEN
+                    let total_strip_out = checked_mul_u64(strip_out_cap, w_count) ?? MAX_SIGNED_LEN
+                    let total_frame_raw = checked_mul_u64(row_tagged, h64) ?? MAX_SIGNED_LEN
+                    let num_frame_blocks = total_frame_raw / (128u64 * 1024u64) + w_count
+                    let asm_ovh = (total_frame_raw / 65535u64 + num_frame_blocks + 1u64) * 5u64 + w_count * 16u64 + 64u64
+                    let asm_max = checked_add_u64(total_frame_raw, asm_ovh) ?? MAX_SIGNED_LEN
+                    let encode_peak = checked_add_u64(total_ws, total_strip_out) ?? MAX_SIGNED_LEN
+                    let asm_peak = checked_add_u64(total_strip_out, asm_max) ?? MAX_SIGNED_LEN
+                    let peak_required = std.num.max(encode_peak, asm_peak)
+                    if peak_required <= pb.remaining() {
+                        let _ = pb.reserve(encode_peak, "png parallel strip encode")?
+                        let results = std.tasks.for_n_bounded(w_count, w_count, |idx| {
+                            let extra0 = std.num.min(idx, band_rem)
+                            let rows_i = band_h + (if idx < band_rem { 1u64 } else { 0u64 })
+                            let y0 = (idx * band_h + extra0).to_u32()
+                            let y1 = (y0.to_u64() + rows_i).to_u32()
+                            let is_last = idx + 1 == w_count
+                            let res = try {
+                                check_cancelled(cancel)?
+                                let se = fc.png.StripEncoder.new(
+                                    pixels.len(),
+                                    meta.width,
+                                    y0,
+                                    y1,
+                                    color,
+                                    png_comp,
+                                    .Some(strip_out_cap),
+                                ) catch {
+                                    err => fail png_encode_fail(path, err, pb, strip_out_cap),
+                                }
+                                let y = y0
+                                while (y < y1) {
+                                    if ((y - y0) & 15u32) == 0u32 {
+                                        let r_c = try { check_cancelled(cancel)? }
+                                        match r_c {
+                                            .Ok(_) => (),
+                                            .Err(err) => {
+                                                fc.png.StripEncoder.abort(move se)
+                                                fail err
+                                            },
+                                        }
+                                    }
+                                    let chunk_end = std.num.min(y + 16u32, y1)
+                                    let r_e = try {
+                                        fc.png.StripEncoder.encode_rows(mut se, pixels, y, chunk_end)?
+                                    }
+                                    match r_e {
+                                        .Ok(_) => (),
+                                        .Err(err) => {
+                                            fc.png.StripEncoder.abort(move se)
+                                            fail png_encode_fail(path, err, pb, strip_out_cap)
+                                        },
+                                    }
+                                    y = chunk_end
+                                }
+                                fc.png.StripEncoder.finish(move se, is_last) catch {
+                                    err => fail png_encode_fail(path, err, pb, strip_out_cap),
+                                }
+                            }
+                            res
+                        })
+                        let c_res = try { check_cancelled(cancel)? }
+                        match c_res {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                pb.release(encode_peak)
+                                fail err
+                            },
+                        }
+                        let strips: Vec<fc.png.EncodedStrip> = Vec.with_capacity(w_count)
+                        let actual_strips_cap: u64 = 0
+                        for item in move results {
+                            match item {
+                                .Ok(strip) => {
+                                    actual_strips_cap = checked_add_u64(actual_strips_cap, strip.cap()) ?? MAX_SIGNED_LEN
+                                    strips.push(move strip)
+                                },
+                                .Err(err) => {
+                                    pb.release(encode_peak)
+                                    fail err
+                                },
+                            }
+                        }
+                        // Workers' scratch is released; reconcile strip charge to actual retained capacities.
+                        pb.release(encode_peak)
+                        let s_res = try { pb.reserve(actual_strips_cap, "png parallel strip outputs")? }
+                        match s_res {
+                            .Ok(_) => (),
+                            .Err(err) => fail err,
+                        }
+                        let out_budget = pb.remaining()
+                        let png_vec = fc.png.assemble_striped_png(
+                            meta.width,
+                            meta.height,
+                            color,
+                            png_comp,
+                            strips.view_of(),
+                            .Some(out_budget),
+                        ) catch {
+                            err => {
+                                let mapped = png_encode_fail(path, err, pb, out_budget)
+                                pb.release(actual_strips_cap)
+                                fail mapped
+                            },
+                        }
+                        let old_out_cap = out.cap()
+                        let png_cap = png_vec.cap()
+                        let p_res = try { pb.reserve(png_cap, "png encoded vector")? }
+                        match p_res {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                pb.release(actual_strips_cap)
+                                fail err
+                            },
+                        }
+                        pb.release(actual_strips_cap)
+                        out = std.bytes.Bytes.from_vec(move png_vec)
+                        pb.release(old_out_cap)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     let .Some(ws_bytes) = fc.png.stream_encoder_workspace_bytes(meta.width, color, .Eight) else {
         fail .BudgetExceeded {
             required_bytes: MAX_SIGNED_LEN,
@@ -237,17 +418,11 @@ pub fn encode_png_into(
         },
     }
     pb.release(ws_bytes)
+    let old_out_cap = out.cap()
     let png_cap = png_vec.cap()
     let _ = pb.reserve(png_cap, "png encoded vector")?
-    let copy_res = try { reset_bytes_exact(mut out, png_vec.len(), mut pb, "png encode output")? }
-    match copy_res {
-        .Ok(_) => out.push_bytes(png_vec.view_of()),
-        .Err(err) => {
-            pb.release(png_cap)
-            fail err
-        },
-    }
-    pb.release(png_cap)
+    out = std.bytes.Bytes.from_vec(move png_vec)
+    pb.release(old_out_cap)
 }
 
 priv fn jpeg_decode_fail(path: str, err: fc.jpeg_dec.Error, pb: PeakBudget) -> Error {
@@ -531,8 +706,50 @@ pub fn encode_image_into_with_pnm(
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.tasks.Tasks } fails { Error } {
+    encode_image_into_with_options(
+        target_format,
+        pnm_subtype,
+        path,
+        pixels,
+        meta,
+        compression,
+        .Fast,
+        1u32,
+        mut out,
+        mut row_scratch,
+        mut pb,
+        cancel,
+    )?
+}
+
+/// Encode an 8-bit frame to any supported Phase 1 image format into `out`,
+/// honoring explicit `PnmSubtype`, `CompressionLevel`, and `max_workers`.
+pub fn encode_image_into_with_options(
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    path: str,
+    pixels: [u8],
+    meta: FrameMeta,
+    compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
+    max_workers: u32,
+    mut out: std.bytes.Bytes,
+    mut row_scratch: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.tasks.Tasks } fails { Error } {
     match target_format {
-        .Png => encode_png_into(path, pixels, meta, compression, mut out, mut pb, cancel)?,
+        .Png => encode_png_into_with_options(
+            path,
+            pixels,
+            meta,
+            compression,
+            compression_level,
+            max_workers,
+            mut out,
+            mut pb,
+            cancel,
+        )?,
         .Jpeg => encode_jpeg_into(path, pixels, meta, compression, mut out, mut row_scratch, mut pb, cancel)?,
         .Bmp => encode_bmp_into(path, pixels, meta, mut out, mut pb, cancel)?,
         .Qoi => encode_qoi_into(path, pixels, meta, mut out, mut pb, cancel)?,
@@ -632,13 +849,15 @@ priv fn convert_image_bytes_inner(
         cancel,
     )?
     report_pre_commit(progress, 1u64)
-    encode_image_into_with_pnm(
+    encode_image_into_with_options(
         target_format,
         pnm_subtype,
         target_path,
         scratch.pixels.view_of(),
         meta,
         compression,
+        .Fast,
+        budget.max_workers(),
         mut scratch.encoded,
         mut scratch.row_a,
         mut pb,
@@ -755,6 +974,7 @@ pub fn convert_image_file_with_durability(
         target_format,
         pnm_subtype,
         compression,
+        .Fast,
         source_path,
         target_path,
         budget,
@@ -775,6 +995,7 @@ pub fn convert_image_file_inner(
     target_format: fastconv.domain.ImageFormat,
     pnm_subtype: fastconv.domain.PnmSubtype,
     compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
     source_path: str,
     target_path: str,
     budget: fastconv.domain.ResourceBudget,
@@ -897,13 +1118,15 @@ pub fn convert_image_file_inner(
         },
     }
     let enc_res = try {
-        encode_image_into_with_pnm(
+        encode_image_into_with_options(
             target_format,
             pnm_subtype,
             target_path,
             scratch.pixels.view_of(),
             meta,
             compression,
+            compression_level,
+            budget.max_workers(),
             mut scratch.encoded,
             mut scratch.row_a,
             mut pb,

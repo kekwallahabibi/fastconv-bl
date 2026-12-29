@@ -672,7 +672,7 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         sec_cs.cancel()
         let dual_res = try {
             convert_image_file_inner(
-                .Qoi, .Bmp, .Auto, .Default,
+                .Qoi, .Bmp, .Auto, .Default, .Fast,
                 "/bp/in/ok1.qoi", "/bp/ff_out/dual_no_pub.bmp",
                 budget, .Some(ext_cs.token()), .Some(sec_cs.token()), .None,
                 mut CodecScratch.new(), 101u64, .NoReplace, .Standard,

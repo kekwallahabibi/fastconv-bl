@@ -110,7 +110,8 @@ priv fn copy_match(
     })
 }
 
-/// Decode literal/length and distance symbols until end-of-block (symbol 256).
+/// Decode literal/length and distance symbols until end-of-block (symbol 256),
+/// writing batches directly into spare capacity to avoid per-literal reserve/bounds checks.
 priv fn decode_huffman_block(
     mut r: BitReader,
     input: [u8],
@@ -119,34 +120,153 @@ priv fn decode_huffman_block(
     dist: DecodeTable,
     max_output: u64,
 ) fails { Error } {
-    loop {
-        let sym = decode_symbol(litlen, mut r, input)?
-        if sym < 256 {
+    let done = false
+    let pending_lit = false
+    let pending_lit_byte: u8 = 0
+    let pending_match = false
+    let pending_dist: u64 = 0
+    let pending_len: u64 = 0
+    while (!done) {
+        if pending_lit {
             if out.len() >= max_output {
                 fail .OutputTooLarge
             }
-            out.push_byte(sym.to_u8())
-        } else if sym == 256 {
-            return
-        } else {
-            let lidx = (sym - 257).to_u64()
-            if lidx >= 29 {
-                fail .InvalidCode
+            out.push_byte(pending_lit_byte)
+            pending_lit = false
+        }
+        if pending_match {
+            copy_match(mut out, pending_dist, pending_len, max_output)?
+            pending_match = false
+        }
+        let max_rem = max_output - out.len()
+        let cur_spare = if out.cap() > out.len() { out.cap() - out.len() } else { 0u64 }
+        if cur_spare == 0 && max_rem > 0 {
+            let sym = decode_symbol(litlen, mut r, input)?
+            if sym < 256 {
+                out.push_byte(sym.to_u8())
+            } else if sym == 256 {
+                return
+            } else {
+                let lidx = (sym - 257).to_u64()
+                if lidx >= 29 {
+                    fail .InvalidCode
+                }
+                let base = LENGTH_BASE[lidx].to_u64()
+                let extra = LENGTH_EXTRA[lidx].to_u32()
+                let length = base + br_read(mut r, input, extra)?.to_u64()
+                let dsym = decode_symbol(dist, mut r, input)?
+                let didx = dsym.to_u64()
+                if didx >= 30 {
+                    fail .InvalidCode
+                }
+                let dbase = DIST_BASE[didx].to_u64()
+                let dextra = DIST_EXTRA[didx].to_u32()
+                let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
+                copy_match(mut out, distance, length, max_output)?
             }
-            let base = LENGTH_BASE[lidx].to_u64()
-            let extra = LENGTH_EXTRA[lidx].to_u32()
-            let length = base + br_read(mut r, input, extra)?.to_u64()
-
-            let dsym = decode_symbol(dist, mut r, input)?
-            let didx = dsym.to_u64()
-            if didx >= 30 {
-                fail .InvalidCode
+            continue
+        }
+        if max_rem == 0 {
+            let sym = decode_symbol(litlen, mut r, input)?
+            if sym == 256 {
+                return
             }
-            let dbase = DIST_BASE[didx].to_u64()
-            let dextra = DIST_EXTRA[didx].to_u32()
-            let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
-
-            copy_match(mut out, distance, length, max_output)?
+            if sym >= 257 {
+                let lidx = (sym - 257).to_u64()
+                if lidx >= 29 {
+                    fail .InvalidCode
+                }
+                let extra = LENGTH_EXTRA[lidx].to_u32()
+                let _ = br_read(mut r, input, extra)?
+                let dsym = decode_symbol(dist, mut r, input)?
+                let didx = dsym.to_u64()
+                if didx >= 30 {
+                    fail .InvalidCode
+                }
+                let dbase = DIST_BASE[didx].to_u64()
+                let dextra = DIST_EXTRA[didx].to_u32()
+                let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
+                if distance == 0 || distance > out.len() {
+                    fail .InvalidDistanceTooFar
+                }
+            }
+            fail .OutputTooLarge
+        }
+        let batch = std.num.min(cur_spare, max_rem)
+        let inner_err: Option<Error> = .None
+        let _wrote = out.write_spare(batch, { mut w =>
+            loop {
+                let sym = decode_symbol(litlen, mut r, input) catch {
+                    e => {
+                        inner_err = .Some(e)
+                        return
+                    },
+                }
+                if sym < 256 {
+                    if w.remaining() == 0 {
+                        pending_lit = true
+                        pending_lit_byte = sym.to_u8()
+                        return
+                    }
+                    w.push(sym.to_u8())
+                } else if sym == 256 {
+                    done = true
+                    return
+                } else {
+                    let lidx = (sym - 257).to_u64()
+                    if lidx >= 29 {
+                        inner_err = .Some(.InvalidCode)
+                        return
+                    }
+                    let base = LENGTH_BASE[lidx].to_u64()
+                    let extra = LENGTH_EXTRA[lidx].to_u32()
+                    let extra_val = br_read(mut r, input, extra) catch {
+                        e => {
+                            inner_err = .Some(e)
+                            return
+                        },
+                    }
+                    let length = base + extra_val.to_u64()
+                    let dsym = decode_symbol(dist, mut r, input) catch {
+                        e => {
+                            inner_err = .Some(e)
+                            return
+                        },
+                    }
+                    let didx = dsym.to_u64()
+                    if didx >= 30 {
+                        inner_err = .Some(.InvalidCode)
+                        return
+                    }
+                    let dbase = DIST_BASE[didx].to_u64()
+                    let dextra = DIST_EXTRA[didx].to_u32()
+                    let dextra_val = br_read(mut r, input, dextra) catch {
+                        e => {
+                            inner_err = .Some(e)
+                            return
+                        },
+                    }
+                    let distance = dbase + dextra_val.to_u64()
+                    if distance == 0 || distance > w.total_len() {
+                        inner_err = .Some(.InvalidDistanceTooFar)
+                        return
+                    }
+                    if length > w.remaining() {
+                        pending_match = true
+                        pending_dist = distance
+                        pending_len = length
+                        return
+                    }
+                    if distance == 1 {
+                        w.fill(w.last_byte(), length)
+                    } else {
+                        w.copy_within(distance, length)
+                    }
+                }
+            }
+        })
+        if inner_err is .Some(e) {
+            fail e
         }
     }
 }
@@ -240,7 +360,16 @@ priv fn inflate_with_scratch(
     max_output: u64,
     mut scratch: InflateScratch,
 ) -> (Vec<u8>, u64) fails { Error } {
-    let cap = initial_inflate_cap(input.len(), max_output)
+    inflate_with_scratch_hint(input, max_output, 0u64, mut scratch)?
+}
+
+priv fn inflate_with_scratch_hint(
+    input: [u8],
+    max_output: u64,
+    expected_len: u64,
+    mut scratch: InflateScratch,
+) -> (Vec<u8>, u64) fails { Error } {
+    let cap = initial_inflate_cap(input.len(), max_output, expected_len)
     let out = std.bytes.Bytes.with_capacity(cap)
     let r = br_new()
     loop {
@@ -281,12 +410,22 @@ priv fn inflate_with_scratch(
 /// Inflate a raw RFC 1951 stream, ignoring bytes after the final block.
 pub fn inflate(input: [u8], max_output: u64) -> Vec<u8> fails { Error } {
     let scratch = inflate_scratch_new()
-    let (out, _consumed) = inflate_with_scratch(input, max_output, mut scratch)?
+    let (out, _consumed) = inflate_with_scratch_hint(input, max_output, 0u64, mut scratch)?
     out
 }
 
 /// Decompress an RFC 1950 zlib stream, verifying Adler-32 and rejecting trailing bytes.
 pub fn zlib_decompress(input: [u8], max_output: u64) -> Vec<u8> fails { Error } {
+    zlib_decompress_with_hint(input, max_output, 0u64)?
+}
+
+/// Decompress an RFC 1950 zlib stream using a caller-budgeted `expected_len` pre-allocation hint
+/// (`0` falls back to heuristic growth). Verifies Adler-32 and rejects trailing bytes.
+pub fn zlib_decompress_with_hint(
+    input: [u8],
+    max_output: u64,
+    expected_len: u64,
+) -> Vec<u8> fails { Error } {
     if input.len() < 2 {
         fail .Truncated
     }
@@ -301,7 +440,7 @@ pub fn zlib_decompress(input: [u8], max_output: u64) -> Vec<u8> fails { Error } 
     }
     let body = input[2..input.len()]
     let scratch = inflate_scratch_new()
-    let (out, consumed) = inflate_with_scratch(body, max_output, mut scratch)?
+    let (out, consumed) = inflate_with_scratch_hint(body, max_output, expected_len, mut scratch)?
     if consumed > body.len() || body.len() - consumed < 4 {
         fail .Truncated
     }

@@ -135,9 +135,23 @@ priv fn swizzle_la8_to_bgra32_row(src: [u8], mut dst: [u8], width: u64) {
     }
 }
 
-/// Zero-alloc inner row swizzle: converts `width` BGR24 pixels in `src` to RGB24 in `dst`.
+/// Zero-alloc inner row swizzle: converts `width` BGR24 pixels in `src` to RGB24 in `dst`,
+/// processing 4 pixels (12 bytes) per iteration via 3 LE `u32` loads and stores.
 priv fn swizzle_bgr24_to_rgb24_row(src: [u8], mut dst: [u8], width: u64) {
     let x: u64 = 0
+    while (x + 4 <= width) {
+        let i = x * 3
+        let s0 = std.bytes.load_u32_le(src, i)
+        let s1 = std.bytes.load_u32_le(src, i + 4)
+        let s2 = std.bytes.load_u32_le(src, i + 8)
+        let d0 = ((s0 >> 16) & 0xFFu32) | (s0 & 0xFF00u32) | ((s0 & 0xFFu32) << 16) | ((s1 & 0xFF00u32) << 16)
+        let d1 = (s1 & 0xFFu32) | ((s0 >> 16) & 0xFF00u32) | ((s2 & 0xFFu32) << 16) | (s1 & 0xFF00_0000u32)
+        let d2 = ((s1 >> 16) & 0xFFu32) | ((s2 >> 16) & 0xFF00u32) | (s2 & 0xFF_0000u32) | ((s2 & 0xFF00u32) << 16)
+        std.bytes.store_u32_le_slice(mut dst, i, d0)
+        std.bytes.store_u32_le_slice(mut dst, i + 4, d1)
+        std.bytes.store_u32_le_slice(mut dst, i + 8, d2)
+        x += 4
+    }
     while (x < width) {
         let i = x * 3
         dst[i] = src[i + 2]

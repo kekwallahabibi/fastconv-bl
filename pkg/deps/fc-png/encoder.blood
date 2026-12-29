@@ -39,12 +39,11 @@ priv enum WriterState {
     Finished,
 }
 
-/// Reusable scratch buffers for scanline filtering and fixed-point entropy scoring.
+/// Reusable scratch buffers for scanline filtering (`cand_row`/`best_row` carry the leading filter byte).
 priv struct EncodeScratch {
     priv prev_row: Vec<u8>
     priv cand_row: Vec<u8>
     priv best_row: Vec<u8>
-    priv hist: Vec<u64>
 }
 
 priv fn encode_scratch_new() -> EncodeScratch {
@@ -52,7 +51,6 @@ priv fn encode_scratch_new() -> EncodeScratch {
         prev_row: Vec.new(),
         cand_row: Vec.new(),
         best_row: Vec.new(),
-        hist: Vec.filled(256, 0u64),
     }
 }
 
@@ -60,13 +58,19 @@ priv fn encode_scratch_new() -> EncodeScratch {
 /// and `Writer.stream_writer_with_size` (excluding dynamic compressed `IDAT` output).
 pub fn stream_encoder_workspace_bytes(width: u32, color: ColorType, depth: BitDepth) -> Option<u64> {
     let row_len = row_bytes(width.to_u64(), color.channels(), depth)?
-    let rows = checked_mul_u64(row_len, 4)?
-    let hist_bytes: u64 = 256 * 8
-    let base = checked_add_u64(rows, hist_bytes)?
-    let with_zlib = checked_add_u64(base, STREAM_ZLIB_SCRATCH_BYTES)?
+    let tagged_row = checked_add_u64(row_len, 1)?
+    let rows = checked_mul_u64(tagged_row, 4)?
+    let with_zlib = checked_add_u64(rows, STREAM_ZLIB_SCRATCH_BYTES)?
     let with_emitter = checked_add_u64(with_zlib, 128)?
-    // Account for initial chunk emitter + ihdr + optional row tail overhead.
     checked_add_u64(with_emitter, DATA_CHUNK_BYTES)
+}
+
+/// Conservative per-worker workspace footprint for parallel `encode_png_strip` calls.
+pub fn striped_worker_workspace_bytes(width: u32, color: ColorType) -> Option<u64> {
+    let row_len = row_bytes(width.to_u64(), color.channels(), .Eight)?
+    let tagged_row = checked_add_u64(row_len, 1)?
+    let rows = checked_mul_u64(tagged_row, 3)?
+    checked_add_u64(rows, STREAM_ZLIB_SCRATCH_BYTES)
 }
 
 /// Shared PNG chunk serializer writing length, type, payload, and CRC-32 into an owned buffer.
@@ -267,34 +271,37 @@ priv fn check_row_scratch_budget(row_len: u64, row_buffers: u64, extra_bytes: u6
     }
 }
 
-/// Filter one scanline into `scratch.best_row` and return the chosen filter byte.
-priv fn select_filtered_row(
+/// Filter one scanline into `scratch.best_row` with the filter tag at byte 0 (`len = 1 + row_len`).
+priv fn select_filtered_row_tagged(
     line: [u8],
+    prev: [u8],
     bpp: u64,
     adaptive: bool,
     mut scratch: EncodeScratch,
-) -> u8 fails { EncodingError } {
+) -> () fails { EncodingError } {
+    let row_len = line.len()
+    let tagged_len = 1 + row_len
     if adaptive {
-        let best_filter = FILTERS[0]
         let best_score = std.u64.MAX
         for fi in 0u64..5 {
             let kind = FILTERS[fi]
-            filter_row(kind, line, scratch.prev_row.view_of(), bpp, mut scratch.cand_row.view_of_mut())?
-            let score = entropy_cost_q12(scratch.cand_row.view_of(), mut scratch.hist.view_of_mut())
+            let cand_view = scratch.cand_row.view_of_mut()
+            cand_view[0] = kind
+            filter_row(kind, line, prev, bpp, mut cand_view[1..tagged_len])?
+            let score = sad_cost_simd(cand_view[1..tagged_len])
             if score < best_score {
                 best_score = score
-                best_filter = kind
                 std.mem.swap(mut scratch.best_row, mut scratch.cand_row)
             }
         }
-        best_filter
     } else {
-        filter_row(FILTER_UP, line, scratch.prev_row.view_of(), bpp, mut scratch.best_row.view_of_mut())?
-        FILTER_UP
+        let best_view = scratch.best_row.view_of_mut()
+        best_view[0] = FILTER_UP
+        filter_row(FILTER_UP, line, prev, bpp, mut best_view[1..tagged_len])?
     }
 }
 
-/// Filter every scanline using reusable `EncodeScratch` and fixed-point Q12 entropy scoring.
+/// Filter every scanline using reusable `EncodeScratch` and SIMD SAD scoring.
 priv fn filter_image(
     data: [u8],
     width: u32,
@@ -318,27 +325,357 @@ priv fn filter_image(
     }
     let bpp = filter_bpp(color, depth)
     let adaptive = compression == .Balanced || compression == .High
+    let tagged = match checked_add_u64(row, 1) {
+        .Some(v) => v,
+        .None => fail .Format("filtered row overflows"),
+    }
     let cap = match checked_add_u64(expected, h64) {
         .Some(v) => v,
         .None => fail .Format("filtered image overflows"),
     }
-    check_row_scratch_budget(row, 3, 0)?
+    check_row_scratch_budget(tagged, 3, 0)?
     let out = std.bytes.Bytes.with_capacity(cap)
     ensure_scratch_len(mut scratch.prev_row, row, true)
-    ensure_scratch_len(mut scratch.cand_row, row, false)
-    ensure_scratch_len(mut scratch.best_row, row, false)
-    if scratch.hist.len() < 256 {
-        scratch.hist = Vec.filled(256, 0u64)
-    }
+    ensure_scratch_len(mut scratch.cand_row, tagged, false)
+    ensure_scratch_len(mut scratch.best_row, tagged, false)
     for r in 0u64..h64 {
         let start = r * row
         let line = data[start..(start + row)]
-        let filter_byte = select_filtered_row(line, bpp, adaptive, mut scratch)?
-        out.push_byte(filter_byte)
-        out.push_bytes(scratch.best_row.view_of())
-        scratch.prev_row.copy_from_slice(0, line, 0, row)
+        let prev: [u8] = if r == 0 {
+            scratch.prev_row.view_of()
+        } else {
+            data[(start - row)..start]
+        }
+        select_filtered_row_tagged(line, prev, bpp, adaptive, mut scratch)?
+        out.push_bytes(scratch.best_row.view_of()[0..tagged])
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// One compressed horizontal PNG band produced by `encode_png_strip` / `StripEncoder`.
+pub struct EncodedStrip {
+    /// Raw RFC 1951 DEFLATE bytes (sync-flushed for non-final strips, `BFINAL = 1` for final).
+    priv data: Vec<u8>
+    /// Uncompressed Adler-32 checksum covering this band's filtered scanlines.
+    priv adler: u32
+    /// Exact byte count of this band's filtered scanlines (including 1-byte filter tags).
+    priv raw_len: u64
+}
+
+/// Allocated capacity of this strip's compressed output buffer in bytes.
+pub fn EncodedStrip.cap(s: EncodedStrip) -> u64 {
+    s.data.cap()
+}
+
+priv fn strip_deflate_err(err: fc.deflate.Error) -> EncodingError {
+    if err == .OutputTooLarge {
+        .Parameter("encoded PNG strip exceeds memory budget")
+    } else {
+        .Deflate(err)
+    }
+}
+
+priv enum StripZlib {
+    Empty,
+    Unbounded(fc.deflate.ZlibStripEncoder),
+    Bounded(fc.deflate.BoundedZlibStripEncoder),
+}
+
+/// Linear incremental encoder for one horizontal 8-bit PNG band with optional output cap.
+/// Allows callers to poll cancellation between row chunks while keeping `fc.png` effect-free.
+pub linear struct StripEncoder {
+    priv row_end: u32
+    priv next_row: u32
+    priv row: u64
+    priv tagged: u64
+    priv bpp: u64
+    priv adaptive: bool
+    priv scratch: EncodeScratch
+    priv zstream: StripZlib
+}
+
+/// Initialize a `StripEncoder` covering rows `[row_start, row_end)` of an 8-bit frame.
+/// When `max_output_bytes` is `.Some(lim)`, the deflate output buffer never grows past `lim`.
+pub fn StripEncoder.new(
+    pixels_len: u64,
+    width: u32,
+    row_start: u32,
+    row_end: u32,
+    color: ColorType,
+    compression: Compression,
+    max_output_bytes: Option<u64>,
+) -> StripEncoder fails { EncodingError } {
+    if width == 0 || row_end < row_start {
+        fail .Parameter("invalid PNG strip row range")
+    }
+    if color == .Indexed {
+        fail .Format("indexed colour is not supported by the encoder")
+    }
+    let row = match row_bytes(width.to_u64(), color.channels(), .Eight) {
+        .Some(v) => v,
+        .None => fail .Format("image row overflows"),
+    }
+    let need_end = match checked_mul_u64(row, row_end.to_u64()) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows"),
+    }
+    if pixels_len < need_end {
+        fail .Parameter("pixel buffer is smaller than strip row range")
+    }
+    let tagged = match checked_add_u64(row, 1) {
+        .Some(v) => v,
+        .None => fail .Format("filtered row overflows"),
+    }
+    check_row_scratch_budget(tagged, 3, STREAM_ZLIB_SCRATCH_BYTES)?
+    let bpp = filter_bpp(color, .Eight)
+    let adaptive = compression == .Balanced || compression == .High
+    let scratch = encode_scratch_new()
+    if row_start == 0 {
+        ensure_scratch_len(mut scratch.prev_row, row, true)
+    }
+    if adaptive {
+        ensure_scratch_len(mut scratch.cand_row, tagged, false)
+    }
+    ensure_scratch_len(mut scratch.best_row, tagged, false)
+    let band_raw = std.u64.saturating_mul(tagged, (row_end - row_start).to_u64())
+    let raw_init = std.u64.saturating_add(band_raw / 4, 1024)
+    let zstream: StripZlib = match max_output_bytes {
+        .Some(lim) => .Bounded(
+            fc.deflate.BoundedZlibStripEncoder.new(deflate_level(compression), lim) catch {
+                err => fail strip_deflate_err(err),
+            },
+        ),
+        .None => .Unbounded(fc.deflate.ZlibStripEncoder.new(deflate_level(compression), raw_init)),
+    }
+    StripEncoder {
+        row_end: row_end,
+        next_row: row_start,
+        row: row,
+        tagged: tagged,
+        bpp: bpp,
+        adaptive: adaptive,
+        scratch: scratch,
+        zstream: zstream,
+    }
+}
+
+/// Filter and feed rows `[y0, y1)` sequentially into this strip encoder.
+pub fn StripEncoder.encode_rows(
+    mut se: StripEncoder,
+    pixels: [u8],
+    y0: u32,
+    y1: u32,
+) -> () fails { EncodingError } {
+    if y0 != se.next_row || y1 < y0 || y1 > se.row_end {
+        fail .Parameter("invalid PNG strip row chunk")
+    }
+    let need_end = match checked_mul_u64(se.row, y1.to_u64()) {
+        .Some(v) => v,
+        .None => fail .Format("image size overflows"),
+    }
+    if pixels.len() < need_end {
+        fail .Parameter("pixel buffer is smaller than strip row range")
+    }
+    let y = y0.to_u64()
+    let y_end = y1.to_u64()
+    while (y < y_end) {
+        let start = y * se.row
+        let line = pixels[start..(start + se.row)]
+        let prev: [u8] = if y == 0 {
+            se.scratch.prev_row.view_of()
+        } else {
+            pixels[(start - se.row)..start]
+        }
+        select_filtered_row_tagged(line, prev, se.bpp, se.adaptive, mut se.scratch)?
+        let row_bytes = se.scratch.best_row.view_of()[0..se.tagged]
+        let cur = StripZlib.Empty
+        std.mem.swap(mut cur, mut se.zstream)
+        match move cur {
+            .Empty => fail .Parameter("PNG strip encoder state invalid"),
+            .Unbounded(zs) => {
+                fc.deflate.ZlibStripEncoder.push(mut zs, row_bytes)
+                se.zstream = .Unbounded(zs)
+            },
+            .Bounded(zs) => {
+                let p_res = try { fc.deflate.BoundedZlibStripEncoder.push(mut zs, row_bytes)? }
+                se.zstream = .Bounded(zs)
+                match p_res {
+                    .Ok(_) => (),
+                    .Err(err) => fail strip_deflate_err(err),
+                }
+            },
+        }
+        y += 1
+    }
+    se.next_row = y1
+}
+
+/// Finalize the strip returning an opaque `EncodedStrip` (sync-flushed when `!is_last`).
+pub fn StripEncoder.finish(move se: StripEncoder, is_last: bool) -> EncodedStrip fails { EncodingError } {
+    let StripEncoder {
+        row_end,
+        next_row,
+        row,
+        tagged,
+        bpp,
+        adaptive,
+        scratch,
+        zstream,
+    } = se
+    let _ = row
+    let _ = tagged
+    let _ = bpp
+    let _ = adaptive
+    let _ = scratch
+    if next_row != row_end {
+        let _ = zstream
+        fail .Parameter("PNG strip finished before all rows were encoded")
+    }
+    let (data, adler, raw_len) = match zstream {
+        .Empty => fail .Parameter("PNG strip encoder state invalid"),
+        .Unbounded(zs) => fc.deflate.ZlibStripEncoder.finish(move zs, is_last),
+        .Bounded(zs) => fc.deflate.BoundedZlibStripEncoder.finish(move zs, is_last) catch {
+            err => fail strip_deflate_err(err),
+        },
+    }
+    EncodedStrip {
+        data: data,
+        adler: adler,
+        raw_len: raw_len,
+    }
+}
+
+/// Discard an in-progress `StripEncoder` cleanly on cancellation or failure.
+pub fn StripEncoder.abort(move se: StripEncoder) {
+    let StripEncoder {
+        row_end,
+        next_row,
+        row,
+        tagged,
+        bpp,
+        adaptive,
+        scratch,
+        zstream,
+    } = se
+    let _ = row_end
+    let _ = next_row
+    let _ = row
+    let _ = tagged
+    let _ = bpp
+    let _ = adaptive
+    let _ = scratch
+    let _ = zstream
+}
+
+/// Encode rows `[row_start, row_end)` of an 8-bit image into a raw RFC 1951 strip
+/// borrowing read-only `pixels` (no `prev_row` copy and no full-frame filtered buffer).
+pub fn encode_png_strip(
+    pixels: [u8],
+    width: u32,
+    row_start: u32,
+    row_end: u32,
+    color: ColorType,
+    compression: Compression,
+    is_last: bool,
+) -> EncodedStrip fails { EncodingError } {
+    let se = StripEncoder.new(pixels.len(), width, row_start, row_end, color, compression, .None)?
+    let enc_res = try { StripEncoder.encode_rows(mut se, pixels, row_start, row_end)? }
+    match enc_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            StripEncoder.abort(move se)
+            fail err
+        },
+    }
+    StripEncoder.finish(move se, is_last)?
+}
+
+/// Assemble an 8-bit PNG from ordered `EncodedStrip` bands, emitting `IHDR`, chunked `IDAT`
+/// (with 2-byte RFC 1950 zlib header and combined 4-byte Adler-32 trailer), and `IEND`.
+pub fn assemble_striped_png(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    compression: Compression,
+    strips: [EncodedStrip],
+    max_output_bytes: Option<u64>,
+) -> Vec<u8> fails { EncodingError } {
+    if width == 0 || height == 0 {
+        fail .Format("image dimensions must be nonzero")
+    }
+    if width > MAX_CHUNK_LENGTH || height > MAX_CHUNK_LENGTH {
+        fail .Format("image dimensions exceed 2^31-1")
+    }
+    if color == .Indexed {
+        fail .Format("indexed colour is not supported by the encoder")
+    }
+    if strips.is_empty() {
+        fail .Parameter("striped PNG requires at least one strip")
+    }
+    let total_zlib: u64 = 6
+    let combined_adler: u32 = 1
+    for i in 0u64..strips.len() {
+        let slen = strips[i].data.len()
+        total_zlib = match checked_add_u64(total_zlib, slen) {
+            .Some(v) => v,
+            .None => fail .Format("PNG IDAT size overflow"),
+        }
+        combined_adler = if i == 0 {
+            strips[i].adler
+        } else {
+            fc.deflate.adler32_combine(combined_adler, strips[i].adler, strips[i].raw_len)
+        }
+    }
+    if total_zlib > MAX_CHUNK_LENGTH.to_u64() {
+        fail .Parameter("striped PNG IDAT payload exceeds 2^31-1 bytes")
+    }
+    let total_file = match checked_add_u64(total_zlib, 57) {
+        .Some(v) => v,
+        .None => fail .Format("PNG output size overflow"),
+    }
+    if max_output_bytes is .Some(lim) {
+        if total_file > lim {
+            fail .Parameter("encoded PNG output exceeds memory budget")
+        }
+    }
+    let emitter = chunk_emitter_new(total_file)
+    emitter.max_bytes = max_output_bytes
+    emit_signature(mut emitter)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(BitDepth.Eight.code())
+    ihdr.push_byte(color.code())
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    emit_chunk(mut emitter, KIND_IHDR, ihdr.view_of())?
+
+    let (cmf, flg) = fc.deflate.zlib_header(deflate_level(compression))
+    let zhdr: [u8; 2] = [cmf, flg]
+    let trailer: [u8; 4] = [
+        ((combined_adler >> 24) & 0xFF).to_u8(),
+        ((combined_adler >> 16) & 0xFF).to_u8(),
+        ((combined_adler >> 8) & 0xFF).to_u8(),
+        (combined_adler & 0xFF).to_u8(),
+    ]
+    emitter.out.push_u32_be(total_zlib.to_u32())
+    emitter.out.push_bytes(KIND_IDAT)
+    emitter.out.push_bytes(zhdr)
+    let crc = fc.deflate.crc32_update(fc.deflate.crc32(KIND_IDAT), zhdr)
+    for i in 0u64..strips.len() {
+        let sv = strips[i].data.view_of()
+        if sv.len() > 0 {
+            emitter.out.push_bytes(sv)
+            crc = fc.deflate.crc32_update(crc, sv)
+        }
+    }
+    emitter.out.push_bytes(trailer)
+    crc = fc.deflate.crc32_update(crc, trailer)
+    emitter.out.push_u32_be(crc)
+
+    emit_chunk(mut emitter, KIND_IEND, b"")?
+    emitter_into_vec(move emitter)
 }
 
 /// Configures and begins encoding one in-memory PNG or APNG image.
@@ -722,7 +1059,8 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
             fail err
         },
     }
-    let budget_res = try { check_row_scratch_budget(row_len, 4, STREAM_ZLIB_SCRATCH_BYTES)? }
+    let tagged = row_len + 1
+    let budget_res = try { check_row_scratch_budget(tagged, 4, STREAM_ZLIB_SCRATCH_BYTES)? }
     match budget_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -731,11 +1069,8 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
         },
     }
     ensure_scratch_len(mut w.scratch.prev_row, row_len, true)
-    ensure_scratch_len(mut w.scratch.cand_row, row_len, false)
-    ensure_scratch_len(mut w.scratch.best_row, row_len, false)
-    if w.scratch.hist.len() < 256 {
-        w.scratch.hist = Vec.filled(256, 0u64)
-    }
+    ensure_scratch_len(mut w.scratch.cand_row, tagged, false)
+    ensure_scratch_len(mut w.scratch.best_row, tagged, false)
     let level = deflate_level(w.compression)
     let bpp = filter_bpp(w.color, w.depth)
     let adaptive = w.compression == .Balanced || w.compression == .High
@@ -746,7 +1081,7 @@ pub fn Writer.stream_writer_with_size(move w: Writer, chunk_bytes: u64) -> Strea
         row_len: row_len,
         bpp: bpp,
         adaptive: adaptive,
-        row_buf: Vec.with_capacity(row_len),
+        row_buf: std.bytes.Bytes.with_capacity(row_len),
         compressed_tail: std.bytes.Bytes.new(),
         zstream: fc.deflate.ZlibEncoder.new(level),
         bytes_written: 0,
@@ -848,7 +1183,7 @@ pub linear struct StreamWriter {
     priv row_len: u64
     priv bpp: u64
     priv adaptive: bool
-    priv row_buf: Vec<u8>
+    priv row_buf: std.bytes.Bytes
     priv compressed_tail: std.bytes.Bytes
     priv zstream: fc.deflate.ZlibEncoder
     priv bytes_written: u64
@@ -904,29 +1239,63 @@ pub fn StreamWriter.write(mut sw: StreamWriter, chunk: [u8]) -> u64 fails { Enco
     }
     let pos: u64 = 0
     let clen = chunk.len()
+    let tagged = sw.row_len + 1
     while (pos < clen) {
-        let space = sw.row_len - sw.row_buf.len()
-        let take = std.num.min(space, clen - pos)
-        let prev_len = sw.row_buf.len()
-        sw.row_buf.resize_u8(prev_len + take, 0u8)
-        sw.row_buf.copy_from_slice(prev_len, chunk, pos, take)
-        pos += take
-        if sw.row_buf.len() == sw.row_len {
-            let line = sw.row_buf.view_of()
+        if sw.row_buf.len() == 0 && clen - pos >= sw.row_len {
+            let line = chunk[pos..(pos + sw.row_len)]
             let filter_res = try {
-                select_filtered_row(line, sw.bpp, sw.adaptive, mut sw.writer.scratch)?
+                select_filtered_row_tagged(
+                    line,
+                    sw.writer.scratch.prev_row.view_of(),
+                    sw.bpp,
+                    sw.adaptive,
+                    mut sw.writer.scratch,
+                )?
             }
-            let filter_byte = match filter_res {
-                .Ok(b) => b,
+            match filter_res {
+                .Ok(_) => (),
                 .Err(err) => {
                     sw.poison = .Some(clone_encoding_error(err))
                     fail err
                 },
             }
-            let ftag: [u8; 1] = [filter_byte]
-            fc.deflate.ZlibEncoder.push(mut sw.zstream, ftag)
-            fc.deflate.ZlibEncoder.push(mut sw.zstream, sw.writer.scratch.best_row.view_of())
-            sw.writer.scratch.prev_row.copy_from_slice(0, line, 0, sw.row_len)
+            fc.deflate.ZlibEncoder.push(mut sw.zstream, sw.writer.scratch.best_row.view_of()[0..tagged])
+            copy_slice_range(mut sw.writer.scratch.prev_row.view_of_mut(), 0u64, line, 0u64, sw.row_len)
+            pos += sw.row_len
+            let drain_res = try { stream_drain_compressed(mut sw, false)? }
+            match drain_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    sw.poison = .Some(clone_encoding_error(err))
+                    fail err
+                },
+            }
+            continue
+        }
+        let space = sw.row_len - sw.row_buf.len()
+        let take = std.num.min(space, clen - pos)
+        sw.row_buf.push_bytes(chunk[pos..(pos + take)])
+        pos += take
+        if sw.row_buf.len() == sw.row_len {
+            let line = sw.row_buf.view_of()
+            let filter_res = try {
+                select_filtered_row_tagged(
+                    line,
+                    sw.writer.scratch.prev_row.view_of(),
+                    sw.bpp,
+                    sw.adaptive,
+                    mut sw.writer.scratch,
+                )?
+            }
+            match filter_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    sw.poison = .Some(clone_encoding_error(err))
+                    fail err
+                },
+            }
+            fc.deflate.ZlibEncoder.push(mut sw.zstream, sw.writer.scratch.best_row.view_of()[0..tagged])
+            copy_slice_range(mut sw.writer.scratch.prev_row.view_of_mut(), 0u64, line, 0u64, sw.row_len)
             sw.row_buf.clear()
             let drain_res = try { stream_drain_compressed(mut sw, false)? }
             match drain_res {

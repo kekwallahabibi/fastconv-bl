@@ -431,11 +431,11 @@ priv fn run_filter_unfilter_zero_alloc(
 }
 
 @budget(max_heap_allocs: 0)
-priv fn run_entropy_zero_alloc(row: [u8], mut hist: [u64]) -> u64 {
-    entropy_cost_q12(row, mut hist)
+priv fn run_sad_zero_alloc(row: [u8]) -> u64 {
+    sad_cost_simd(row)
 }
 
-test "filter unfilter and fixed point entropy run with zero heap allocations" {
+test "filter unfilter and SIMD SAD scorer run with zero heap allocations" {
     let row: [u8; 24] = [
         10, 20, 30, 40, 12, 25, 31, 45,
         255, 0, 128, 64, 1, 254, 127, 65,
@@ -447,14 +447,13 @@ test "filter unfilter and fixed point entropy run with zero heap allocations" {
         100, 100, 100, 100, 100, 100, 100, 100,
     ]
     let scratch = Vec.filled(24, 0u8)
-    let hist = Vec.filled(256, 0u64)
     for fi in 0u64..5 {
         run_filter_unfilter_zero_alloc(FILTERS[fi], row, prev, 4, mut scratch.view_of_mut())?
         assert_bytes_eq(scratch.view_of(), row)
     }
-    let uniform = Vec.filled(24, 42u8)
-    assert run_entropy_zero_alloc(uniform.view_of(), mut hist.view_of_mut()) == 0
-    let varied_cost = run_entropy_zero_alloc(row, mut hist.view_of_mut())
+    let zeros = Vec.filled(64, 0u8)
+    assert run_sad_zero_alloc(zeros.view_of()) == 0
+    let varied_cost = run_sad_zero_alloc(row)
     assert varied_cost > 0
 }
 

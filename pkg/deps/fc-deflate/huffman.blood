@@ -468,7 +468,8 @@ priv fn package_merge_into(freqs: [u32], max_len: u8, mut out_lens: Vec<u8>, mut
     }
 }
 
-/// Assign canonical MSB-first codes into `out_codes` from per-symbol code lengths, reusing `counts`/`next_code`.
+/// Assign pre-reversed canonical codes (LSB-first for direct BitWriter emit) into `out_codes`
+/// from per-symbol code lengths, reusing `counts`/`next_code`.
 priv fn canonical_codes_into(
     lengths: [u8],
     mut out_codes: Vec<u16>,
@@ -498,7 +499,7 @@ priv fn canonical_codes_into(
             let li = len.to_u64()
             let c = next_code[li]
             next_code[li] = c + 1
-            out_codes.push(c)
+            out_codes.push(reverse_bits(c, len))
         } else {
             out_codes.push(0u16)
         }

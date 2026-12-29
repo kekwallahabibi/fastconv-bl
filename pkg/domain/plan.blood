@@ -37,6 +37,23 @@ pub enum DurabilityPolicy {
     Durable,
 }
 
+/// Lossless PNG compression effort preset (`Fast` matches Rust `fastconv` Deflate class).
+///
+/// - `Fast`: single `Filter.Up` pass + fast LZ77 Deflate (default).
+/// - `Balanced`: 5-filter SIMD SAD adaptive selection + default LZ77 Deflate.
+/// - `Best`: 5-filter SIMD SAD adaptive selection + exhaustive LZ77 Deflate.
+@derive(Copy, Eq)
+pub enum CompressionLevel {
+    Fast,
+    Balanced,
+    Best,
+}
+
+/// Default compression level (`Fast`).
+pub fn CompressionLevel.default() -> CompressionLevel {
+    .Fast
+}
+
 /// Closed error type for invalid domain invariants and forbidden execution plans.
 @derive(Copy, Eq)
 pub enum Error {
@@ -380,6 +397,7 @@ pub enum ExecutionPlan {
         source: ImageFormat,
         target: ImageFormat,
         compression: ImageCompression,
+        compression_level: CompressionLevel,
     },
     ImageGpuHeic {
         backend: GpuBackend,
@@ -434,12 +452,24 @@ pub fn ValidatedPlan.as_plan(vp: ValidatedPlan) -> ExecutionPlan {
     vp.inner
 }
 
-/// Construct a validated still-image conversion plan (explicit CPU vs GPU HEIC).
+/// Construct a validated still-image conversion plan with default `CompressionLevel.Fast`.
 pub fn plan_image(
     source: ImageFormat,
     target: ImageFormat,
     lossless: bool,
     quality: Option<u8>,
+    backend: BackendChoice,
+) -> ValidatedPlan fails { Error } {
+    plan_image_with_level(source, target, lossless, quality, .Fast, backend)?
+}
+
+/// Construct a validated still-image conversion plan with explicit `CompressionLevel`.
+pub fn plan_image_with_level(
+    source: ImageFormat,
+    target: ImageFormat,
+    lossless: bool,
+    quality: Option<u8>,
+    compression_level: CompressionLevel,
     backend: BackendChoice,
 ) -> ValidatedPlan fails { Error } {
     if !image_can_decode(source) {
@@ -452,6 +482,7 @@ pub fn plan_image(
                 source: source,
                 target: target,
                 compression: compression,
+                compression_level: compression_level,
             },
         },
         .Gpu(gpu) => {

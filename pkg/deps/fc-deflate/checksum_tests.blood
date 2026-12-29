@@ -75,3 +75,31 @@ test "checksums perform zero heap allocations" {
     assert c == std.hash.crc32(data.view_of())
     assert a == std.compress.deflate.adler32(data.view_of())
 }
+
+test "adler32_combine matches monolithic adler32 across splits and strips" {
+    let data = test_xorshift(0x1234_5678, 200000)
+    let dv = data.view_of()
+    let whole = adler32(dv)
+    assert whole == std.compress.deflate.adler32(dv)
+
+    let splits: [u64; 9] = [0, 1, 31, 32, 33, 5536, 5552, 65521, 131073]
+    for s in splits {
+        let a1 = adler32(dv[0..s])
+        let a2 = adler32(dv[s..dv.len()])
+        assert adler32_combine(a1, a2, dv.len() - s) == whole
+    }
+
+    // 4-strip combination matching parallel PNG Deflate layout.
+    let q = dv.len() / 4
+    let s0 = dv[0..q]
+    let s1 = dv[q..(q * 2)]
+    let s2 = dv[(q * 2)..(q * 3)]
+    let s3 = dv[(q * 3)..dv.len()]
+    let acc = adler32(s0)
+    acc = adler32_combine(acc, adler32(s1), s1.len())
+    acc = adler32_combine(acc, adler32(s2), s2.len())
+    acc = adler32_combine(acc, adler32(s3), s3.len())
+    assert acc == whole
+    assert adler32_combine(whole, adler32(b""), 0) == whole
+    assert adler32_combine(adler32(b""), whole, dv.len()) == whole
+}

@@ -164,10 +164,12 @@ test "strict max_output caps output and defeats bomb" {
     let one_ok = inflate(one_raw.view_of(), std.u64.MAX)?
     assert_bytes_eq(one_ok.view_of(), b"x")
     // Speculative initial allocation stays capped at MAX_INITIAL_GUESS (16 MiB).
-    assert initial_inflate_cap(20 * 1024 * 1024, DEFAULT_MAX_OUTPUT) == MAX_INITIAL_GUESS
-    assert initial_inflate_cap(std.u64.MAX, DEFAULT_MAX_OUTPUT) == MAX_INITIAL_GUESS
-    assert initial_inflate_cap(10, 0) == 0
-    assert initial_inflate_cap(10, std.u64.MAX) == 94
+    assert initial_inflate_cap(20 * 1024 * 1024, DEFAULT_MAX_OUTPUT, 0u64) == MAX_INITIAL_GUESS
+    assert initial_inflate_cap(std.u64.MAX, DEFAULT_MAX_OUTPUT, 0u64) == MAX_INITIAL_GUESS
+    assert initial_inflate_cap(10, 0, 0u64) == 0
+    assert initial_inflate_cap(10, std.u64.MAX, 0u64) == 94
+    assert initial_inflate_cap(10, DEFAULT_MAX_OUTPUT, 24 * 1024 * 1024) == 24 * 1024 * 1024
+    assert initial_inflate_cap(10, 4096, 24 * 1024 * 1024) == 4096
 }
 
 test "bit reader and writer roundtrip and truncation" {
@@ -281,9 +283,10 @@ test "huffman decode table edge cases and package merge" {
     }
     let codes = Vec.with_capacity(288)
     canonical_codes_into(fixed_lens.view_of(), mut codes, mut scratch.counts, mut scratch.next_code)
+    // Pre-reversed LSB-first canonical codes (0x30 rev8 = 0x0C, 0xC0 rev8 = 0x03).
     assert codes[256] == 0u16
-    assert codes[0] == 0x30u16
-    assert codes[280] == 0xC0u16
+    assert codes[0] == 0x0Cu16
+    assert codes[280] == 0x03u16
 }
 
 test "error show messages and default max output match contract" {

@@ -1241,12 +1241,15 @@ priv fn render_sequential(
     mut scratch: DecodeScratch,
 ) -> () fails { DecodingError } {
     ensure_scratch_len(mut scratch.prev_row, fp.row_raw, true)
-    ensure_scratch_len(mut scratch.curr_row, fp.row_raw, false)
     let height = fp.height.to_u64()
     let row_raw = fp.row_raw
     let row_out = fp.row_out
     let stride_in = row_raw + 1
     let need_unpack = plan.src_bits < 8
+    let direct_copy = !need_unpack && plan.transform == .Copy && row_raw == row_out
+    if !direct_copy {
+        ensure_scratch_len(mut scratch.curr_row, fp.row_raw, false)
+    }
     let sample_count = fp.width.to_u64() * plan.src_channels
     let packed_at: u64 = 0
     for row_idx in 0u64..height {
@@ -1254,19 +1257,39 @@ priv fn render_sequential(
             fail .Format("truncated image data")
         }
         let filter_byte = raw[packed_at]
-        scratch.curr_row.copy_from_slice(0, raw, packed_at + 1, row_raw)
-        unfilter_row(filter_byte, mut scratch.curr_row.view_of_mut(), scratch.prev_row.view_of(), plan.filter_bpp)?
         let out_start = row_idx * row_out
         if out_start + row_out > output.len() {
             fail .Parameter("output buffer is smaller than the frame")
         }
-        if need_unpack {
-            unpack_row_into(scratch.curr_row.view_of(), sample_count, info.bit_depth, mut scratch.unpacked)
-            apply_row_transform(info, plan, scratch.unpacked.view_of(), mut output, out_start, row_out)?
+        if direct_copy {
+            let src_row = raw[(packed_at + 1)..(packed_at + 1 + row_raw)]
+            unfilter_row_from(
+                filter_byte,
+                src_row,
+                scratch.prev_row.view_of(),
+                mut output[out_start..(out_start + row_out)],
+                plan.filter_bpp,
+            )?
+            if row_idx + 1 < height {
+                copy_slice_range(
+                    mut scratch.prev_row.view_of_mut(),
+                    0u64,
+                    output[out_start..(out_start + row_out)],
+                    0u64,
+                    row_raw,
+                )
+            }
         } else {
-            apply_row_transform(info, plan, scratch.curr_row.view_of(), mut output, out_start, row_out)?
+            scratch.curr_row.copy_from_slice(0, raw, packed_at + 1, row_raw)
+            unfilter_row(filter_byte, mut scratch.curr_row.view_of_mut(), scratch.prev_row.view_of(), plan.filter_bpp)?
+            if need_unpack {
+                unpack_row_into(scratch.curr_row.view_of(), sample_count, info.bit_depth, mut scratch.unpacked)
+                apply_row_transform(info, plan, scratch.unpacked.view_of(), mut output, out_start, row_out)?
+            } else {
+                apply_row_transform(info, plan, scratch.curr_row.view_of(), mut output, out_start, row_out)?
+            }
+            std.mem.swap(mut scratch.prev_row, mut scratch.curr_row)
         }
-        std.mem.swap(mut scratch.prev_row, mut scratch.curr_row)
         packed_at += stride_in
     }
 }
@@ -1432,7 +1455,7 @@ pub fn Reader.next_frame(mut r: Reader, mut buffer: [u8]) -> FrameInfo fails { D
     // Phase 2: collect compressed data, inflate bounded by exact raw_len, and render with reused scratch.
     let dec_res = try {
         collect_frame_data(mut r, kind, fp.compressed_budget)?
-        let raw = fc.deflate.zlib_decompress(r.scratch.compressed.view_of(), fp.raw_len) catch {
+        let raw = fc.deflate.zlib_decompress_with_hint(r.scratch.compressed.view_of(), fp.raw_len, fp.raw_len) catch {
             err => fail .Deflate(err),
         }
         r.scratch.compressed.clear()

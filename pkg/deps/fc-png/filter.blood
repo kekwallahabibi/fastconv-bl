@@ -63,6 +63,19 @@ pub fn paeth(left: u8, above: u8, upper_left: u8) -> u8 {
     }
 }
 
+/// 8-byte SWAR floor average of packed unsigned bytes (zero cross-lane carry).
+priv fn avg_u8x8(a: u64, b: u64) -> u64 {
+    (a & b) + (((a ^ b) & 0xFEFE_FEFE_FEFE_FEFEu64) >> 1)
+}
+
+/// 8-byte SWAR wrapping byte subtraction `(a - b) mod 256` per lane (never borrows or traps).
+priv fn sub_u8x8(a: u64, b: u64) -> u64 {
+    let hi: u64 = 0x8080_8080_8080_8080
+    let lo: u64 = 0x7F7F_7F7F_7F7F_7F7F
+    let t = (a | hi) - (b & lo)
+    t ^ ((a ^ (b ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & hi)
+}
+
 /// Reverse one PNG scanline filter in place with zero heap allocations.
 /// `prev` must be at least as long as `row` (all zeros for the first row),
 /// and `bpp` must be at least 1.
@@ -77,15 +90,64 @@ pub fn unfilter_row(filter: u8, mut row: [u8], prev: [u8], bpp: u64) -> () fails
     match filter {
         0 => (),
         1 => {
-            let start = bpp
-            while (start < len) {
-                row[start] = wrap_add_u8(row[start], row[start - bpp])
-                start += 1
+            if bpp == 3 && len >= 3 {
+                let r0 = row[0]
+                let r1 = row[1]
+                let r2 = row[2]
+                let i: u64 = 3
+                while (i + 3 <= len) {
+                    r0 = wrap_add_u8(row[i], r0)
+                    r1 = wrap_add_u8(row[i + 1], r1)
+                    r2 = wrap_add_u8(row[i + 2], r2)
+                    row[i] = r0
+                    row[i + 1] = r1
+                    row[i + 2] = r2
+                    i += 3
+                }
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], row[i - 3])
+                    i += 1
+                }
+            } else if bpp == 4 && len >= 4 {
+                let r0 = row[0]
+                let r1 = row[1]
+                let r2 = row[2]
+                let r3 = row[3]
+                let i: u64 = 4
+                while (i + 4 <= len) {
+                    r0 = wrap_add_u8(row[i], r0)
+                    r1 = wrap_add_u8(row[i + 1], r1)
+                    r2 = wrap_add_u8(row[i + 2], r2)
+                    r3 = wrap_add_u8(row[i + 3], r3)
+                    row[i] = r0
+                    row[i + 1] = r1
+                    row[i + 2] = r2
+                    row[i + 3] = r3
+                    i += 4
+                }
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], row[i - 4])
+                    i += 1
+                }
+            } else {
+                let start = bpp
+                while (start < len) {
+                    row[start] = wrap_add_u8(row[start], row[start - bpp])
+                    start += 1
+                }
             }
         },
         2 => {
-            for i in 0u64..len {
+            let i: u64 = 0
+            while (i + 32 <= len) {
+                let rv = std.simd.u8x32.load(row, i)
+                let pv = std.simd.u8x32.load(prev, i)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_add(rv, pv), mut row, i)
+                i += 32
+            }
+            while (i < len) {
                 row[i] = wrap_add_u8(row[i], prev[i])
+                i += 1
             }
         },
         3 => {
@@ -93,10 +155,51 @@ pub fn unfilter_row(filter: u8, mut row: [u8], prev: [u8], bpp: u64) -> () fails
             for i in 0u64..split {
                 row[i] = wrap_add_u8(row[i], prev[i] >> 1)
             }
-            let i = split
-            while (i < len) {
-                row[i] = wrap_add_u8(row[i], average(row[i - bpp], prev[i]))
-                i += 1
+            if bpp == 3 && len >= 3 {
+                let r0 = row[0]
+                let r1 = row[1]
+                let r2 = row[2]
+                let i: u64 = 3
+                while (i + 3 <= len) {
+                    r0 = wrap_add_u8(row[i], average(r0, prev[i]))
+                    r1 = wrap_add_u8(row[i + 1], average(r1, prev[i + 1]))
+                    r2 = wrap_add_u8(row[i + 2], average(r2, prev[i + 2]))
+                    row[i] = r0
+                    row[i + 1] = r1
+                    row[i + 2] = r2
+                    i += 3
+                }
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], average(row[i - 3], prev[i]))
+                    i += 1
+                }
+            } else if bpp == 4 && len >= 4 {
+                let r0 = row[0]
+                let r1 = row[1]
+                let r2 = row[2]
+                let r3 = row[3]
+                let i: u64 = 4
+                while (i + 4 <= len) {
+                    r0 = wrap_add_u8(row[i], average(r0, prev[i]))
+                    r1 = wrap_add_u8(row[i + 1], average(r1, prev[i + 1]))
+                    r2 = wrap_add_u8(row[i + 2], average(r2, prev[i + 2]))
+                    r3 = wrap_add_u8(row[i + 3], average(r3, prev[i + 3]))
+                    row[i] = r0
+                    row[i + 1] = r1
+                    row[i + 2] = r2
+                    row[i + 3] = r3
+                    i += 4
+                }
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], average(row[i - 4], prev[i]))
+                    i += 1
+                }
+            } else {
+                let i = split
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], average(row[i - bpp], prev[i]))
+                    i += 1
+                }
             }
         },
         4 => {
@@ -109,6 +212,45 @@ pub fn unfilter_row(filter: u8, mut row: [u8], prev: [u8], bpp: u64) -> () fails
                 row[i] = wrap_add_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
                 i += 1
             }
+        },
+        _ => fail .Format("invalid scanline filter type"),
+    }
+}
+
+/// Fused unfilter directly from `src` + `prev` into `dst` (avoids copying `src` into `curr_row` first).
+/// Used on `.Copy` sequential decodes so RGB8/RGBA8 scanlines write straight into the output frame.
+priv fn unfilter_row_from(
+    filter: u8,
+    src: [u8],
+    prev: [u8],
+    mut dst: [u8],
+    bpp: u64,
+) -> () fails { DecodingError } {
+    let len = src.len()
+    if prev.len() < len || dst.len() < len {
+        fail .Format("scanline buffer is shorter than current row")
+    }
+    if bpp == 0 {
+        fail .Format("filter bytes per pixel must be nonzero")
+    }
+    match filter {
+        0 => copy_slice_range(mut dst, 0u64, src, 0u64, len),
+        2 => {
+            let i: u64 = 0
+            while (i + 32 <= len) {
+                let rv = std.simd.u8x32.load(src, i)
+                let pv = std.simd.u8x32.load(prev, i)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_add(rv, pv), mut dst, i)
+                i += 32
+            }
+            while (i < len) {
+                dst[i] = wrap_add_u8(src[i], prev[i])
+                i += 1
+            }
+        },
+        1 | 3 | 4 => {
+            copy_slice_range(mut dst, 0u64, src, 0u64, len)
+            unfilter_row(filter, mut dst[0..len], prev, bpp)?
         },
         _ => fail .Format("invalid scanline filter type"),
     }
@@ -134,14 +276,28 @@ pub fn filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: [u8]) ->
                 out[i] = row[i]
             }
             let i = split
+            while (i + 32 <= len) {
+                let rv = std.simd.u8x32.load(row, i)
+                let lv = std.simd.u8x32.load(row, i - bpp)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(rv, lv), mut out, i)
+                i += 32
+            }
             while (i < len) {
                 out[i] = wrap_sub_u8(row[i], row[i - bpp])
                 i += 1
             }
         },
         2 => {
-            for i in 0u64..len {
+            let i: u64 = 0
+            while (i + 32 <= len) {
+                let rv = std.simd.u8x32.load(row, i)
+                let pv = std.simd.u8x32.load(prev, i)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(rv, pv), mut out, i)
+                i += 32
+            }
+            while (i < len) {
                 out[i] = wrap_sub_u8(row[i], prev[i])
+                i += 1
             }
         },
         3 => {
@@ -149,6 +305,13 @@ pub fn filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: [u8]) ->
                 out[i] = wrap_sub_u8(row[i], prev[i] >> 1)
             }
             let i = split
+            while (i + 8 <= len) {
+                let rw = std.bytes.load_u64_le(row, i)
+                let lw = std.bytes.load_u64_le(row, i - bpp)
+                let pw = std.bytes.load_u64_le(prev, i)
+                std.bytes.store_u64_le_slice(mut out, i, sub_u8x8(rw, avg_u8x8(lw, pw)))
+                i += 8
+            }
             while (i < len) {
                 out[i] = wrap_sub_u8(row[i], average(row[i - bpp], prev[i]))
                 i += 1
@@ -164,61 +327,39 @@ pub fn filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: [u8]) ->
                 i += 1
             }
         },
-        _ => {
-            for i in 0u64..len {
-                out[i] = row[i]
-            }
-        },
+        _ => copy_slice_range(mut out, 0u64, row, 0u64, len),
     }
 }
 
-/// Fixed-point Q12 base-2 logarithm for positive integers (`x >= 1`), returning `floor(log2(x) * 4096)`.
-/// Uses 12 repeated Q16 squarings with zero floating-point operations and zero lookup tables.
-priv fn log2_q12(x: u64) -> u64 {
-    if x <= 1 {
-        return 0
-    }
-    let k = 63u64 - std.u64.leading_zeros(x)
-    // Exact fast path for powers of two (common in uniform/low-entropy rows).
-    if (x & (x - 1)) == 0 {
-        return k << 12
-    }
-    // Normalize mantissa into Q16 range [65536, 131071] representing [1.0, 2.0).
-    let y = if k >= 16 { x >> (k - 16) } else { x << (16 - k) }
-    let frac: u64 = 0
-    for _ in 0u64..12 {
-        y = (y * y) >> 16
-        frac = frac << 1
-        if y >= 131072 {
-            y = y >> 1
-            frac = frac | 1
-        }
-    }
-    (k << 12) | frac
-}
+/// Maximum bytes processed before reducing `sad_cost_simd`'s `i32x8` lanes into `u64`.
+/// Worst-case per-byte score is 128, so `2^23 * 128 = 2^30 <= i32::MAX` per reduction.
+priv const SAD_FLUSH_BYTES: u64 = 8 * 1024 * 1024
 
-/// Fixed-point Q12 total Shannon entropy cost for a filtered scanline (`N * H(bytes) * 4096`).
-/// Lower cost corresponds directly to lower byte entropy. Uses a caller-provided 256-bin histogram
-/// slice so adaptive filtering performs zero heap allocations per row.
-priv fn entropy_cost_q12(bytes: [u8], mut hist: [u64]) -> u64 {
-    let total = bytes.len()
-    if total <= 1 {
-        return 0
-    }
-    for i in 0u64..256 {
-        hist[i] = 0
-    }
-    for i in 0u64..total {
-        let bin = bytes[i].to_u64()
-        hist[bin] = hist[bin] + 1
-    }
-    let neg_sum: u64 = 0
-    for i in 0u64..256 {
-        let count = hist[i]
-        if count > 1 {
-            neg_sum = std.u64.saturating_add(neg_sum, std.u64.saturating_mul(count, log2_q12(count)))
+/// SIMD minimum-sum-of-abs-signed-bytes heuristic (`libpng` standard adaptive filter scorer).
+/// Computes `sum(min(b, (0 - b) mod 256))` using `u8x32` + `usdot` with zero heap allocations.
+priv fn sad_cost_simd(bytes: [u8]) -> u64 {
+    let len = bytes.len()
+    let zero = std.simd.u8x32.splat(0u8)
+    let ones = std.simd.i8x32.splat(1i8)
+    let sum: u64 = 0
+    let i: u64 = 0
+    while (i + 32 <= len) {
+        let next_flush = std.u64.saturating_add(i, SAD_FLUSH_BYTES)
+        let end = if next_flush < len { next_flush } else { len }
+        let acc = std.simd.i32x8.splat(0i32)
+        while (i + 32 <= end) {
+            let v = std.simd.u8x32.load(bytes, i)
+            let neg = std.simd.u8x32.wrapping_sub(zero, v)
+            let mag = std.simd.u8x32.min(v, neg)
+            acc = std.simd.u8x32.usdot(acc, mag, ones)
+            i += 32
         }
+        sum += std.simd.i32x8.reduce_add(acc).to_u64()
     }
-    let max_term = std.u64.saturating_mul(total, log2_q12(total))
-    std.u64.saturating_sub(max_term, neg_sum)
+    while (i < len) {
+        let b = bytes[i].to_u64()
+        sum += if b < 128 { b } else { 256 - b }
+        i += 1
+    }
+    sum
 }
