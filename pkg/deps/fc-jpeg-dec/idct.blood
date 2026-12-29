@@ -1,16 +1,36 @@
 namespace fc.jpeg_dec
 
-// Separable fixed-point inverse DCT (ITU-T T.81 clause 8 / Annex A).
+// Loeffler-Ligtenberg-Moschytz (LLM) fixed-point inverse DCT over `std.simd.i32x8`
+// (ITU-T T.81 clause 8 / Annex A, matching `libjpeg` `jidctint.c` constants).
 //
-// Each 1-D pass applies `a_k * cos((2n+1)k*pi/16)` scaled to Q14 fixed point
-// (`a_0 = 1/(2*sqrt(2))`, `a_k = 1/2` for `k > 0`). The row pass preserves 4
-// fractional bits (`Q14 -> Q4` with `(value + 512) >> 10`); the column pass
-// computes `Q4 * Q14 = Q18`, rounds `(value + 131072) >> 18`, adds the `+128`
-// level shift, and clamps to `0..=255`.
+// Each 1-D transform uses 11 multiplies and 29 adds (CONST_BITS=13, PASS1_BITS=2).
+// Loading all 8 rows into 8 `simd<i32, 8>` vectors runs all 8 columns vertically
+// in parallel, transposes 8x8, runs all 8 rows vertically in parallel, then shifts
+// `(v + 131072) >> 18`, adds `+128`, and clamps to `0..=255`.
 //
-// Zero coefficients are skipped in both passes. All scratch arrays live on
-// the stack so `idct_block` performs zero heap allocations.
+// Overflow safety (`@overflow(trap)` default, zero `unsafe`, zero `@overflow(wrap)`):
+// Every intermediate of the LLM butterfly has L1 bound <= 137,832 * max_abs(input).
+// When all inputs (and all pass-1 outputs) stay within `-8191..=8191`, the worst-case
+// intermediate magnitude is `137,832 * 8,191 = 1,128,981,912 < i32.MAX (2,147,483,647)`.
+// Any extreme block outside that range falls back to the exact `i64` reference IDCT.
 
+priv const LLM_FIX_0_2986: i32 = 2446
+priv const LLM_FIX_0_3902: i32 = 3196
+priv const LLM_FIX_0_5412: i32 = 4433
+priv const LLM_FIX_0_7654: i32 = 6270
+priv const LLM_FIX_0_8999: i32 = -7373
+priv const LLM_FIX_1_1759: i32 = 9633
+priv const LLM_FIX_1_5013: i32 = 12299
+priv const LLM_FIX_1_8478: i32 = -15137
+priv const LLM_FIX_1_9616: i32 = -16069
+priv const LLM_FIX_2_0531: i32 = 16819
+priv const LLM_FIX_2_5629: i32 = -20995
+priv const LLM_FIX_3_0727: i32 = 25172
+priv const LLM_NEG_0_3902: i32 = -3196
+
+priv const LLM_SAFE_LIMIT: i32 = 8191
+
+// Reference Q14 orthonormal basis retained exclusively for out-of-range fallback blocks.
 priv const COEFF_Q14: [[i32; 8]; 8] = [
     [5793, 5793, 5793, 5793, 5793, 5793, 5793, 5793],
     [8035, 6811, 4551, 1598, -1598, -4551, -6811, -8035],
@@ -30,9 +50,19 @@ priv fn i64_to_i32_or_zero(value: i64) -> i32 {
     }
 }
 
-/// Inverse-DCT one 8x8 block of dequantized raster-order coefficients into
-/// level-shifted (`+128`), clamped `0..=255` pixel samples.
-priv fn idct_block(input: [i32; 64], mut output: [u8; 64]) {
+priv fn clamp_i64_sample(shifted: i64) -> u8 {
+    let val = shifted + 128
+    if val < 0 {
+        0
+    } else if val > 255 {
+        255
+    } else {
+        val.to_u8()
+    }
+}
+
+/// Exact `i64` separable reference IDCT fallback for extreme blocks outside `-8191..=8191`.
+priv fn idct_block_i64(input: [i32; 64], mut output: [u8; 64]) {
     let temp: [i32; 64] = [0; 64]
     for row in 0..8 {
         let base = row * 8
@@ -103,13 +133,345 @@ priv fn idct_block(input: [i32; 64], mut output: [u8; 64]) {
     }
 }
 
-priv fn clamp_i64_sample(shifted: i64) -> u8 {
-    let val = shifted + 128
-    if val < 0 {
+/// Returns true iff every lane of all 8 vectors fits in `-8191..=8191`.
+@inline
+priv fn vecs_within_llm_limit(
+    v0: simd<i32, 8>,
+    v1: simd<i32, 8>,
+    v2: simd<i32, 8>,
+    v3: simd<i32, 8>,
+    v4: simd<i32, 8>,
+    v5: simd<i32, 8>,
+    v6: simd<i32, 8>,
+    v7: simd<i32, 8>,
+) -> bool {
+    let mn0 = std.simd.i32x8.min(std.simd.i32x8.min(v0, v1), std.simd.i32x8.min(v2, v3))
+    let mn1 = std.simd.i32x8.min(std.simd.i32x8.min(v4, v5), std.simd.i32x8.min(v6, v7))
+    let mx0 = std.simd.i32x8.max(std.simd.i32x8.max(v0, v1), std.simd.i32x8.max(v2, v3))
+    let mx1 = std.simd.i32x8.max(std.simd.i32x8.max(v4, v5), std.simd.i32x8.max(v6, v7))
+    let mn = std.simd.i32x8.to_array(std.simd.i32x8.min(mn0, mn1))
+    let mx = std.simd.i32x8.to_array(std.simd.i32x8.max(mx0, mx1))
+    for i in 0..8 {
+        if mn[i] < -LLM_SAFE_LIMIT || mx[i] > LLM_SAFE_LIMIT {
+            return false
+        }
+    }
+    true
+}
+
+/// One 8-wide vertical Loeffler IDCT pass over `simd<i32, 8>`.
+/// Caller guarantees all inputs fit in `-8191..=8191`.
+@inline
+priv fn llm_1d_pass(
+    s0: simd<i32, 8>,
+    s1: simd<i32, 8>,
+    s2: simd<i32, 8>,
+    s3: simd<i32, 8>,
+    s4: simd<i32, 8>,
+    s5: simd<i32, 8>,
+    s6: simd<i32, 8>,
+    s7: simd<i32, 8>,
+    round: i32,
+    shift: i32,
+) -> (
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+) {
+    let sh_vec = std.simd.i32x8.splat(shift)
+    let rnd_vec = std.simd.i32x8.splat(round)
+    let c13 = std.simd.i32x8.splat(13i32)
+
+    // Even part.
+    let ez1 = (s2 + s6) * std.simd.i32x8.splat(LLM_FIX_0_5412)
+    let et2 = ez1 + s6 * std.simd.i32x8.splat(LLM_FIX_1_8478)
+    let et3 = ez1 + s2 * std.simd.i32x8.splat(LLM_FIX_0_7654)
+    let et0 = (s0 + s4) << c13
+    let et1 = (s0 - s4) << c13
+    let t10 = et0 + et3
+    let t13 = et0 - et3
+    let t11 = et1 + et2
+    let t12 = et1 - et2
+
+    // Odd part.
+    let ot0 = s7
+    let ot1 = s5
+    let ot2 = s3
+    let ot3 = s1
+    let oz1 = ot0 + ot3
+    let oz2 = ot1 + ot2
+    let oz3 = ot0 + ot2
+    let oz4 = ot1 + ot3
+    let oz5 = (oz3 + oz4) * std.simd.i32x8.splat(LLM_FIX_1_1759)
+    ot0 = ot0 * std.simd.i32x8.splat(LLM_FIX_0_2986)
+    ot1 = ot1 * std.simd.i32x8.splat(LLM_FIX_2_0531)
+    ot2 = ot2 * std.simd.i32x8.splat(LLM_FIX_3_0727)
+    ot3 = ot3 * std.simd.i32x8.splat(LLM_FIX_1_5013)
+    oz1 = oz1 * std.simd.i32x8.splat(LLM_FIX_0_8999)
+    oz2 = oz2 * std.simd.i32x8.splat(LLM_FIX_2_5629)
+    oz3 = oz3 * std.simd.i32x8.splat(LLM_FIX_1_9616) + oz5
+    oz4 = oz4 * std.simd.i32x8.splat(LLM_NEG_0_3902) + oz5
+    ot0 = ot0 + oz1 + oz3
+    ot1 = ot1 + oz2 + oz4
+    ot2 = ot2 + oz2 + oz3
+    ot3 = ot3 + oz1 + oz4
+
+    (
+        (t10 + ot3 + rnd_vec) >> sh_vec,
+        (t11 + ot2 + rnd_vec) >> sh_vec,
+        (t12 + ot1 + rnd_vec) >> sh_vec,
+        (t13 + ot0 + rnd_vec) >> sh_vec,
+        (t13 - ot0 + rnd_vec) >> sh_vec,
+        (t12 - ot1 + rnd_vec) >> sh_vec,
+        (t11 - ot2 + rnd_vec) >> sh_vec,
+        (t10 - ot3 + rnd_vec) >> sh_vec,
+    )
+}
+
+/// Transpose an 8x8 matrix of `simd<i32, 8>` row registers.
+@inline
+priv fn transpose_8x8_i32x8(
+    r0: simd<i32, 8>,
+    r1: simd<i32, 8>,
+    r2: simd<i32, 8>,
+    r3: simd<i32, 8>,
+    r4: simd<i32, 8>,
+    r5: simd<i32, 8>,
+    r6: simd<i32, 8>,
+    r7: simd<i32, 8>,
+) -> (
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+    simd<i32, 8>,
+) {
+    let a0 = std.simd.i32x8.to_array(r0)
+    let a1 = std.simd.i32x8.to_array(r1)
+    let a2 = std.simd.i32x8.to_array(r2)
+    let a3 = std.simd.i32x8.to_array(r3)
+    let a4 = std.simd.i32x8.to_array(r4)
+    let a5 = std.simd.i32x8.to_array(r5)
+    let a6 = std.simd.i32x8.to_array(r6)
+    let a7 = std.simd.i32x8.to_array(r7)
+    (
+        std.simd.i32x8.from_array([a0[0], a1[0], a2[0], a3[0], a4[0], a5[0], a6[0], a7[0]]),
+        std.simd.i32x8.from_array([a0[1], a1[1], a2[1], a3[1], a4[1], a5[1], a6[1], a7[1]]),
+        std.simd.i32x8.from_array([a0[2], a1[2], a2[2], a3[2], a4[2], a5[2], a6[2], a7[2]]),
+        std.simd.i32x8.from_array([a0[3], a1[3], a2[3], a3[3], a4[3], a5[3], a6[3], a7[3]]),
+        std.simd.i32x8.from_array([a0[4], a1[4], a2[4], a3[4], a4[4], a5[4], a6[4], a7[4]]),
+        std.simd.i32x8.from_array([a0[5], a1[5], a2[5], a3[5], a4[5], a5[5], a6[5], a7[5]]),
+        std.simd.i32x8.from_array([a0[6], a1[6], a2[6], a3[6], a4[6], a5[6], a6[6], a7[6]]),
+        std.simd.i32x8.from_array([a0[7], a1[7], a2[7], a3[7], a4[7], a5[7], a6[7], a7[7]]),
+    )
+}
+
+/// Write 8 clamped `0..=255` lanes from `v` directly into `dst[at..at+8]`.
+@inline
+priv fn store_clamped_row8(v: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let clamped = std.simd.i32x8.clamp(v + std.simd.i32x8.splat(128i32), 0i32, 255i32)
+    let a = std.simd.i32x8.to_array(clamped)
+    let packed =
+        a[0].to_u64() |
+        (a[1].to_u64() << 8) |
+        (a[2].to_u64() << 16) |
+        (a[3].to_u64() << 24) |
+        (a[4].to_u64() << 32) |
+        (a[5].to_u64() << 40) |
+        (a[6].to_u64() << 48) |
+        (a[7].to_u64() << 56)
+    std.bytes.store_u64_le_slice(mut dst, at, packed)
+}
+
+/// Compute exact DC-only pixel value matching `llm_1d_pass` (`(dc + 4) >> 3 + 128`),
+/// clamped safely for any `i32` input without overflow.
+@inline
+priv fn dc_only_sample(dc_dequant: i32) -> u8 {
+    if dc_dequant < -1028 {
         0
-    } else if val > 255 {
+    } else if dc_dequant > 1019 {
         255
     } else {
-        val.to_u8()
+        (((dc_dequant + 4) >> 3) + 128).to_u8()
     }
+}
+
+/// Fill an 8x8 block (or clipped edge block) in `plane` with a single DC sample.
+priv fn fill_dc_block_plane(
+    dc_dequant: i32,
+    mut plane: [u8],
+    bx: u64,
+    by: u64,
+    width: u64,
+    height: u64,
+) {
+    let px = dc_only_sample(dc_dequant)
+    let x0 = bx * 8
+    let y0 = by * 8
+    if x0 + 8 <= width && y0 + 8 <= height {
+        let splat = px.to_u64() * 0x0101_0101_0101_0101u64
+        let base = y0 * width + x0
+        std.bytes.store_u64_le_slice(mut plane, base, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 2, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 3, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 4, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 5, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 6, splat)
+        std.bytes.store_u64_le_slice(mut plane, base + width * 7, splat)
+        return
+    }
+    let max_rows = if y0 < height { height - y0 } else { 0 }
+    let rows = if max_rows < 8 { max_rows } else { 8 }
+    let max_cols = if x0 < width { width - x0 } else { 0 }
+    let cols = if max_cols < 8 { max_cols } else { 8 }
+    for r in 0..rows {
+        let row_base = (y0 + r) * width + x0
+        for c in 0..cols {
+            plane[row_base + c] = px
+        }
+    }
+}
+
+/// Run SIMD Loeffler IDCT on `input` and write directly to `plane` (skipping the
+/// `[u8; 64]` intermediate for interior 8x8 blocks).
+priv fn idct_block_into_plane(
+    input: [i32; 64],
+    dc_only: bool,
+    safe_i32: bool,
+    mut plane: [u8],
+    bx: u64,
+    by: u64,
+    width: u64,
+    height: u64,
+) {
+    if dc_only {
+        fill_dc_block_plane(input[0], mut plane, bx, by, width, height)
+        return
+    }
+    let x0 = bx * 8
+    let y0 = by * 8
+    let interior = x0 + 8 <= width && y0 + 8 <= height
+    if safe_i32 {
+        let slice = input[0..64]
+        let r0 = std.simd.i32x8.load_slice(slice, 0)
+        let r1 = std.simd.i32x8.load_slice(slice, 8)
+        let r2 = std.simd.i32x8.load_slice(slice, 16)
+        let r3 = std.simd.i32x8.load_slice(slice, 24)
+        let r4 = std.simd.i32x8.load_slice(slice, 32)
+        let r5 = std.simd.i32x8.load_slice(slice, 40)
+        let r6 = std.simd.i32x8.load_slice(slice, 48)
+        let r7 = std.simd.i32x8.load_slice(slice, 56)
+        if vecs_within_llm_limit(r0, r1, r2, r3, r4, r5, r6, r7) {
+            let (p0, p1, p2, p3, p4, p5, p6, p7) = llm_1d_pass(r0, r1, r2, r3, r4, r5, r6, r7, 1024i32, 11i32)
+            if vecs_within_llm_limit(p0, p1, p2, p3, p4, p5, p6, p7) {
+                let (c0, c1, c2, c3, c4, c5, c6, c7) = transpose_8x8_i32x8(p0, p1, p2, p3, p4, p5, p6, p7)
+                let (q0, q1, q2, q3, q4, q5, q6, q7) = llm_1d_pass(c0, c1, c2, c3, c4, c5, c6, c7, 131072i32, 18i32)
+                if interior {
+                    // `q_i` holds row `i` across columns `0..8` after transpose -> Wait:
+                    // Pass 1 transformed columns (lane c = col c, output k = row k).
+                    // Transpose maps (row k, col c) -> (vec c, lane k), so `c_i` is col i across rows 0..8.
+                    // Pass 2 transforms rows (lane k = row k, output c = col c), so `q_c` holds col c across rows 0..8!
+                    // Transpose back so `o_r` holds row r across cols 0..8 for contiguous 8-byte row stores.
+                    let (o0, o1, o2, o3, o4, o5, o6, o7) = transpose_8x8_i32x8(q0, q1, q2, q3, q4, q5, q6, q7)
+                    let base = y0 * width + x0
+                    store_clamped_row8(o0, mut plane, base)
+                    store_clamped_row8(o1, mut plane, base + width)
+                    store_clamped_row8(o2, mut plane, base + width * 2)
+                    store_clamped_row8(o3, mut plane, base + width * 3)
+                    store_clamped_row8(o4, mut plane, base + width * 4)
+                    store_clamped_row8(o5, mut plane, base + width * 5)
+                    store_clamped_row8(o6, mut plane, base + width * 6)
+                    store_clamped_row8(o7, mut plane, base + width * 7)
+                    return
+                }
+                let (o0, o1, o2, o3, o4, o5, o6, o7) = transpose_8x8_i32x8(q0, q1, q2, q3, q4, q5, q6, q7)
+                let tmp: [u8; 64] = [0; 64]
+                store_clamped_row8(o0, mut tmp, 0)
+                store_clamped_row8(o1, mut tmp, 8)
+                store_clamped_row8(o2, mut tmp, 16)
+                store_clamped_row8(o3, mut tmp, 24)
+                store_clamped_row8(o4, mut tmp, 32)
+                store_clamped_row8(o5, mut tmp, 40)
+                store_clamped_row8(o6, mut tmp, 48)
+                store_clamped_row8(o7, mut tmp, 56)
+                copy_block_clipped(tmp, mut plane, x0, y0, width, height)
+                return
+            }
+        }
+    }
+    let tmp: [u8; 64] = [0; 64]
+    idct_block_i64(input, mut tmp)
+    if interior {
+        let base = y0 * width + x0
+        for r in 0..8 {
+            let src_off = r * 8
+            let dst_off = base + r * width
+            let w = std.bytes.load_u64_le(tmp, src_off)
+            std.bytes.store_u64_le_slice(mut plane, dst_off, w)
+        }
+    } else {
+        copy_block_clipped(tmp, mut plane, x0, y0, width, height)
+    }
+}
+
+priv fn copy_block_clipped(
+    tmp: [u8; 64],
+    mut plane: [u8],
+    x0: u64,
+    y0: u64,
+    width: u64,
+    height: u64,
+) {
+    let max_rows = if y0 < height { height - y0 } else { 0 }
+    let rows = if max_rows < 8 { max_rows } else { 8 }
+    let max_cols = if x0 < width { width - x0 } else { 0 }
+    let cols = if max_cols < 8 { max_cols } else { 8 }
+    for r in 0..rows {
+        let src_base = r * 8
+        let dst_base = (y0 + r) * width + x0
+        for c in 0..cols {
+            plane[dst_base + c] = tmp[src_base + c]
+        }
+    }
+}
+
+/// Inverse-DCT one 8x8 block of dequantized raster-order coefficients into
+/// level-shifted (`+128`), clamped `0..=255` pixel samples.
+priv fn idct_block(input: [i32; 64], mut output: [u8; 64]) {
+    let slice = input[0..64]
+    let r0 = std.simd.i32x8.load_slice(slice, 0)
+    let r1 = std.simd.i32x8.load_slice(slice, 8)
+    let r2 = std.simd.i32x8.load_slice(slice, 16)
+    let r3 = std.simd.i32x8.load_slice(slice, 24)
+    let r4 = std.simd.i32x8.load_slice(slice, 32)
+    let r5 = std.simd.i32x8.load_slice(slice, 40)
+    let r6 = std.simd.i32x8.load_slice(slice, 48)
+    let r7 = std.simd.i32x8.load_slice(slice, 56)
+    if vecs_within_llm_limit(r0, r1, r2, r3, r4, r5, r6, r7) {
+        let (p0, p1, p2, p3, p4, p5, p6, p7) = llm_1d_pass(r0, r1, r2, r3, r4, r5, r6, r7, 1024i32, 11i32)
+        if vecs_within_llm_limit(p0, p1, p2, p3, p4, p5, p6, p7) {
+            let (c0, c1, c2, c3, c4, c5, c6, c7) = transpose_8x8_i32x8(p0, p1, p2, p3, p4, p5, p6, p7)
+            let (q0, q1, q2, q3, q4, q5, q6, q7) = llm_1d_pass(c0, c1, c2, c3, c4, c5, c6, c7, 131072i32, 18i32)
+            let (o0, o1, o2, o3, o4, o5, o6, o7) = transpose_8x8_i32x8(q0, q1, q2, q3, q4, q5, q6, q7)
+            store_clamped_row8(o0, mut output, 0)
+            store_clamped_row8(o1, mut output, 8)
+            store_clamped_row8(o2, mut output, 16)
+            store_clamped_row8(o3, mut output, 24)
+            store_clamped_row8(o4, mut output, 32)
+            store_clamped_row8(o5, mut output, 40)
+            store_clamped_row8(o6, mut output, 48)
+            store_clamped_row8(o7, mut output, 56)
+            return
+        }
+    }
+    idct_block_i64(input, mut output)
 }

@@ -107,3 +107,27 @@ pub fn JpegDecoder.decode_into(mut d: JpegDecoder, mut dst: [u8]) fails { Error 
     let (info, input) = decode_all_into(d.data.view_of(), d.options, mut dst)?
     d.header = .Some(HeaderSnapshot { info, input_colorspace: input })
 }
+
+/// Zero-copy header inspection over a borrowed JPEG byte slice (up to first SOS).
+pub fn inspect_jpeg_headers(data: [u8], options: DecoderOptions) -> (JpegInfo, ColorSpace) fails { Error } {
+    let snapshot = parse_headers(data, options)?
+    (snapshot.info, snapshot.input_colorspace)
+}
+
+/// Zero-copy JPEG decode over a borrowed byte slice straight into caller-provided `dst`.
+///
+/// Baseline `SOF0`/`SOF1` streams decode directly into component planes without
+/// allocating a full-frame `Vec<i16>` coefficient buffer.
+pub fn decode_jpeg_slice_into(
+    data: [u8],
+    options: DecoderOptions,
+    mut dst: [u8],
+) -> (JpegInfo, ColorSpace) fails { Error } {
+    decode_all_into(data, options, mut dst)?
+}
+
+/// Zero-copy JPEG decode returning component planes for caller-managed serial or
+/// parallel row-band colour conversion via `DecodedJpegPlanes.convert_rows`.
+pub fn decode_jpeg_planes(data: [u8], options: DecoderOptions) -> DecodedJpegPlanes fails { Error } {
+    decode_planes_common(data, options, .None)?
+}

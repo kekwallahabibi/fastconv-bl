@@ -438,12 +438,29 @@ priv fn jpeg_decode_fail(path: str, err: fc.jpeg_dec.Error, pb: PeakBudget) -> E
     }
 }
 
-/// Decode a baseline or progressive JPEG into reusable `out` (`Luma` for grayscale, `RGB` otherwise).
+/// Minimum pixel count (256 Ki pixels) above which JPEG colour conversion fans out across workers.
+priv const JPEG_PAR_MIN_PIXELS: u64 = 256 * 1024
+
+/// Decode a baseline or progressive JPEG into reusable `out` (`Luma` for grayscale, `RGB` otherwise)
+/// using single-worker serial colour conversion.
 pub fn decode_jpeg_into(
     path: str,
     data: [u8],
     mut out: std.bytes.Bytes,
     mut pb: PeakBudget,
+    cancel: Option<std.tasks.CancelToken>,
+) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
+    decode_jpeg_into_with_workers(path, data, mut out, mut pb, 1u32, cancel)?
+}
+
+/// Zero-copy borrowed JPEG decode into reusable `out`, optionally parallelizing
+/// YCbCr->RGB row-band conversion when `max_workers > 1`.
+pub fn decode_jpeg_into_with_workers(
+    path: str,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+    max_workers: u32,
     cancel: Option<std.tasks.CancelToken>,
 ) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
     check_cancelled(cancel)?
@@ -454,104 +471,109 @@ pub fn decode_jpeg_into(
             context: "jpeg input size",
         }
     }
-    let pb_copy = data.len()
-    let _ = pb.reserve(pb_copy, "jpeg decoder input copy")?
     let dec_mem = pb.remaining()
     let opts = fc.jpeg_dec.DecoderOptions.default()
     opts = fc.jpeg_dec.DecoderOptions.set_strict_mode(opts, true)
     opts = fc.jpeg_dec.DecoderOptions.set_max_width(opts, MAX_DIMENSION.to_u64())
     opts = fc.jpeg_dec.DecoderOptions.set_max_height(opts, MAX_DIMENSION.to_u64())
     opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(opts, dec_mem)
-    let dec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, opts) catch {
-        err => {
-            pb.release(pb_copy)
-            fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err))
-        },
-    }
-    fc.jpeg_dec.JpegDecoder.decode_headers(mut dec) catch {
-        err => {
-            pb.release(pb_copy)
-            fail jpeg_decode_fail(path, err, pb)
-        },
-    }
-    let .Some(info) = fc.jpeg_dec.JpegDecoder.info(dec) else {
-        pb.release(pb_copy)
-        fail jpeg_decode_err(path, "JPEG header did not yield image dimensions")
+    let (info, input_cs) = fc.jpeg_dec.inspect_jpeg_headers(data, opts) catch {
+        err => fail jpeg_decode_fail(path, err, pb),
     }
     let w = info.width.to_u32()
     let h = info.height.to_u32()
-    let _pixels = validate_image_dims(w, h, path, "jpeg") catch {
-        err => {
-            pb.release(pb_copy)
-            fail err
-        },
-    }
-    let input_cs = fc.jpeg_dec.JpegDecoder.input_colorspace(dec) ?? .YCbCr
+    let pixels = validate_image_dims(w, h, path, "jpeg")?
     let (format, want_cs): (PixelFormat, fc.jpeg_dec.ColorSpace) = if input_cs == .Luma {
         (.Gray8, .Luma)
     } else {
         (.Rgb8, .RGB)
     }
-    let out_len = checked_frame_bytes(w, h, format.bpp(), "jpeg decode") catch {
-        err => {
-            pb.release(pb_copy)
+    let out_len = checked_frame_bytes(w, h, format.bpp(), "jpeg decode")?
+    let old_cap = out.cap()
+    if old_cap < out_len {
+        let _ = pb.check_projected(out_len, "jpeg decode output")?
+        out = std.bytes.Bytes.zeroed(out_len)
+        let new_cap = out.cap()
+        if new_cap > old_cap {
+            let _ = pb.reserve(new_cap - old_cap, "jpeg decode output")?
+        }
+    } else if out.len() < out_len {
+        out.resize(out_len, 0u8)
+    } else if out.len() > out_len {
+        out.truncate(out_len)
+    }
+    // `fc.jpeg_dec` counts the caller-provided output buffer inside `max_memory_bytes`.
+    let slice_mem = match checked_add_u64(pb.remaining(), out_len) {
+        .Some(v) => v,
+        .None => pb.remaining(),
+    }
+    opts = fc.jpeg_dec.DecoderOptions.set_out_colorspace(opts, want_cs)
+    opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(opts, slice_mem)
+    check_cancelled(cancel)?
+
+    // Both serial and parallel paths decode planes once so `pb.peak()` always charges
+    // the coexisting decoded planes alongside the output buffer.
+    let planes = fc.jpeg_dec.decode_jpeg_planes(data, opts) catch {
+        err => fail jpeg_decode_fail(path, err, pb),
+    }
+    let plane_bytes = planes.plane_bytes()
+    let _ = pb.reserve(plane_bytes, "jpeg decoded planes")?
+    let c_res = try { check_cancelled(cancel)? }
+    match c_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            pb.release(plane_bytes)
             fail err
         },
     }
-    let _ = reset_bytes_exact(mut out, out_len, mut pb, "jpeg decode output") catch {
-        err => {
-            pb.release(pb_copy)
-            fail err
-        },
-    }
-    resize_bytes_zero(mut out, out_len)
-    let decode_res = try {
-        if want_cs == .Luma {
-            // Re-create with Luma output colorspace when input is grayscale.
-            // Both `dec` and `ldec` coexist in this scope, so reserve the second input copy.
-            let ldec_copy = data.len()
-            let _ = pb.reserve(ldec_copy, "jpeg luma decoder input copy")?
-            let luma_res = try {
-                let luma_opts = fc.jpeg_dec.DecoderOptions.set_out_colorspace(opts, .Luma)
-                let ldec_mem = match checked_add_u64(pb.remaining(), out_len) {
-                    .Some(v) => v,
-                    .None => pb.remaining(),
+    let h64 = h.to_u64()
+    let use_par = max_workers > 1u32 && pixels >= JPEG_PAR_MIN_PIXELS && h >= 2u32
+    if use_par {
+        let group_h = planes.row_group_height()
+        let row_bytes = w.to_u64() * format.bpp()
+        let total_groups = (h64 + group_h - 1) / group_h
+        let w_count = std.num.min(max_workers.to_u64(), total_groups)
+        let groups_per_chunk = (total_groups + w_count - 1) / w_count
+        let rows_per_chunk = groups_per_chunk * group_h
+        let chunk_bytes = rows_per_chunk * row_bytes
+        let out_mut = out.slice_mut(0, out_len)
+        let stop_flag = std.sync.Atomic.new(0u64)
+        std.tasks.par_for_chunks_mut(mut out_mut, chunk_bytes, |chunk_idx, mut band| {
+            let cur_flag = stop_flag.load(std.sync.Ordering.Acquire)
+            let tok_hit = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+            if cur_flag != 0 || tok_hit {
+                if tok_hit && cur_flag == 0 {
+                    stop_flag.store(1u64, std.sync.Ordering.Release)
                 }
-                luma_opts = fc.jpeg_dec.DecoderOptions.set_max_memory_bytes(luma_opts, ldec_mem)
-                let ldec = fc.jpeg_dec.JpegDecoder.from_bytes_with_options(data, luma_opts) catch {
-                    err => fail jpeg_decode_err(path, fc.jpeg_dec.error_message(err)),
-                }
-                fc.jpeg_dec.JpegDecoder.decode_headers(mut ldec) catch {
-                    err => fail jpeg_decode_fail(path, err, pb),
-                }
-                let .Some(l_needed) = fc.jpeg_dec.JpegDecoder.output_buffer_size(ldec) else {
-                    fail jpeg_decode_err(path, "JPEG luma output buffer size overflow")
-                }
-                if l_needed != out_len {
-                    fail jpeg_decode_err(path, "JPEG luma output buffer size mismatch")
-                }
-                check_cancelled(cancel)?
-                fc.jpeg_dec.JpegDecoder.decode_into(mut ldec, mut out.slice_mut(0, out_len)) catch {
-                    err => fail jpeg_decode_fail(path, err, pb),
-                }
+                return
             }
-            pb.release(ldec_copy)
-            luma_res?
-        } else {
-            let .Some(rgb_needed) = fc.jpeg_dec.JpegDecoder.output_buffer_size(dec) else {
-                fail jpeg_decode_err(path, "JPEG RGB output buffer size overflow")
+            let y0 = chunk_idx * rows_per_chunk
+            let band_rows = band.len() / row_bytes
+            let y1 = y0 + band_rows
+            let conv_res = try {
+                fc.jpeg_dec.DecodedJpegPlanes.convert_rows(planes, y0, y1, mut band)?
             }
-            if rgb_needed != out_len {
-                fail jpeg_decode_err(path, "JPEG RGB output buffer size mismatch")
+            if conv_res is .Err(_) {
+                stop_flag.store(2u64, std.sync.Ordering.Release)
             }
-            check_cancelled(cancel)?
-            fc.jpeg_dec.JpegDecoder.decode_into(mut dec, mut out.slice_mut(0, out_len)) catch {
+        })
+        pb.release(plane_bytes)
+        let final_flag = stop_flag.load(std.sync.Ordering.Acquire)
+        if final_flag == 1u64 {
+            fail .Cancelled
+        }
+        if final_flag != 0u64 {
+            fail jpeg_decode_err(path, "parallel JPEG colour conversion failed")
+        }
+    } else {
+        let conv_res = try {
+            fc.jpeg_dec.DecodedJpegPlanes.convert_rows(planes, 0u64, h64, mut out.slice_mut(0, out_len)) catch {
                 err => fail jpeg_decode_fail(path, err, pb),
             }
         }
+        pb.release(plane_bytes)
+        conv_res?
     }
-    pb.release(pb_copy)
-    decode_res?
     FrameMeta { width: w, height: h, format: format }
 }
 
@@ -657,7 +679,7 @@ pub fn decode_image_into(
 ) -> FrameMeta needs { std.tasks.Tasks } fails { Error } {
     match source_format {
         .Png => decode_png_into(path, data, mut out, mut pb, cancel)?,
-        .Jpeg => decode_jpeg_into(path, data, mut out, mut pb, cancel)?,
+        .Jpeg => decode_jpeg_into_with_workers(path, data, mut out, mut pb, max_workers, cancel)?,
         .Bmp => decode_bmp_into(path, data, mut out, mut pb, max_workers, cancel)?,
         .Qoi => decode_qoi_into(path, data, mut out, mut pb, cancel)?,
         .Pnm => decode_pnm_into(path, data, mut out, mut pb, cancel)?,

@@ -873,3 +873,77 @@ test "deterministic property sweep roundtrips and limited bounds" {
         }
     }
 }
+
+test "bt601 full simd inverse matches scalar bit-for-bit across layouts and odd sizes" {
+    let dims: [(u32, u32); 9] = [
+        (1, 1), (2, 3), (7, 5), (8, 4), (9, 7), (15, 3), (16, 16), (17, 19), (33, 13),
+    ]
+    let seed: u32 = 0x5A3C_91F7
+    for (w, h) in dims {
+        let w64 = w.to_u64()
+        let h64 = h.to_u64()
+        let y_stride = w + 3
+        let ys64 = y_stride.to_u64()
+        let y_p = Vec.filled(h64 * ys64, 0u8)
+        for i in 0..(y_p.len()) {
+            seed = xorshift32(seed)
+            y_p[i] = (seed & 255).to_u8()
+        }
+        // 4:2:0, 4:2:2, 4:4:4
+        let xs_arr: [u64; 3] = [1, 1, 0]
+        let ys_arr: [u64; 3] = [1, 0, 0]
+        for li in 0..3 {
+            let xsh = xs_arr[li]
+            let ysh = ys_arr[li]
+            let cw = if xsh == 1 { (w + 1) / 2 } else { w }
+            let ch = if ysh == 1 { (h + 1) / 2 } else { h }
+            let c_stride = cw + 2
+            let cs64 = c_stride.to_u64()
+            let u_p = Vec.filled(ch.to_u64() * cs64, 0u8)
+            let v_p = Vec.filled(ch.to_u64() * cs64, 0u8)
+            for i in 0..(u_p.len()) {
+                seed = xorshift32(seed)
+                u_p[i] = (seed & 255).to_u8()
+                seed = xorshift32(seed)
+                v_p[i] = (seed & 255).to_u8()
+            }
+            let bpps: [u64; 2] = [3, 4]
+            for bpp in bpps {
+                let d_stride = w * bpp.to_u32() + 5
+                let ds64 = d_stride.to_u64()
+                let dst = Vec.filled(h64 * ds64, 0xAAu8)
+                let exp = Vec.filled(h64 * ds64, 0xAAu8)
+                if li == 0 && bpp == 3 {
+                    yuv420_to_rgb(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                } else if li == 0 && bpp == 4 {
+                    yuv420_to_rgba(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                } else if li == 1 && bpp == 3 {
+                    yuv422_to_rgb(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                } else if li == 1 && bpp == 4 {
+                    yuv422_to_rgba(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                } else if bpp == 3 {
+                    yuv444_to_rgb(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                } else {
+                    yuv444_to_rgba(y_p, y_stride, u_p, c_stride, v_p, c_stride, mut dst, d_stride, w, h, .Full, .Bt601)?
+                }
+                for y in 0..h64 {
+                    let cy = y >> ysh
+                    for x in 0..w64 {
+                        let cx = x >> xsh
+                        let ly = y_p[y * ys64 + x].to_i32()
+                        let cu = u_p[cy * cs64 + cx].to_i32()
+                        let cv = v_p[cy * cs64 + cx].to_i32()
+                        let off = y * ds64 + x * bpp
+                        exp[off] = clamp_u8(bt601_full_r_raw(ly, cu, cv) >> 16)
+                        exp[off + 1] = clamp_u8(bt601_full_g_raw(ly, cu, cv) >> 16)
+                        exp[off + 2] = clamp_u8(bt601_full_b_raw(ly, cu, cv) >> 16)
+                        if bpp == 4 {
+                            exp[off + 3] = 255
+                        }
+                    }
+                }
+                assert dst == exp
+            }
+        }
+    }
+}
