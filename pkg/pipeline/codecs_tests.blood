@@ -1535,7 +1535,7 @@ priv fn check_parallel_jpeg_encode_1mp() -> () needs { std.tasks.Tasks } fails {
     let pb_seq = PeakBudget.from_limit(64 * 1024 * 1024)
     encode_jpeg_into_with_options("s.jpg", gray.view_of(), meta, comp, .None, 1u32, mut out_seq, mut row_s, mut pb_seq, .None)?
     assert !jpeg_has_marker_bytes(out_seq.view_of(), 0xDDu8)
-    assert pb_seq.live() >= out_seq.cap() && pb_seq.live() >= out_seq.len() && out_seq.len() > 0
+    assert pb_seq.live() == out_seq.cap() && out_seq.len() > 0
 
     let dec_par = std.bytes.Bytes.new()
     let pb_dp = PeakBudget.from_limit(16 * 1024 * 1024)
@@ -1555,6 +1555,64 @@ priv fn check_parallel_jpeg_encode_1mp() -> () needs { std.tasks.Tasks } fails {
     encode_jpeg_into_with_options("t.jpg", gray.view_of(), meta, comp, .None, 4u32, mut out_tight, mut row_t, mut pb_tight, .None)?
     assert !jpeg_has_marker_bytes(out_tight.view_of(), 0xDDu8)
     assert pb_tight.peak() <= pb_tight.limit()
+
+    // Assembly-tight budget: admits 4 workers (`>= 4 * (ws + 64 KiB)`) on a patterned 1 MP
+    // grayscale frame whose 4 band buffers fit individually and whose serial encode fits,
+    // but whose retained bands + header + assembled JPEG exceed `pb.remaining()`; must fall
+    // back cleanly to serial (zero DRI) with `pb.peak() <= pb.limit()` and exact `pb.live()`.
+    let noisy = Vec.filled(n, 0u8)
+    let ny: u64 = 0
+    while (ny < h.to_u64()) {
+        let ro = ny * w.to_u64()
+        let nx: u64 = 0
+        while (nx < w.to_u64()) {
+            noisy[ro + nx] = (((nx * 37u64) ^ (ny * 91u64) ^ ((nx + ny) * 13u64)) & 0xFFu64).to_u8()
+            nx += 1
+        }
+        ny += 1
+    }
+    let fb_q: u8 = 0
+    let ref_len: u64 = 0
+    let ref_bucket: u64 = 0
+    let cand_q: u8 = 95
+    while (cand_q >= 5 && fb_q == 0) {
+        let cq = fastconv.domain.Quality.from_u8(cand_q) catch {
+            err => fail .InvalidDomain { err: err },
+        }
+        let c_comp: fastconv.domain.ImageCompression = .Lossy { quality: cq }
+        let rs = std.bytes.Bytes.new()
+        let rr = std.bytes.Bytes.new()
+        let rpb = PeakBudget.from_limit(16 * 1024 * 1024)
+        encode_jpeg_into_with_options("ref.jpg", noisy.view_of(), meta, c_comp, .None, 1u32, mut rs, mut rr, mut rpb, .None)?
+        // Serial `initial_owned_cap` starts at `15625 * 4 + 1024 = 63524` and doubles.
+        let bkt: u64 = 63524
+        while (bkt < rs.len()) {
+            bkt = bkt * 2
+        }
+        if bkt >= 254096 && rs.len() * 100 >= bkt * 86 {
+            fb_q = cand_q
+            ref_len = rs.len()
+            ref_bucket = bkt
+        }
+        cand_q -= 5
+    }
+    assert fb_q > 0
+    let q_fb_val = fastconv.domain.Quality.from_u8(fb_q) catch {
+        err => fail .InvalidDomain { err: err },
+    }
+    let q_fb: fastconv.domain.ImageCompression = .Lossy { quality: q_fb_val }
+    // Serial realloc peak is `<= 1.5 * ref_bucket + 5532`; assembly needs `>= 2 * ref_len`.
+    let asm_fb_limit = ref_bucket + ref_bucket / 2 + 12 * 1024
+    assert asm_fb_limit >= 4 * (5532 + 65536)
+    assert asm_fb_limit < ref_len * 2
+    let out_asm_fb = std.bytes.Bytes.new()
+    let row_af = std.bytes.Bytes.new()
+    let pb_asm_fb = PeakBudget.from_limit(asm_fb_limit)
+    encode_jpeg_into_with_options("af.jpg", noisy.view_of(), meta, q_fb, .None, 4u32, mut out_asm_fb, mut row_af, mut pb_asm_fb, .None)?
+    assert !jpeg_has_marker_bytes(out_asm_fb.view_of(), 0xDDu8)
+    assert out_asm_fb.len() == ref_len
+    assert pb_asm_fb.peak() <= pb_asm_fb.limit()
+    assert pb_asm_fb.live() == out_asm_fb.cap()
 
     // Pre-cancelled token aborts cleanly and leaks zero budget charge.
     let cs = std.tasks.CancelSource.new()

@@ -228,13 +228,14 @@ test "q100 solid block DC is 576 with zero AC and zero heap allocs" {
     }
 }
 
-priv fn rgb_to_ycbcr_q16(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+priv fn rgb_to_ycbcr_q15(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let ri = r.to_i32()
     let gi = g.to_i32()
     let bi = b.to_i32()
-    let y = clamp_u8_i32((19595 * ri + 38470 * gi + 7471 * bi + 32768) >> 16)
-    let cb = clamp_u8_i32((-11058 * ri - 21710 * gi + 32768 * bi + 8388608 + 32768) >> 16)
-    let cr = clamp_u8_i32((32768 * ri - 27439 * gi - 5329 * bi + 8388608 + 32768) >> 16)
+    let bias: i32 = 128 * 32768 + 16383
+    let y = clamp_u8_i32((9798 * ri + 19235 * gi + 3735 * bi + 16384) >> 15)
+    let cb = clamp_u8_i32((-5529 * ri - 10855 * gi + 16384 * bi + bias) >> 15)
+    let cr = clamp_u8_i32((16384 * ri - 13720 * gi - 2664 * bi + bias) >> 15)
     (y, cb, cr)
 }
 
@@ -395,7 +396,7 @@ test "cmyk and ycck adobe inversion and SOF0 sampling factors" {
 
     let (ycck_planes, ycck_kind) = planes_from_interleaved(px, 1, 1, .CmykAsYcck, MAX_MEMORY_BYTES)?
     assert ycck_kind == .Ycck
-    let (ey, ecb, ecr) = rgb_to_ycbcr_q16(11, 7, 200)
+    let (ey, ecb, ecr) = rgb_to_ycbcr_q15(11, 7, 200)
     assert ycck_planes.p0[0] == ey
     assert ycck_planes.p1[0] == ecb
     assert ycck_planes.p2[0] == ecr
@@ -464,7 +465,7 @@ test "fc.yuv 444 fast path matches q16 BT.601 conversion bit-for-bit" {
     let count_444: u64 = 13 * 7
     for i in 0..count_444 {
         let base = i * 3
-        let (ey, ecb, ecr) = rgb_to_ycbcr_q16(rgb[base], rgb[base + 1], rgb[base + 2])
+        let (ey, ecb, ecr) = rgb_to_ycbcr_q15(rgb[base], rgb[base + 1], rgb[base + 2])
         assert planes.p0[i] == ey
         assert planes.p1[i] == ecb
         assert planes.p2[i] == ecr
@@ -581,7 +582,7 @@ test "roundtrip planar encode_image and encode_planar for all JpegColorTypes" {
     let cr_p = Vec.zeroed_u8(npix)
     let k_p = Vec.zeroed_u8(npix)
     for i in 0..npix {
-        let (yy, cb, cr) = rgb_to_ycbcr_q16(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+        let (yy, cb, cr) = rgb_to_ycbcr_q15(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
         y_p[i] = yy
         cb_p[i] = cb
         cr_p[i] = cr
@@ -1541,4 +1542,54 @@ test "DRI/RSTn strip band API roundtrips strictly across 420, 444, luma, and odd
     // Ultra-wide frame whose band exceeds u16 DRI (> 65535) falls back to None:
     // 65535x144 4:4:4 => mcus_x=8192, mcus_y=18, 2 bands => band_mcu_rows=9, dri=73728 > 65535.
     assert JpegEncoder.new(90).plan_strips(65535, 144, .Rgb, 2).is_none()
+}
+
+test "short 1000x1 frames fit tight memory budgets across 444 and 420 strip paths" {
+    let w: u16 = 1000
+    let rgb = Vec.filled(w.to_u64() * 3, 128u8)
+    let dst = Vec.zeroed_u8(20000)
+
+    let enc444 = JpegEncoder.new(100).set_max_memory_bytes(20000)
+    let jpg444 = enc444.encode(rgb.view_of(), w, 1, .Rgb)?
+    assert jpg444.len() > 0
+    let n444 = enc444.encode_into(rgb.view_of(), w, 1, .Rgb, mut dst.view_of_mut())?
+    assert n444 == jpg444.len()
+
+    let enc420 = JpegEncoder.new(80).set_max_memory_bytes(20000)
+    let jpg420 = enc420.encode(rgb.view_of(), w, 1, .Rgb)?
+    assert jpg420.len() > 0
+    let n420 = enc420.encode_into(rgb.view_of(), w, 1, .Rgb, mut dst.view_of_mut())?
+    assert n420 == jpg420.len()
+}
+
+test "encode_header_bytes enforces table_bytes plus initial output allocation against max_memory_bytes" {
+    let enc = JpegEncoder.new(90).set_max_memory_bytes(STANDARD_TABLES_MIN_BYTES)
+    let hit_mem = false
+    let empty_fb: Vec<u8> = []
+    let _ = enc.encode_header_bytes(8, 8, .Rgb, 0) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        hit_mem = true
+        empty_fb
+    } }
+    assert hit_mem
+}
+
+test "strip and prepared paths produce identical Q100 colors for RGB (253,0,0)" {
+    let rgb = Vec.with_capacity<u8>(8 * 8 * 3)
+    for _ in 0..64 {
+        rgb.push(253u8)
+        rgb.push(0u8)
+        rgb.push(0u8)
+    }
+    let j_strip = JpegEncoder.new(100).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let j_opt = JpegEncoder.new(100).set_optimized_huffman_tables(true).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let j_nearest = JpegEncoder.new(100).set_chroma_subsampling_method(.Nearest).encode(rgb.view_of(), 8, 8, .Rgb)?
+    let d_strip = decode_strict(j_strip.view_of(), .RGB, 8, 8)?
+    let d_opt = decode_strict(j_opt.view_of(), .RGB, 8, 8)?
+    let d_nearest = decode_strict(j_nearest.view_of(), .RGB, 8, 8)?
+    assert bytes_equal(d_strip.view_of(), d_opt.view_of())
+    assert bytes_equal(d_strip.view_of(), d_nearest.view_of())
+    // Direct check on prepared plane: Cr for (253, 0, 0) equals libjpeg Q15 value 254.
+    let (planes, _) = planes_from_interleaved(rgb.view_of(), 8, 8, .Rgb, MAX_MEMORY_BYTES)?
+    assert planes.p2[0] == 254u8
 }

@@ -612,6 +612,125 @@ pub fn encode_jpeg_into(
     )?
 }
 
+priv fn try_assemble_parallel_jpeg(
+    header: [u8],
+    bands: view Vec<Vec<u8>>,
+    total_band_len: u64,
+    band_count: u64,
+    max_out: u64,
+    mut pb: PeakBudget,
+) -> Option<std.bytes.Bytes> {
+    let markers_len = (band_count - 1u64) * 2u64 + 2u64
+    let total_len_opt = checked_add_u64(
+        checked_add_u64(header.len(), total_band_len) ?? MAX_SIGNED_LEN,
+        markers_len,
+    )
+    let .Some(total_len) = total_len_opt else { return .None }
+    if total_len > max_out || total_len > pb.remaining() {
+        return .None
+    }
+    let pre_res = try { pb.reserve(total_len, "jpeg assembled vector")? }
+    if !(pre_res is .Ok(_)) {
+        return .None
+    }
+    let assembled = std.bytes.Bytes.with_capacity(total_len)
+    assembled.push_bytes(header)
+    let bi: u64 = 0
+    while (bi < bands.len()) {
+        if bi > 0 {
+            assembled.push_byte(0xFFu8)
+            assembled.push_byte((0xD0u64 | ((bi - 1u64) & 7u64)).to_u8())
+        }
+        assembled.push_bytes(bands[bi].view_of())
+        bi += 1
+    }
+    assembled.push_byte(0xFFu8)
+    assembled.push_byte(0xD9u8)
+    let asm_cap = assembled.cap()
+    if asm_cap > total_len {
+        let extra_res = try { pb.reserve(asm_cap - total_len, "jpeg assembled vector cap")? }
+        if !(extra_res is .Ok(_)) {
+            pb.release(total_len)
+            return .None
+        }
+    } else if asm_cap < total_len {
+        pb.release(total_len - asm_cap)
+    }
+    .Some(assembled)
+}
+
+priv fn try_finish_parallel_jpeg(
+    path: str,
+    enc: fc.jpeg_enc.JpegEncoder,
+    w16: u16,
+    h16: u16,
+    color: fc.jpeg_enc.ColorType,
+    plan: fc.jpeg_enc.StripEncodePlan,
+    max_out: u64,
+    bands: view Vec<Vec<u8>>,
+    actual_bands_cap: u64,
+    total_band_len: u64,
+    mut out: std.bytes.Bytes,
+    mut pb: PeakBudget,
+) -> bool fails { Error } {
+    let b_res = try { pb.reserve(actual_bands_cap, "jpeg parallel band outputs")? }
+    if !(b_res is .Ok(_)) {
+        return false
+    }
+    let hdr_rem = pb.remaining()
+    let hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, hdr_rem)
+    hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(hdr_enc, std.num.min(hdr_rem, max_out))
+    let hdr_res = try {
+        fc.jpeg_enc.JpegEncoder.encode_header_bytes(hdr_enc, w16, h16, color, plan.restart_interval) catch {
+            err => {
+                if err == .MemoryLimitExceeded || err == .OutputLimitExceeded {
+                    fail .BudgetExceeded {
+                        required_bytes: pb.live() + hdr_rem,
+                        limit_bytes: pb.limit(),
+                        context: "jpeg header bytes",
+                    }
+                }
+                fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
+            },
+        }
+    }
+    match hdr_res {
+        .Ok(header) => {
+            let hdr_cap = header.cap()
+            let h_res = try { pb.reserve(hdr_cap, "jpeg header bytes")? }
+            if h_res is .Ok(_) {
+                let assembled_opt = try_assemble_parallel_jpeg(
+                    header.view_of(),
+                    bands,
+                    total_band_len,
+                    plan.band_count,
+                    max_out,
+                    mut pb,
+                )
+                if assembled_opt is .Some(assembled) {
+                    let old_out_cap = out.cap()
+                    pb.release(hdr_cap)
+                    pb.release(actual_bands_cap)
+                    out = move assembled
+                    pb.release(old_out_cap)
+                    return true
+                }
+                pb.release(hdr_cap)
+            }
+            pb.release(actual_bands_cap)
+            false
+        },
+        .Err(.BudgetExceeded { .. }) => {
+            pb.release(actual_bands_cap)
+            false
+        },
+        .Err(err) => {
+            pb.release(actual_bands_cap)
+            fail err
+        },
+    }
+}
+
 /// Encode an 8-bit frame to baseline JPEG inside reusable `out`, honoring optional
 /// `JpegChroma` override and `max_workers` (parallel `DRI`/`RSTn` MCU-row bands when
 /// `max_workers > 1 && pixels >= 1 MP`; single-worker emits zero `DRI` markers).
@@ -733,6 +852,7 @@ pub fn encode_jpeg_into_with_options(
                 let bands: Vec<Vec<u8>> = Vec.with_capacity(plan.band_count)
                 let actual_bands_cap: u64 = 0
                 let total_band_len: u64 = 0
+                let band_budget_fallback = false
                 for item in move results {
                     match item {
                         .Ok(band) => {
@@ -741,91 +861,37 @@ pub fn encode_jpeg_into_with_options(
                             bands.push(move band)
                         },
                         .Err(err) => {
-                            pb.release(encode_peak)
-                            fail err
+                            if err is .BudgetExceeded {
+                                band_budget_fallback = true
+                            } else {
+                                pb.release(encode_peak)
+                                fail err
+                            }
                         },
                     }
                 }
                 pb.release(encode_peak)
-                let b_res = try { pb.reserve(actual_bands_cap, "jpeg parallel band outputs")? }
-                match b_res {
-                    .Ok(_) => (),
-                    .Err(err) => fail err,
+                if band_budget_fallback {
+                    // Band encode hit per-worker BudgetExceeded; fall through to serial encoder.
+                    ()
+                } else if try_finish_parallel_jpeg(
+                    path,
+                    enc,
+                    w16,
+                    h16,
+                    color,
+                    plan,
+                    max_out,
+                    bands,
+                    actual_bands_cap,
+                    total_band_len,
+                    mut out,
+                    mut pb,
+                )? {
+                    return
                 }
-                let hdr_rem = pb.remaining()
-                let hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, hdr_rem)
-                hdr_enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(hdr_enc, std.num.min(hdr_rem, max_out))
-                let hdr_res = try {
-                    fc.jpeg_enc.JpegEncoder.encode_header_bytes(hdr_enc, w16, h16, color, plan.restart_interval) catch {
-                        err => fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err)),
-                    }
-                }
-                let header = match hdr_res {
-                    .Ok(hv) => hv,
-                    .Err(err) => {
-                        pb.release(actual_bands_cap)
-                        fail err
-                    },
-                }
-                let hdr_cap = header.cap()
-                let h_res = try { pb.reserve(hdr_cap, "jpeg header bytes")? }
-                match h_res {
-                    .Ok(_) => (),
-                    .Err(err) => {
-                        pb.release(actual_bands_cap)
-                        fail err
-                    },
-                }
-                let markers_len = (plan.band_count - 1u64) * 2u64 + 2u64
-                let total_len_opt = checked_add_u64(checked_add_u64(header.len(), total_band_len) ?? MAX_SIGNED_LEN, markers_len)
-                let .Some(total_len) = total_len_opt else {
-                    pb.release(hdr_cap)
-                    pb.release(actual_bands_cap)
-                    fail .BudgetExceeded {
-                        required_bytes: MAX_SIGNED_LEN,
-                        limit_bytes: pb.limit(),
-                        context: "jpeg assembled output",
-                    }
-                }
-                if total_len > max_out || total_len > pb.remaining() {
-                    let req = checked_add_u64(pb.live(), total_len) ?? MAX_SIGNED_LEN
-                    pb.release(hdr_cap)
-                    pb.release(actual_bands_cap)
-                    fail .BudgetExceeded {
-                        required_bytes: req,
-                        limit_bytes: pb.limit(),
-                        context: "jpeg assembled output",
-                    }
-                }
-                let assembled = std.bytes.Bytes.with_capacity(total_len)
-                assembled.push_bytes(header.view_of())
-                let bi: u64 = 0
-                while (bi < bands.len()) {
-                    if bi > 0 {
-                        assembled.push_byte(0xFFu8)
-                        assembled.push_byte((0xD0u64 | ((bi - 1u64) & 7u64)).to_u8())
-                    }
-                    assembled.push_bytes(bands[bi].view_of())
-                    bi += 1
-                }
-                assembled.push_byte(0xFFu8)
-                assembled.push_byte(0xD9u8)
-                let old_out_cap = out.cap()
-                let asm_cap = assembled.cap()
-                let a_res = try { pb.reserve(asm_cap, "jpeg assembled vector")? }
-                match a_res {
-                    .Ok(_) => (),
-                    .Err(err) => {
-                        pb.release(hdr_cap)
-                        pb.release(actual_bands_cap)
-                        fail err
-                    },
-                }
-                pb.release(hdr_cap)
-                pb.release(actual_bands_cap)
-                out = move assembled
-                pb.release(old_out_cap)
-                return
+                // Parallel band encode or assembly did not fit under remaining budget;
+                // all parallel reservations are released, fall through to serial encoder.
             }
         }
     }
@@ -854,6 +920,10 @@ pub fn encode_jpeg_into_with_options(
     let enc_cap = encoded_vec.cap()
     let _ = pb.reserve(enc_cap, "jpeg encoded vector")?
     out = std.bytes.Bytes.from_vec(move encoded_vec)
+    let new_out_cap = out.cap()
+    if new_out_cap < enc_cap {
+        pb.release(enc_cap - new_out_cap)
+    }
     pb.release(old_out_cap)
 }
 

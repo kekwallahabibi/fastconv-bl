@@ -794,12 +794,10 @@ priv fn can_use_streaming_strip(enc: JpegEncoder, color: ColorType) -> bool {
     match color {
         .Luma => true,
         .Rgb | .Rgba => {
-            if enc.chroma_method != .Average {
-                return false
-            }
             let factor = effective_sampling_factor(enc)
             match factor {
-                .F22 | .R420 | .F11 | .R444 => true,
+                .F22 | .R420 => enc.chroma_method == .Average,
+                .F11 | .R444 => true,
                 .F21 | .R422 | .F12 | .R411 => false,
             }
         },
@@ -815,8 +813,9 @@ priv fn strip_scan_kind(color: ColorType) -> ScanKind fails { Error } {
     }
 }
 
-priv fn strip_workspace_bytes(width: u16, color: ColorType, factor: SamplingFactor) -> u64 fails { Error } {
+priv fn strip_workspace_bytes(width: u16, height: u16, color: ColorType, factor: SamplingFactor) -> u64 fails { Error } {
     let w = width.to_u64()
+    let h = height.to_u64()
     match color {
         .Luma => STANDARD_TABLES_MIN_BYTES,
         .Rgb | .Rgba => {
@@ -824,9 +823,13 @@ priv fn strip_workspace_bytes(width: u16, color: ColorType, factor: SamplingFact
             let is_420 = lh == 2 && lv == 2
             let strip_bytes = if is_420 {
                 let cw = div_ceil_u64(w, 2)
-                checked_add_u64(checked_mul_u64(w, 16)?, checked_mul_u64(cw, 16)?)?
+                let strip_ch_max = min_u64(8, div_ceil_u64(h, 2))
+                let y_bytes = checked_mul_u64(w, strip_ch_max * 2)?
+                let c_bytes = checked_mul_u64(cw, strip_ch_max * 2)?
+                checked_add_u64(y_bytes, c_bytes)?
             } else {
-                checked_mul_u64(w, 24)?
+                let strip_rows_max = min_u64(8, h)
+                checked_mul_u64(checked_mul_u64(w, strip_rows_max)?, 3)?
             }
             checked_add_u64(strip_bytes, STANDARD_TABLES_MIN_BYTES)?
         },
@@ -881,7 +884,7 @@ priv fn plan_jpeg_strips(
     if dri == 0 || dri > 65535 {
         return .None
     }
-    let ws = strip_workspace_bytes(width, color, factor) catch {
+    let ws = strip_workspace_bytes(width, height, color, factor) catch {
         Error.UnsupportedColorType | Error.MemoryLimitExceeded => return .None,
         Error.InvalidDimensions | Error.InvalidBufferLength | Error.OutputTooSmall |
         Error.OutputLimitExceeded | Error.InvalidHuffmanTable | Error.Yuv(_) => return .None,
@@ -945,9 +948,10 @@ priv fn encode_mcu_row_range(
 
     if is_420 {
         let cw = div_ceil_u64(w, 2)
-        let y_strip = Vec.zeroed_u8(w * 16)
-        let cb_strip = Vec.zeroed_u8(cw * 8)
-        let cr_strip = Vec.zeroed_u8(cw * 8)
+        let strip_ch_max = min_u64(8, div_ceil_u64(h, 2))
+        let y_strip = Vec.zeroed_u8(w * strip_ch_max * 2)
+        let cb_strip = Vec.zeroed_u8(cw * strip_ch_max)
+        let cr_strip = Vec.zeroed_u8(cw * strip_ch_max)
 
         for mcu_y in mcu_y_start..mcu_y_end {
             let py0 = mcu_y * 16
@@ -1012,10 +1016,11 @@ priv fn encode_mcu_row_range(
             }
         }
     } else {
-        // 4:4:4 strip (8 rows per MCU row).
-        let y_strip = Vec.zeroed_u8(w * 8)
-        let cb_strip = Vec.zeroed_u8(w * 8)
-        let cr_strip = Vec.zeroed_u8(w * 8)
+        // 4:4:4 strip (up to 8 rows per MCU row, sized to frame height for short frames).
+        let strip_rows_max = min_u64(8, h)
+        let y_strip = Vec.zeroed_u8(w * strip_rows_max)
+        let cb_strip = Vec.zeroed_u8(w * strip_rows_max)
+        let cr_strip = Vec.zeroed_u8(w * strip_rows_max)
 
         for mcu_y in mcu_y_start..mcu_y_end {
             let py0 = mcu_y * 8
@@ -1073,7 +1078,7 @@ priv fn encode_interleaved_strip_owned(
 ) -> Vec<u8> fails { Error } {
     let kind = validate_interleaved_input(data.len(), width, height, color)?
     let factor = effective_sampling_factor(enc)
-    let fixed_ws = strip_workspace_bytes(width, color, factor)?
+    let fixed_ws = strip_workspace_bytes(width, height, color, factor)?
     check_memory_budget(fixed_ws, enc.max_memory_bytes)?
     let tables = standard_tables()
     let table_bytes = huff_tables_bytes(tables)
@@ -1104,7 +1109,7 @@ priv fn encode_interleaved_strip_into(
 ) -> u64 fails { Error } {
     let kind = validate_interleaved_input(data.len(), width, height, color)?
     let factor = effective_sampling_factor(enc)
-    let fixed_ws = strip_workspace_bytes(width, color, factor)?
+    let fixed_ws = strip_workspace_bytes(width, height, color, factor)?
     check_memory_budget(fixed_ws, enc.max_memory_bytes)?
     let tables = standard_tables()
     let table_bytes = huff_tables_bytes(tables)
@@ -1138,7 +1143,8 @@ priv fn encode_strip_header_bytes(
     let table_bytes = huff_tables_bytes(tables)
     check_memory_budget(table_bytes, enc.max_memory_bytes)?
     let layout = build_frame_layout(enc, width, height, kind)?
-    let init_cap = min_u64(1024, enc.max_output_bytes)
+    let mem_room = enc.max_memory_bytes - table_bytes
+    let init_cap = min_u64(1024, min_u64(enc.max_output_bytes, mem_room))
     let bw = bw_for_owned(if init_cap < 64 { 0 } else { init_cap }, enc.max_output_bytes, enc.max_memory_bytes, table_bytes)
     let empty: [u8; 0] = []
     write_headers(mut bw, layout, tables, restart_interval, mut empty)
@@ -1163,7 +1169,7 @@ priv fn encode_interleaved_band_owned(
         fail .InvalidDimensions
     }
     let factor = effective_sampling_factor(enc)
-    let fixed_ws = strip_workspace_bytes(width, color, factor)?
+    let fixed_ws = strip_workspace_bytes(width, height, color, factor)?
     check_memory_budget(fixed_ws, enc.max_memory_bytes)?
     let tables = standard_tables()
     let table_bytes = huff_tables_bytes(tables)

@@ -2,22 +2,23 @@ namespace fc.jpeg_enc
 
 // Colour conversion and chroma subsampling dispatcher (Axis B: isolated `fc.yuv` fast path).
 //
-// `fc.yuv`'s `fwd444_bt601_full` uses the exact same BT.601 full-range Q16
-// coefficients and rounding as Rust `fc-jpeg-enc`'s `rgb_to_ycbcr`
-// (`19595, 38470, 7471`, `-11058, -21710, 32768`, `32768, -27439, -5329`,
-// `+ (128 << 16) + 32768`, `>> 16`).
+// `fc.yuv.rgb_to_ycbcr_bt601_full_row` uses BT.601 full-range Q15 coefficients
+// (`9798, 19235, 3735`, `-5529, -10855, 16384`, `16384, -13720, -2664`) with
+// `libjpeg`-matched chroma rounding (`128 * 32768 + 16383`) so the prepared path
+// and streaming strip fast path produce bit-identical YCbCr planes (including
+// neutral grays at 128 and exact `.5` chroma boundaries like `(253, 0, 0)` -> Cr 254).
 //
 // We deliberately do NOT call `fc.yuv.rgb_to_yuv420` / `rgba_to_yuv420` here:
 // `fc.yuv`'s `fwd420_bt601_full` averages `(r, g, b)` across the 2x2 quad BEFORE
 // applying the BT.601 matrix, whereas baseline `fc-jpeg-enc` converts every
 // pixel to clamped `(y, cb, cr)` FIRST and then box-averages `cb`/`cr`. Calling
-// `fc.yuv`'s 4:4:4 fast path followed by `subsample_plane` preserves 100%
-// bit-for-bit parity across all 8 sampling factors, both `Nearest` and
-// `Average` methods, and all odd dimensions.
+// `fc.yuv.rgb_to_ycbcr_bt601_full_row` followed by `subsample_plane` preserves
+// exact consistency across all 8 sampling factors, both `Nearest` and `Average`
+// methods, `optimized_huffman`, and all odd dimensions.
 
 /// Dispatch interleaved `Rgb`, `Rgba`, or `CmykAsYcck` conversion directly into
-/// `fc.yuv`'s exact BT.601 full-range 4:4:4 fast path (`rgba_to_yuv444` ignores
-/// the 4th byte, so `CmykAsYcck` converts `CMY` with zero temporary staging).
+/// `fc.yuv`'s SIMD Q15 BT.601 full-range row kernel (alpha/4th byte ignored,
+/// matching `fc.yuv.rgba_to_yuv444` so `CmykAsYcck` converts `CMY` in place).
 priv fn try_fc_yuv_forward444(
     data: [u8],
     width: u16,
@@ -30,27 +31,22 @@ priv fn try_fc_yuv_forward444(
     if color != .Rgb && color != .Rgba && color != .CmykAsYcck {
         return false
     }
-    let w = width.to_u32()
-    let h = height.to_u32()
-    let bpp = color_bpp(color).to_u32()
-    let src_stride = w * bpp
-    if color == .Rgb {
-        fc.yuv.rgb_to_yuv444(
-            mut y_plane, w,
-            mut cb_plane, w,
-            mut cr_plane, w,
-            data, src_stride,
-            w, h,
-            .Full, .Bt601, .Balanced,
-        ) catch { e => fail .Yuv(e) }
-    } else {
-        fc.yuv.rgba_to_yuv444(
-            mut y_plane, w,
-            mut cb_plane, w,
-            mut cr_plane, w,
-            data, src_stride,
-            w, h,
-            .Full, .Bt601, .Balanced,
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let w32 = width.to_u32()
+    let bpp = color_bpp(color)
+    let bpp32 = bpp.to_u32()
+    let row_bytes = w * bpp
+    for r in 0..h {
+        let s = r * row_bytes
+        let d = r * w
+        fc.yuv.rgb_to_ycbcr_bt601_full_row(
+            mut y_plane[d..(d + w)],
+            mut cb_plane[d..(d + w)],
+            mut cr_plane[d..(d + w)],
+            data[s..(s + row_bytes)],
+            w32,
+            bpp32,
         ) catch { e => fail .Yuv(e) }
     }
     true
