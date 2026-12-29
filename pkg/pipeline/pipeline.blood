@@ -106,13 +106,14 @@ priv fn execute_plan_inner(
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
-        .ImageCpu { source, target, compression, compression_level } => {
-            convert_image_file_inner(
+        .ImageCpu { source, target, compression, compression_level, chroma } => {
+            convert_image_file_inner_with_chroma(
                 source,
                 target,
                 pnm_subtype,
                 compression,
                 compression_level,
+                chroma,
                 source_path,
                 target_path,
                 budget,

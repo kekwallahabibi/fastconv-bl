@@ -122,9 +122,15 @@ test "image compression legality and distinct errors" {
 test "execution plans enforce validated factory invariants" {
     // Valid CPU & GPU HEIC plans (NVENC and MediaCodec)
     let cpu_png = plan_image(.Webp, .Png, true, .None, .Cpu)?.as_plan()
-    assert cpu_png is .ImageCpu { source: .Webp, target: .Png, compression: .Lossless, compression_level: .Fast }
+    assert cpu_png is .ImageCpu { source: .Webp, target: .Png, compression: .Lossless, compression_level: .Fast, chroma: .None }
     let cpu_png_best = plan_image_with_level(.Webp, .Png, true, .None, .Best, .Cpu)?.as_plan()
-    assert cpu_png_best is .ImageCpu { source: .Webp, target: .Png, compression: .Lossless, compression_level: .Best }
+    assert cpu_png_best is .ImageCpu { source: .Webp, target: .Png, compression: .Lossless, compression_level: .Best, chroma: .None }
+    let cpu_jpg_420 = plan_image_with_options(.Png, .Jpeg, false, .Some(90), .Fast, .Some(.Yuv420), .Cpu)?.as_plan()
+    assert cpu_jpg_420 is .ImageCpu { source: .Png, target: .Jpeg, compression: .Lossy { .. }, compression_level: .Fast, chroma: .Some(.Yuv420) }
+    let bad_chroma_png = try { plan_image_with_options(.Png, .Png, true, .None, .Fast, .Some(.Yuv420), .Cpu)? }
+    assert bad_chroma_png is .Err(.ChromaNotSupported)
+    let bad_chroma_heic = try { plan_image_with_options(.Png, .Heic, false, .Some(80), .Fast, .Some(.Yuv444), .Gpu(.Nvenc))? }
+    assert bad_chroma_heic is .Err(.ChromaNotSupported)
 
     let gpu_heic = plan_image(.Png, .Heic, false, .Some(80), .Gpu(.Nvenc))?.as_plan()
     assert gpu_heic is .ImageGpuHeic { backend: .Nvenc, source: .Png, quality: _ }

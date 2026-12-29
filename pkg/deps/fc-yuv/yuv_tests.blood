@@ -947,3 +947,77 @@ test "bt601 full simd inverse matches scalar bit-for-bit across layouts and odd 
         }
     }
 }
+
+test "simd q15 strip forward row and 420 box pair match scalar across odd widths and bpp" {
+    let widths: [u32; 7] = [1, 2, 3, 7, 8, 9, 19]
+    let bpps: [u32; 2] = [3, 4]
+    for bpp in bpps {
+        for w in widths {
+            let w64 = w.to_u64()
+            let b64 = bpp.to_u64()
+            let cw = (w64 + 1) / 2
+            let row0 = Vec.with_capacity(w64 * b64)
+            let row1 = Vec.with_capacity(w64 * b64)
+            for x in 0..w64 {
+                let r0 = ((x * 53 + 253) & 255).to_u8()
+                let g0 = ((x * 97) & 255).to_u8()
+                let b0 = ((x * 29 + 11) & 255).to_u8()
+                let r1 = ((x * 37 + 19) & 255).to_u8()
+                let g1 = ((x * 71 + 200) & 255).to_u8()
+                let b1 = ((x * 13 + 255) & 255).to_u8()
+                row0.push(r0)
+                row0.push(g0)
+                row0.push(b0)
+                row1.push(r1)
+                row1.push(g1)
+                row1.push(b1)
+                if bpp == 4 {
+                    row0.push(17u8)
+                    row1.push(233u8)
+                }
+            }
+            let y0 = Vec.filled(w64, 0u8)
+            let u0 = Vec.filled(w64, 0u8)
+            let v0 = Vec.filled(w64, 0u8)
+            rgb_to_ycbcr_bt601_full_row(mut y0.view_of_mut(), mut u0.view_of_mut(), mut v0.view_of_mut(), row0.view_of(), w, bpp)?
+
+            let y1 = Vec.filled(w64, 0u8)
+            let u1 = Vec.filled(w64, 0u8)
+            let v1 = Vec.filled(w64, 0u8)
+            rgb_to_ycbcr_bt601_full_row(mut y1.view_of_mut(), mut u1.view_of_mut(), mut v1.view_of_mut(), row1.view_of(), w, bpp)?
+
+            for x in 0..w64 {
+                let o = x * b64
+                let (ey, eu, ev) = bt601_q15_scalar(row0[o].to_i32(), row0[o + 1].to_i32(), row0[o + 2].to_i32())
+                assert y0[x] == ey && u0[x] == eu && v0[x] == ev
+            }
+
+            let y_pair = Vec.filled(w64 * 2, 0u8)
+            let pu = Vec.filled(cw, 0u8)
+            let pv = Vec.filled(cw, 0u8)
+            rgb_to_ycbcr_bt601_full_420_box_pair(
+                mut y_pair.view_of_mut(),
+                mut pu.view_of_mut(), mut pv.view_of_mut(),
+                row0.view_of(), row1.view_of(), w, bpp,
+            )?
+            assert y_pair.view_of()[0..w64] == y0.view_of() && y_pair.view_of()[w64..(w64 * 2)] == y1.view_of()
+            for cx in 0..cw {
+                let x0 = cx * 2
+                let x1 = if x0 + 1 < w64 { x0 + 1 } else { w64 - 1 }
+                let eu = ((u0[x0].to_i32() + u0[x1].to_i32() + u1[x0].to_i32() + u1[x1].to_i32() + 2) >> 2).to_u8()
+                let ev = ((v0[x0].to_i32() + v0[x1].to_i32() + v1[x0].to_i32() + v1[x1].to_i32() + 2) >> 2).to_u8()
+                assert pu[cx] == eu && pv[cx] == ev
+            }
+        }
+    }
+    // Verify libjpeg-matched chroma rounding on exact .5 boundaries and grays.
+    let edge: [u8; 12] = [253, 0, 0, 0, 255, 255, 253, 253, 0, 127, 127, 127]
+    let ey = Vec.filled(4, 0u8)
+    let eu = Vec.filled(4, 0u8)
+    let ev = Vec.filled(4, 0u8)
+    rgb_to_ycbcr_bt601_full_row(mut ey.view_of_mut(), mut eu.view_of_mut(), mut ev.view_of_mut(), edge, 4, 3)?
+    assert ev[0] == 254
+    assert ev[1] == 0
+    assert eu[2] == 1
+    assert eu[3] == 128 && ev[3] == 128
+}

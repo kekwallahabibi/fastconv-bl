@@ -1463,3 +1463,139 @@ test "parallel JPEG decode matches serial on nonuniform 513x513 4:2:0" {
         check_parallel_jpeg_513()?
     }
 }
+
+priv fn jpeg_has_marker_bytes(data: [u8], marker: u8) -> bool {
+    if data.len() < 2 {
+        return false
+    }
+    let i: u64 = 0
+    while (i < data.len() - 1) {
+        if data[i] == 0xFFu8 && data[i + 1] == marker {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn jpeg_sof0_luma_sampling(data: [u8]) -> Option<u8> {
+    if data.len() < 12 {
+        return .None
+    }
+    let i: u64 = 2
+    while (i + 3 < data.len()) {
+        if data[i] != 0xFFu8 {
+            return .None
+        }
+        let m = data[i + 1]
+        if m == 0xD9u8 || m == 0xDAu8 {
+            return .None
+        }
+        let seg_len = (data[i + 2].to_u64() << 8) | data[i + 3].to_u64()
+        if m == 0xC0u8 && i + 11 < data.len() {
+            return .Some(data[i + 11])
+        }
+        i += 2 + seg_len
+    }
+    .None
+}
+
+priv fn check_parallel_jpeg_encode_1mp() -> () needs { std.tasks.Tasks } fails { Error } {
+    let w: u32 = 1000
+    let h: u32 = 1000
+    let n = w.to_u64() * h.to_u64()
+    // Solid-band grayscale gradient hits DC-only fast path so Deterministic VM tests stay snappy.
+    let gray = Vec.filled(n, 0u8)
+    let y: u64 = 0
+    while (y < h.to_u64()) {
+        let v = ((y / 16) * 15 & 255).to_u8()
+        let row_off = y * w.to_u64()
+        let x: u64 = 0
+        while (x < w.to_u64()) {
+            gray[row_off + x] = v
+            x += 1
+        }
+        y += 1
+    }
+    let meta = FrameMeta { width: w, height: h, format: .Gray8 }
+    let q85 = fastconv.domain.Quality.from_u8(85u8) catch {
+        err => fail .InvalidDomain { err: err },
+    }
+    let comp: fastconv.domain.ImageCompression = .Lossy { quality: q85 }
+
+    let out_par = std.bytes.Bytes.new()
+    let row_p = std.bytes.Bytes.new()
+    let pb_par = PeakBudget.from_limit(64 * 1024 * 1024)
+    encode_jpeg_into_with_options("p.jpg", gray.view_of(), meta, comp, .None, 4u32, mut out_par, mut row_p, mut pb_par, .None)?
+    assert jpeg_has_marker_bytes(out_par.view_of(), 0xDDu8)
+    assert pb_par.live() == out_par.cap() && out_par.len() > 0
+
+    let out_seq = std.bytes.Bytes.new()
+    let row_s = std.bytes.Bytes.new()
+    let pb_seq = PeakBudget.from_limit(64 * 1024 * 1024)
+    encode_jpeg_into_with_options("s.jpg", gray.view_of(), meta, comp, .None, 1u32, mut out_seq, mut row_s, mut pb_seq, .None)?
+    assert !jpeg_has_marker_bytes(out_seq.view_of(), 0xDDu8)
+    assert pb_seq.live() >= out_seq.cap() && pb_seq.live() >= out_seq.len() && out_seq.len() > 0
+
+    let dec_par = std.bytes.Bytes.new()
+    let pb_dp = PeakBudget.from_limit(16 * 1024 * 1024)
+    let mp = decode_jpeg_into("p.jpg", out_par.view_of(), mut dec_par, mut pb_dp, .None)?
+    assert mp == meta
+
+    let dec_seq = std.bytes.Bytes.new()
+    let pb_ds = PeakBudget.from_limit(16 * 1024 * 1024)
+    let ms = decode_jpeg_into("s.jpg", out_seq.view_of(), mut dec_seq, mut pb_ds, .None)?
+    assert ms == meta
+    assert dec_par.view_of() == dec_seq.view_of()
+
+    // Tight budget (< 4 * (ws + 64 KiB)) falls back cleanly to single-worker mode (zero DRI).
+    let out_tight = std.bytes.Bytes.new()
+    let row_t = std.bytes.Bytes.new()
+    let pb_tight = PeakBudget.from_limit(200 * 1024)
+    encode_jpeg_into_with_options("t.jpg", gray.view_of(), meta, comp, .None, 4u32, mut out_tight, mut row_t, mut pb_tight, .None)?
+    assert !jpeg_has_marker_bytes(out_tight.view_of(), 0xDDu8)
+    assert pb_tight.peak() <= pb_tight.limit()
+
+    // Pre-cancelled token aborts cleanly and leaks zero budget charge.
+    let cs = std.tasks.CancelSource.new()
+    cs.cancel()
+    let out_c = std.bytes.Bytes.new()
+    let row_c = std.bytes.Bytes.new()
+    let pb_c = PeakBudget.from_limit(64 * 1024 * 1024)
+    let c_res = try {
+        encode_jpeg_into_with_options("c.jpg", gray.view_of(), meta, comp, .None, 4u32, mut out_c, mut row_c, mut pb_c, .Some(cs.token()))?
+    }
+    assert c_res is .Err(.Cancelled)
+    assert pb_c.live() == 0
+    cs.close()
+}
+
+test "parallel DRI/RSTn JPEG encode matches serial and honors budget/cancel under PoolTasks and Deterministic" {
+    provide { std.tasks.PoolTasks } {
+        check_parallel_jpeg_encode_1mp()?
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        check_parallel_jpeg_encode_1mp()?
+    }
+}
+
+test "encode_jpeg_into_with_options honors JpegChroma override on SOF0" {
+    provide { std.tasks.PoolTasks } {
+        let rgb = make_rgb_pattern(32u32, 24u32)
+        let meta = FrameMeta { width: 32u32, height: 24u32, format: .Rgb8 }
+        let q80: fastconv.domain.ImageCompression = .Lossy { quality: fastconv.domain.Quality.from_u8(80u8)? }
+        let q90: fastconv.domain.ImageCompression = .Lossy { quality: fastconv.domain.Quality.from_u8(90u8)? }
+
+        let o_q90_def = std.bytes.Bytes.new()
+        let o_q90_420 = std.bytes.Bytes.new()
+        let o_q80_444 = std.bytes.Bytes.new()
+        let rs = std.bytes.Bytes.new()
+        let pb = PeakBudget.from_limit(16 * 1024 * 1024)
+        encode_jpeg_into_with_options("a.jpg", rgb.view_of(), meta, q90, .None, 1u32, mut o_q90_def, mut rs, mut pb, .None)?
+        encode_jpeg_into_with_options("b.jpg", rgb.view_of(), meta, q90, .Some(.Yuv420), 1u32, mut o_q90_420, mut rs, mut pb, .None)?
+        encode_jpeg_into_with_options("c.jpg", rgb.view_of(), meta, q80, .Some(.Yuv444), 1u32, mut o_q80_444, mut rs, mut pb, .None)?
+        assert jpeg_sof0_luma_sampling(o_q90_def.view_of()) == .Some(0x11u8)
+        assert jpeg_sof0_luma_sampling(o_q90_420.view_of()) == .Some(0x22u8)
+        assert jpeg_sof0_luma_sampling(o_q80_444.view_of()) == .Some(0x11u8)
+    }
+}

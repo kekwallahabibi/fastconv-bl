@@ -66,6 +66,7 @@ priv fn domain_error_label(err: fastconv.domain.Error) -> str {
         .QualityNotAllowedForLossless => "quality not allowed for lossless mode",
         .QualityNotSupported => "quality not supported",
         .LosslessNotSupported => "lossless mode not supported",
+        .ChromaNotSupported => "chroma subsampling override supports JPEG output only",
         .InvalidDimensions => "invalid dimensions",
         .OddVideoDimensions => "odd video dimensions",
         .InvalidLoopCount => "invalid loop count",

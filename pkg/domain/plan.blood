@@ -54,6 +54,18 @@ pub fn CompressionLevel.default() -> CompressionLevel {
     .Fast
 }
 
+/// Chroma subsampling override for baseline JPEG encoding.
+///
+/// When omitted (`Option.None` in `ExecutionPlan.ImageCpu`), `fc.jpeg_enc` keeps
+/// its quality-dependent default: `4:2:0` below quality 90 and `4:4:4` at quality 90+.
+@derive(Copy, Eq, Hash)
+pub enum JpegChroma {
+    /// `4:2:0` (`2x2` luma sampling, `1x1` chroma sampling; 2x2 box-averaged chroma).
+    Yuv420,
+    /// `4:4:4` (`1x1` luma and chroma sampling; no chroma subsampling).
+    Yuv444,
+}
+
 /// Closed error type for invalid domain invariants and forbidden execution plans.
 @derive(Copy, Eq)
 pub enum Error {
@@ -63,6 +75,7 @@ pub enum Error {
     QualityNotAllowedForLossless,
     QualityNotSupported,
     LosslessNotSupported,
+    ChromaNotSupported,
     InvalidDimensions,
     OddVideoDimensions,
     InvalidLoopCount,
@@ -398,6 +411,7 @@ pub enum ExecutionPlan {
         target: ImageFormat,
         compression: ImageCompression,
         compression_level: CompressionLevel,
+        chroma: Option<JpegChroma>,
     },
     ImageGpuHeic {
         backend: GpuBackend,
@@ -472,8 +486,25 @@ pub fn plan_image_with_level(
     compression_level: CompressionLevel,
     backend: BackendChoice,
 ) -> ValidatedPlan fails { Error } {
+    plan_image_with_options(source, target, lossless, quality, compression_level, .None, backend)?
+}
+
+/// Construct a validated still-image conversion plan with explicit `CompressionLevel`
+/// and optional JPEG `JpegChroma` override.
+pub fn plan_image_with_options(
+    source: ImageFormat,
+    target: ImageFormat,
+    lossless: bool,
+    quality: Option<u8>,
+    compression_level: CompressionLevel,
+    chroma: Option<JpegChroma>,
+    backend: BackendChoice,
+) -> ValidatedPlan fails { Error } {
     if !image_can_decode(source) {
         fail .UnsupportedInputFormat
+    }
+    if chroma.is_some() && target != .Jpeg {
+        fail .ChromaNotSupported
     }
     let compression = image_compression_from(target, lossless, quality)?
     match backend {
@@ -483,6 +514,7 @@ pub fn plan_image_with_level(
                 target: target,
                 compression: compression,
                 compression_level: compression_level,
+                chroma: chroma,
             },
         },
         .Gpu(gpu) => {

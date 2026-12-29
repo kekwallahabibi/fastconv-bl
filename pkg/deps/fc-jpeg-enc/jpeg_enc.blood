@@ -2,10 +2,10 @@ namespace fc.jpeg_enc
 
 /// Pure-Blood baseline JPEG (`ITU-T T.81 SOF0`, 8-bit) encoder configuration.
 ///
-/// Immutable builder-style value (`Copy <= 64 B`). Defaults match the reference
-/// encoder: `4:2:0` below quality 90 and `4:4:4` at quality 90+, `Nearest`
-/// chroma downsampling, standard Annex K Huffman tables, no restart markers,
-/// `MAX_OUTPUT_BYTES`, and `MAX_MEMORY_BYTES`.
+/// Immutable builder-style value (`Copy <= 64 B`). Defaults: `4:2:0` below
+/// quality 90 and `4:4:4` at quality 90+, `Average` (2x2 box average with edge
+/// clamping) chroma downsampling, standard Annex K Huffman tables, no restart
+/// markers, `MAX_OUTPUT_BYTES`, and `MAX_MEMORY_BYTES`.
 @derive(Copy, Eq)
 pub struct JpegEncoder {
     priv quality: u8
@@ -22,7 +22,7 @@ pub fn JpegEncoder.new(quality: u8) -> JpegEncoder {
     JpegEncoder {
         quality: clamp_quality(quality),
         sampling_factor: .None,
-        chroma_method: .Nearest,
+        chroma_method: .Average,
         optimized_huffman: false,
         restart_interval: 0,
         max_output_bytes: MAX_OUTPUT_BYTES,
@@ -38,7 +38,7 @@ pub fn JpegEncoder.set_sampling_factor(enc: JpegEncoder, factor: SamplingFactor)
     JpegEncoder { sampling_factor: .Some(factor), ..enc }
 }
 
-/// Select the chroma downsampling filter (default `Nearest`).
+/// Select the chroma downsampling filter (default `Average`).
 pub fn JpegEncoder.set_chroma_subsampling_method(
     enc: JpegEncoder,
     method: ChromaSubsamplingMethod,
@@ -231,6 +231,9 @@ priv fn collect_planar_rows(
 }
 
 /// Encode interleaved pixel data into a freshly allocated bounded `Vec<u8>`.
+///
+/// Uses the zero-full-plane fused MCU-strip fast path for standard-Huffman
+/// `Luma`, `Rgb`, and `Rgba` inputs in `4:2:0` (`Average`) or `4:4:4`.
 pub fn JpegEncoder.encode(
     enc: JpegEncoder,
     data: [u8],
@@ -238,6 +241,9 @@ pub fn JpegEncoder.encode(
     height: u16,
     color: ColorType,
 ) -> Vec<u8> fails { Error } {
+    if can_use_streaming_strip(enc, color) {
+        return encode_interleaved_strip_owned(enc, data, width, height, color)?
+    }
     let prep = prepare_interleaved(enc, data, width, height, color)?
     encode_prepared_owned(enc, prep)?
 }
@@ -254,8 +260,48 @@ pub fn JpegEncoder.encode_into(
     color: ColorType,
     mut dst: [u8],
 ) -> u64 fails { Error } {
+    if can_use_streaming_strip(enc, color) {
+        return encode_interleaved_strip_into(enc, data, width, height, color, mut dst)?
+    }
     let prep = prepare_interleaved(enc, data, width, height, color)?
     encode_prepared_into(enc, prep, mut dst)?
+}
+
+/// Compute a baseline `DRI`/`RSTn` horizontal strip plan for caller-managed
+/// parallel band encoding (returns `.None` when ineligible or `dri > 65535`).
+pub fn JpegEncoder.plan_strips(
+    enc: JpegEncoder,
+    width: u16,
+    height: u16,
+    color: ColorType,
+    max_bands: u64,
+) -> Option<StripEncodePlan> {
+    plan_jpeg_strips(enc, width, height, color, max_bands)
+}
+
+/// Emit baseline JPEG header markers (`SOI..SOS`) with the given `restart_interval`.
+pub fn JpegEncoder.encode_header_bytes(
+    enc: JpegEncoder,
+    width: u16,
+    height: u16,
+    color: ColorType,
+    restart_interval: u16,
+) -> Vec<u8> fails { Error } {
+    encode_strip_header_bytes(enc, width, height, color, restart_interval)?
+}
+
+/// Encode one contiguous band of MCU rows (`mcu_y_start..mcu_y_end`) with fresh
+/// zeroed DC predictors, byte-padded and flushed (no `EOI`, no trailing `RST`).
+pub fn JpegEncoder.encode_strip_band(
+    enc: JpegEncoder,
+    data: [u8],
+    width: u16,
+    height: u16,
+    color: ColorType,
+    mcu_y_start: u64,
+    mcu_y_end: u64,
+) -> Vec<u8> fails { Error } {
+    encode_interleaved_band_owned(enc, data, width, height, color, mcu_y_start, mcu_y_end)?
 }
 
 /// Encode a full-resolution planar `ImageBuffer` into a bounded `Vec<u8>`.
