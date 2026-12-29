@@ -663,8 +663,10 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         )
         assert !ext_cs.is_cancelled()
         assert ff_ext_sum.failed == 1u64
+        assert ff_ext_sum.cancelled == 1u64
         assert ff_ext_sum.first_failure() is .Some(.Io { kind: .NotFound, .. })
-        // Direct dual-token check: uncancelled primary + cancelled secondary aborts before publish.
+        assert !std.sys.Fs.exists("/bp/ff_out/ext_1.bmp")?
+        // Direct dual-token checks: uncancelled primary + cancelled secondary abort before publish (image + WAV).
         let sec_cs = std.tasks.CancelSource.new()
         defer { sec_cs.close() }
         sec_cs.cancel()
@@ -678,6 +680,25 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         }
         assert dual_res is .Err(.Cancelled)
         assert !std.sys.Fs.exists("/bp/ff_out/dual_no_pub.bmp")?
+        let spec_w = fc.wav.WavSpec.new(1u16, 8000u32, 16u16, .Int)?
+        let (ww, wh) = fc.wav.WavWriter.new(spec_w)?
+        let wbuf = std.bytes.Bytes.with_capacity(wh.len() + 8u64)
+        wbuf.push_bytes(wh.view_of())
+        let wpcm: [i16; 4] = [0i16, 100i16, -100i16, 0i16]
+        fc.wav.WavWriter.write_i16_slice(mut ww, wpcm, mut wbuf) catch {
+            err => { fc.wav.WavWriter.abort(move ww); fail err },
+        }
+        let _ = fc.wav.WavWriter.finalize_into(move ww, mut wbuf)?
+        std.sys.Fs.write("/bp/in/ok.wav", std.bytes.Bytes.into_vec(move wbuf))?
+        let dual_wav_res = try {
+            convert_wav_file_inner(
+                "/bp/in/ok.wav", "/bp/ff_out/dual_no_pub.wav",
+                .None, budget, .Some(ext_cs.token()), .Some(sec_cs.token()), .None,
+                mut CodecScratch.new(), 103u64, .NoReplace, .Standard,
+            )?
+        }
+        assert dual_wav_res is .Err(.Cancelled)
+        assert !std.sys.Fs.exists("/bp/ff_out/dual_no_pub.wav")?
         let dual_st = StagingTarget.reserve_with_options("/bp/ff_out/dual_stage.bmp", 102u64, false, .NoReplace, .Standard)?
         let dual_commit = try { StagingTarget.commit_if_any(move dual_st, .Some(ext_cs.token()), .Some(sec_cs.token()))? }
         assert dual_commit is .Err(.Cancelled)

@@ -714,12 +714,13 @@ priv fn try_stream_wav_passthrough(
     container_override: Option<fc.wav.ContainerFormat>,
     mut pb: PeakBudget,
     cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
     staging_tag: u64,
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> StreamWavAttempt needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    check_cancelled(cancel)?
+    check_cancelled_any(cancel, secondary_cancel)?
     let fd = std.sys.Fs.open(source_path, .ReadNonBlockNoFollow) catch {
         err => fail map_io_error(source_path, err),
     }
@@ -887,7 +888,7 @@ priv fn try_stream_wav_passthrough(
         report_pre_commit(progress, copied)
     }
     while (copied < info.data_len) {
-        let c_res = try { check_cancelled(cancel)? }
+        let c_res = try { check_cancelled_any(cancel, secondary_cancel)? }
         match c_res {
             .Ok(_) => (),
             .Err(err) => {
@@ -944,7 +945,7 @@ priv fn try_stream_wav_passthrough(
             "WAV stream write count mismatch ($written != ${plan.total_bytes})",
         )
     }
-    StagingTarget.commit_if(move staging, cancel)?
+    StagingTarget.commit_if_any(move staging, cancel, secondary_cancel)?
     if progress is .Some(p) {
         p.finish_ok()
     }
@@ -1016,6 +1017,36 @@ pub fn convert_wav_file_with_options(
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_wav_file_inner(
+        source_path,
+        target_path,
+        container_override,
+        budget,
+        cancel,
+        .None,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        durability,
+    )?
+}
+
+/// Convert a WAV file atomically while observing both an optional external
+/// `CancelToken` and an optional batch fail-fast `CancelToken`.
+pub fn convert_wav_file_inner(
+    source_path: str,
+    target_path: str,
+    container_override: Option<fc.wav.ContainerFormat>,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let work_cap = scratch.work_retained_bytes() catch {
         err => {
             finish_progress_for_error(progress, err)
@@ -1054,6 +1085,7 @@ pub fn convert_wav_file_with_options(
         container_override,
         mut stream_pb,
         cancel,
+        secondary_cancel,
         progress,
         staging_tag,
         publish_policy,
@@ -1067,8 +1099,24 @@ pub fn convert_wav_file_with_options(
     if stream_res is .Done(out_len) {
         return out_len
     }
+    let pre_read_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_read_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
     let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
     match read_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let pre_conv_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_conv_c {
         .Ok(_) => (),
         .Err(err) => {
             finish_progress_for_error(progress, err)
@@ -1095,6 +1143,14 @@ pub fn convert_wav_file_with_options(
             fail err
         },
     }
+    let pre_stage_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_stage_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
     let staging_res = try { StagingTarget.reserve_with_options(target_path, staging_tag, true, publish_policy, durability)? }
     let staging = match staging_res {
         .Ok(s) => s,
@@ -1112,7 +1168,7 @@ pub fn convert_wav_file_with_options(
             fail err
         },
     }
-    let com_res = try { StagingTarget.commit_if(move staging, cancel)? }
+    let com_res = try { StagingTarget.commit_if_any(move staging, cancel, secondary_cancel)? }
     match com_res {
         .Ok(_) => {
             if progress is .Some(p) {

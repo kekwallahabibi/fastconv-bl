@@ -132,20 +132,13 @@ priv fn execute_plan_inner(
                 finish_progress_for_error(progress, err)
                 fail err
             }
-            let pre_c = try { check_cancelled_any(cancel, secondary_cancel)? }
-            match pre_c {
-                .Ok(_) => (),
-                .Err(err) => {
-                    finish_progress_for_error(progress, err)
-                    fail err
-                },
-            }
-            convert_wav_file_with_options(
+            convert_wav_file_inner(
                 source_path,
                 target_path,
                 .None,
                 budget,
                 cancel,
+                secondary_cancel,
                 progress,
                 mut scratch,
                 staging_tag,

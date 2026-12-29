@@ -2466,6 +2466,14 @@ pub fn prepare_image_batch(
             }
         }
 
+        // Charge every retained preflight copy of `src_path`/`target_path` before cloning (`R-MEM-02`).
+        let dst_copies: u64 = if dst_dir_exists { 3u64 } else { 1u64 }
+        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
+        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
+        for _ in 0u64..dst_copies {
+            charge_batch_path_bytes(mut used_path_bytes, target_path.len())?
+        }
+
         let dst_canonical = if dst_dir_exists {
             // Check alias, symlink, hardlink, and directory rules before TargetExists.
             let dst_vp = validate_output_target(target_path, true)?
@@ -2487,10 +2495,12 @@ pub fn prepare_image_batch(
         input.close()
         let img = img_res?
 
-        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
-        charge_batch_path_bytes(mut used_path_bytes, target_path.len())?
-        charge_batch_path_bytes(mut used_path_bytes, src_canonical.len())?
-        charge_batch_path_bytes(mut used_path_bytes, dst_canonical.len())?
+        // Charge `items`, `pairs`, AND `validate_batch_plan`'s cloned `sources`/`targets`
+        // scratch under the same ceiling before cloning (`R-MEM-02`).
+        for _ in 0u64..3u64 {
+            charge_batch_path_bytes(mut used_path_bytes, src_canonical.len())?
+            charge_batch_path_bytes(mut used_path_bytes, dst_canonical.len())?
+        }
 
         if src_id_opt is .Some(sid) {
             src_ids.push(IndexedFileId { id: sid, path: src_path.clone() })
