@@ -102,11 +102,10 @@ priv fn new_bit_reader(pos: u64, strict: bool) -> BitReader {
     }
 }
 
-/// True if any byte of big-endian word `w` equals `0xFF` (isolated SWAR bit test).
-@overflow(wrap)
+/// True if any byte of big-endian word `w` equals `0xFF` (overflow-free SWAR bit test).
 priv fn has_0xff_u64(w: u64) -> bool {
-    let inv = w ^ 0xFFFF_FFFF_FFFF_FFFFu64
-    (((inv - 0x0101_0101_0101_0101u64) & w) & 0x8080_8080_8080_8080u64) != 0
+    let added = (w & 0x7F7F_7F7F_7F7F_7F7Fu64) + 0x0101_0101_0101_0101u64
+    (added & w & 0x8080_8080_8080_8080u64) != 0
 }
 
 /// Populate `byte_starts` for currently unread clean whole bytes before transitioning

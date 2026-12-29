@@ -1081,7 +1081,12 @@ test "strict rejects missing eoi missing component scan and truncated entropy wh
     } }
     assert m_err
     let dm_lenient = JpegDecoder.new(move miss_comp)
-    assert dm_lenient.decode()?.len() == 8 * 8 * 3
+    let miss_rgb = dm_lenient.decode()?
+    assert miss_rgb.len() == 8 * 8 * 3
+    for i in 0u64..(8u64 * 8u64) {
+        let off = i * 3u64
+        assert miss_rgb[off] == 128 && miss_rgb[off + 1] == 128 && miss_rgb[off + 2] == 128
+    }
 
     // Truncated progressive fixture: strict fails, lenient recovers.
     let prog = progressive_restart_bytes()

@@ -1300,3 +1300,165 @@ test "parallel 4-strip PNG encode matches pixels exact across Fast, Balanced, an
         check_parallel_png_strips_exact()?
     }
 }
+
+priv fn jpeg_bw_push_bits(mut out: Vec<u8>, mut bitbuf: u32, mut bitcount: u32, bits: u32, n: u32) {
+    bitbuf = (bitbuf << n) | bits
+    bitcount += n
+    while (bitcount >= 8u32) {
+        bitcount -= 8u32
+        let byte = ((bitbuf >> bitcount) & 0xFFu32).to_u8()
+        out.push(byte)
+        if byte == 0xFFu8 {
+            out.push(0x00u8)
+        }
+    }
+}
+
+priv fn jpeg_bw_flush(mut out: Vec<u8>, mut bitbuf: u32, mut bitcount: u32) {
+    if bitcount > 0u32 {
+        let pad = 8u32 - bitcount
+        let byte = (((bitbuf << pad) | ((1u32 << pad) - 1u32)) & 0xFFu32).to_u8()
+        out.push(byte)
+        if byte == 0xFFu8 {
+            out.push(0x00u8)
+        }
+        bitcount = 0u32
+        bitbuf = 0u32
+    }
+}
+
+/// Build a compact nonuniform baseline 4:2:0 JPEG (`width` x `height`) with varying
+/// per-block DC values and zero AC terms so VM deterministic-scheduler tests avoid
+/// running full FDCT encoding over 256 Ki+ pixels.
+priv fn build_nonuniform_420_dc_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8192)
+    // SOI
+    out.push(0xFFu8)
+    out.push(0xD8u8)
+    // DQT (table 0, 8-bit, all 16s so DC steps of +/-1 change sample by +/-2)
+    out.push(0xFFu8)
+    out.push(0xDBu8)
+    out.push(0x00u8)
+    out.push(0x43u8)
+    out.push(0x00u8)
+    for _ in 0u64..64u64 {
+        out.push(16u8)
+    }
+    // DHT: DC table 0 (`0` -> size 0, `10` -> size 1, `110` -> size 2, `111` -> size 3)
+    out.push(0xFFu8)
+    out.push(0xC4u8)
+    out.push(0x00u8)
+    out.push(23u8)
+    out.push(0x00u8) // class 0 (DC), id 0
+    out.push(1u8)
+    out.push(1u8)
+    out.push(2u8)
+    for _ in 0u64..13u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(1u8)
+    out.push(2u8)
+    out.push(3u8)
+    // DHT: AC table 0 (`0` -> EOB 0x00)
+    out.push(0xFFu8)
+    out.push(0xC4u8)
+    out.push(0x00u8)
+    out.push(20u8)
+    out.push(0x10u8) // class 1 (AC), id 0
+    out.push(1u8)
+    for _ in 0u64..15u64 { out.push(0u8) }
+    out.push(0x00u8)
+    // SOF0 (8-bit, 3 components: Y=2x2, Cb=1x1, Cr=1x1, all quant table 0)
+    out.push(0xFFu8)
+    out.push(0xC0u8)
+    out.push(0x00u8)
+    out.push(17u8)
+    out.push(8u8)
+    out.push((height >> 8).to_u8())
+    out.push((height & 0xFFu16).to_u8())
+    out.push((width >> 8).to_u8())
+    out.push((width & 0xFFu16).to_u8())
+    out.push(3u8)
+    out.push(1u8)
+    out.push(0x22u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push(0x11u8)
+    out.push(0u8)
+    out.push(3u8)
+    out.push(0x11u8)
+    out.push(0u8)
+    // SOS (3 components, all DC=0/AC=0, Ss=0, Se=63, Ah/Al=0)
+    out.push(0xFFu8)
+    out.push(0xDAu8)
+    out.push(0x00u8)
+    out.push(12u8)
+    out.push(3u8)
+    out.push(1u8)
+    out.push(0x00u8)
+    out.push(2u8)
+    out.push(0x00u8)
+    out.push(3u8)
+    out.push(0x00u8)
+    out.push(0u8)
+    out.push(63u8)
+    out.push(0u8)
+
+    let mcus_x = (width.to_u64() + 15u64) / 16u64
+    let mcus_y = (height.to_u64() + 15u64) / 16u64
+    let bitbuf: u32 = 0u32
+    let bitcount: u32 = 0u32
+    let pred: [i32; 3] = [0i32; 3]
+    for my in 0u64..mcus_y {
+        for mx in 0u64..mcus_x {
+            // 4 Y blocks, 1 Cb, 1 Cr — varying targets per MCU position and block index.
+            for b in 0u64..6u64 {
+                let comp = if b < 4u64 { 0u64 } else if b == 4u64 { 1u64 } else { 2u64 }
+                let raw = ((mx * 3u64 + my * 5u64 + b * 7u64) % 41u64).to_i32() - 20i32
+                let diff = raw - pred[comp]
+                let step = if diff < 0i32 { -1i32 } else if diff > 0i32 { 1i32 } else { 0i32 }
+                pred[comp] += step
+                if step == 0i32 {
+                    jpeg_bw_push_bits(mut out, mut bitbuf, mut bitcount, 0u32, 1u32)
+                } else if step == 1i32 {
+                    jpeg_bw_push_bits(mut out, mut bitbuf, mut bitcount, 0b101u32, 3u32)
+                } else {
+                    jpeg_bw_push_bits(mut out, mut bitbuf, mut bitcount, 0b100u32, 3u32)
+                }
+                // AC EOB (`0`)
+                jpeg_bw_push_bits(mut out, mut bitbuf, mut bitcount, 0u32, 1u32)
+            }
+        }
+    }
+    jpeg_bw_flush(mut out, mut bitbuf, mut bitcount)
+    // EOI
+    out.push(0xFFu8)
+    out.push(0xD9u8)
+    out
+}
+
+priv fn check_parallel_jpeg_513() -> () needs { std.tasks.Tasks } fails { Error } {
+    let w = 513u32
+    let h = 513u32
+    let jpeg = build_nonuniform_420_dc_jpeg(513u16, 513u16)
+    let out_1 = std.bytes.Bytes.new()
+    let pb_1 = PeakBudget.from_limit(16 * 1024 * 1024)
+    let meta_1 = decode_jpeg_into_with_workers("par513.jpg", jpeg.view_of(), mut out_1, mut pb_1, 1u32, .None)?
+
+    let out_3 = std.bytes.Bytes.new()
+    let pb_3 = PeakBudget.from_limit(16 * 1024 * 1024)
+    let meta_3 = decode_jpeg_into_with_workers("par513.jpg", jpeg.view_of(), mut out_3, mut pb_3, 3u32, .None)?
+
+    assert meta_1 == meta_3
+    assert meta_1.width == w && meta_1.height == h && meta_1.format == .Rgb8
+    assert out_1.view_of() == out_3.view_of()
+    assert pb_3.live() == out_3.cap()
+}
+
+test "parallel JPEG decode matches serial on nonuniform 513x513 4:2:0" {
+    provide { std.tasks.PoolTasks } {
+        check_parallel_jpeg_513()?
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        check_parallel_jpeg_513()?
+    }
+}

@@ -1065,7 +1065,8 @@ priv fn allocate_coefficients(mut frame: Frame) fails { Error } {
 priv fn allocate_planes(mut frame: Frame) fails { Error } {
     for comp in mut frame.components {
         let plane_len = checked_mul_u64(comp.width_samples, comp.height_samples, "component plane size overflows")?
-        comp.plane = Vec.filled<u8>(plane_len, 0)
+        // Neutral level-shifted sample (128) matches zero-coefficient IDCT when lenient mode skips missing scans.
+        comp.plane = Vec.filled<u8>(plane_len, 128)
     }
 }
 
