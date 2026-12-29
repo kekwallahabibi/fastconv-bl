@@ -23,9 +23,13 @@ priv fn run_probe(input: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if write_stdout(out) { 0 } else { 1 }
 }
 
-priv fn run_convert(
+priv fn run_convert_file(
     args: ConvertArgs,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    if args.error_policy == .ContinueOnError {
+        std.sys.Stdio.eprintln("fastconv-bl: --continue-on-error is only valid for directory batch conversion")
+        return 2
+    }
     let _pair = fastconv.probe.validate_io_pair(args.input, args.output, false) catch {
         err => {
             let msg = fastconv.probe.error_message(err)
@@ -101,6 +105,150 @@ priv fn run_convert(
             1
         },
     }
+}
+
+priv fn run_convert_batch(
+    args: ConvertArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    if !args.explicit_to {
+        std.sys.Stdio.eprintln("fastconv-bl: directory batch conversion requires --to <fmt>")
+        return 2
+    }
+    let target_fmt = match args.target_format {
+        .Image(fmt) => fmt,
+        .Audio(_) => {
+            std.sys.Stdio.eprintln("fastconv-bl: directory batch conversion supports image formats only in Phase 1")
+            return 2
+        },
+    }
+    // Validate directory, entries, headers, aliases, collisions, and overwrite policy
+    // BEFORE creating `dst_dir` (R-IO-04).
+    let batch = fastconv.probe.prepare_image_batch(
+        args.input,
+        args.output,
+        target_fmt,
+        args.pnm_subtype,
+        false,
+    ) catch {
+        err => {
+            let msg = fastconv.probe.error_message(err)
+            std.sys.Stdio.eprintln("fastconv-bl: $msg")
+            return 1
+        },
+    }
+    let jobs: Vec<fastconv.pipeline.BatchJob> = Vec.with_capacity(batch.items.len())
+    for item in batch.items {
+        let plan = build_conversion_plan(.Image(item.source_media), args) catch {
+            err => {
+                std.sys.Stdio.eprintln("fastconv-bl: ${err.message}")
+                return 2
+            },
+        }
+        jobs.push(fastconv.pipeline.BatchJob {
+            source_path: item.source_path.clone(),
+            target_path: item.target_path.clone(),
+            plan: plan,
+            pnm_subtype: args.pnm_subtype,
+            publish_policy: .NoReplace,
+            durability: args.durability,
+        })
+    }
+    // Batch mode probes host topology for physical_cores and total_ram_bytes.
+    let host = fastconv.probe.probe_host_with_threads(args.threads) catch {
+        err => {
+            let msg = fastconv.probe.error_message(err)
+            std.sys.Stdio.eprintln("fastconv-bl: $msg")
+            return 1
+        },
+    }
+    let desktop_max_mem: u64 = 3 * 1024 * 1024 * 1024
+    let max_mem = if host.total_ram_bytes < desktop_max_mem {
+        host.total_ram_bytes
+    } else {
+        desktop_max_mem
+    }
+    let workers: u32 = match host.threads_override {
+        .Some(w) => w,
+        .None => {
+            let phys = (host.physical_cores ?? host.logical_cpus).to_u64()
+            let rec = fastconv.domain.recommended_batch_workers(
+                host.logical_cpus.to_u64(),
+                phys,
+                max_mem,
+                fastconv.domain.DEFAULT_BATCH_WORKER_EST_BYTES,
+            )
+            rec.to_u32()
+        },
+    }
+    let stream_cap = if max_mem < 256 * 1024 * 1024 { max_mem } else { 256 * 1024 * 1024 }
+    let budget = fastconv.domain.ResourceBudget.from_limits(max_mem, stream_cap, workers) catch {
+        err => {
+            let msg = domain_error_message(err)
+            std.sys.Stdio.eprintln("fastconv-bl: $msg")
+            return 1
+        },
+    }
+    if !batch.dst_dir_exists {
+        std.sys.Fs.make_dir_all(batch.dst_dir) catch {
+            err => {
+                std.sys.Stdio.eprintln("fastconv-bl: failed creating output directory '${batch.dst_dir}': ${std.sys.IoKind.message(err.kind)}")
+                return 1
+            },
+        }
+    }
+    let total = jobs.len()
+    let summary = fastconv.pipeline.execute_batch_with_policy(
+        jobs.view_of(),
+        budget,
+        args.error_policy,
+        .None,
+        .None,
+    )
+    if summary.failed == 0 && summary.cancelled == 0 {
+        let line = "converted ${summary.succeeded}/$total files from ${args.input} -> ${args.output} (workers=${summary.effective_workers})\n"
+        return if write_stdout(line) { 0 } else { 1 }
+    }
+    if args.error_policy == .FailFast {
+        if summary.first_failure() is .Some(err) {
+            std.sys.Stdio.eprintln("fastconv-bl: ${fastconv.pipeline.error_message(err)}")
+        }
+    } else {
+        let i: u64 = 0
+        while (i < total) {
+            if summary.outcomes[i] is .Failed { err } {
+                std.sys.Stdio.eprintln("fastconv-bl: ${jobs[i].source_path}: ${fastconv.pipeline.error_message(err)}")
+            }
+            i += 1
+        }
+    }
+    std.sys.Stdio.eprintln("fastconv-bl: batch incomplete: ${summary.succeeded}/$total succeeded, ${summary.failed} failed, ${summary.cancelled} cancelled (workers=${summary.effective_workers})")
+    1
+}
+
+priv fn run_convert(
+    args: ConvertArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let in_st_res = try { std.sys.Fs.lstat(args.input)? }
+    match in_st_res {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                return run_convert_batch(args)
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                let _ = fastconv.probe.validate_source_file(args.input) catch {
+                    perr => {
+                        std.sys.Stdio.eprintln("fastconv-bl: ${fastconv.probe.error_message(perr)}")
+                        return 1
+                    },
+                }
+            }
+            std.sys.Stdio.eprintln("fastconv-bl: filesystem error on '${args.input}': ${std.sys.IoKind.message(err.kind)}")
+            return 1
+        },
+    }
+    run_convert_file(args)
 }
 
 /// CLI entrypoint for fastconv-bl.

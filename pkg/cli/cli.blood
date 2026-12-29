@@ -26,12 +26,14 @@ pub struct ConvertArgs {
     pub input: str
     pub output: str
     pub target_format: TargetFormat
-    pub pnm_subtype: fastconv.pipeline.PnmSubtype
+    pub explicit_to: bool
+    pub pnm_subtype: fastconv.domain.PnmSubtype
     pub quality: Option<u8>
     pub lossless: bool
     pub threads: Option<u32>
     pub backend: fastconv.domain.BackendChoice
     pub durability: fastconv.domain.DurabilityPolicy
+    pub error_policy: fastconv.domain.BatchErrorPolicy
 }
 
 priv enum ConvertParse {
@@ -52,7 +54,7 @@ pub enum Action {
 
 /// Top-level usage text listing only implemented Phase 1 commands and formats.
 pub fn top_help() -> str {
-    "fastconv-bl 0.1.0\n\nUsage:\n  fastconv-bl probe <input>\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl help\n  fastconv-bl version\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam (pnm input only), ico\n  Audio:  wav\n\nRun 'fastconv-bl <command> --help' for command-specific options.\n"
+    "fastconv-bl 0.1.0\n\nUsage:\n  fastconv-bl probe <input>\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl convert <src_dir> <dst_dir> --to <fmt> [options]\n  fastconv-bl help\n  fastconv-bl version\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam (pnm input only), ico\n  Audio:  wav (single-file only)\n\nRun 'fastconv-bl <command> --help' for command-specific options.\n"
 }
 
 /// Dedicated help text for `fastconv-bl probe`.
@@ -62,7 +64,7 @@ pub fn probe_help() -> str {
 
 /// Dedicated help text for `fastconv-bl convert`.
 pub fn convert_help() -> str {
-    "Usage:\n  fastconv-bl convert <input> <output> [options]\n\nConvert between supported Phase 1 image formats or normalize WAV audio.\n\nOptions:\n  --to <fmt>            Override target format (otherwise inferred from output basename)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (defaults to host / BLOOD_THREADS)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  --durable             Call fsync + parent-dir sync before completing publication\n  -h, --help            Show this help message\n\nOverwrite policy:\n  Refuses to overwrite an existing output file, symlink, or hardlink.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
+    "Usage:\n  fastconv-bl convert <input> <output> [options]\n  fastconv-bl convert <src_dir> <dst_dir> --to <fmt> [options]\n\nConvert a single Phase 1 image or WAV file, or batch-convert all top-level image\nfiles in <src_dir> into <dst_dir> (skipping dotfiles and subdirectories).\n\nOptions:\n  --to <fmt>            Target format (required for directories; inferred from file basename otherwise)\n  --quality <0..100>    Lossy quality factor (jpg only; not valid with --lossless)\n  --lossless            Require lossless encoding (png, bmp, qoi, pbm, pgm, ppm, pam, ico)\n  --threads <1..256>    Override worker thread count (batch defaults to physical cores bounded by RAM)\n  --backend cpu|auto    Execution backend (CPU only in Phase 1)\n  --continue-on-error   Directory batch only: finish remaining files after an error (exits 1 if any failed)\n  --durable             Call fsync + parent-dir sync before completing publication\n  -h, --help            Show this help message\n\nOverwrite & error policy:\n  Refuses to overwrite any existing output file, symlink, or hardlink.\n  Directory batches default to fail-fast and validate inputs/aliases/collisions before creating <dst_dir>.\n\nPhase 1 formats:\n  Images: png, jpg (jpeg), bmp, qoi, pbm, pgm, ppm, pam, ico\n  Audio:  wav (single-file only)\n\nExit codes:\n  0  success\n  1  probe, domain, pipeline, or I/O error\n  2  usage or unsupported option/format error\n"
 }
 
 /// Lowercase ASCII characters in `s` without affecting non-ASCII bytes.
@@ -216,7 +218,7 @@ priv fn take_flag_value(
 }
 
 /// Extract the requested Netpbm subtype from a normalized format token.
-pub fn parse_pnm_subtype(raw: str) -> fastconv.pipeline.PnmSubtype {
+pub fn parse_pnm_subtype(raw: str) -> fastconv.domain.PnmSubtype {
     match normalize_format_token(raw) {
         "pbm" => .Pbm,
         "pgm" => .Pgm,
@@ -242,6 +244,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     let threads: Option<u32> = .None
     let backend_opt: Option<fastconv.domain.BackendChoice> = .None
     let durable = false
+    let continue_on_error = false
     let end_of_flags = false
 
     let i: u64 = 0
@@ -320,6 +323,15 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
                     }
                     durable = true
                 },
+                "--continue-on-error" => {
+                    if inline_val.is_some() {
+                        fail cli_err("--continue-on-error does not take a value")
+                    }
+                    if continue_on_error {
+                        fail cli_err("duplicate flag --continue-on-error")
+                    }
+                    continue_on_error = true
+                },
                 _ => fail cli_err("unknown option '$flag'"),
             }
         } else {
@@ -339,6 +351,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     }
     let input = pos[0].clone()
     let output = pos[1].clone()
+    let explicit_to = to_raw.is_some()
     let target_token = match to_raw {
         .Some(t) => t,
         .None => match extract_basename_extension(output) {
@@ -347,7 +360,7 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
         },
     }
     let target_format = parse_phase1_target_format(target_token)?
-    let pnm_subtype: fastconv.pipeline.PnmSubtype = if target_format == .Image(.Pnm) {
+    let pnm_subtype: fastconv.domain.PnmSubtype = if target_format == .Image(.Pnm) {
         let sub = parse_pnm_subtype(target_token)
         if sub == .Auto {
             fail cli_err("generic 'pnm' target is ambiguous; specify one of: pbm, pgm, ppm, pam")
@@ -358,16 +371,19 @@ priv fn parse_convert_action(args: [str]) -> ConvertParse fails { Error } {
     }
     let backend = backend_opt ?? .Auto
     let durability: fastconv.domain.DurabilityPolicy = if durable { .Durable } else { .Standard }
+    let error_policy: fastconv.domain.BatchErrorPolicy = if continue_on_error { .ContinueOnError } else { .FailFast }
     .Args(ConvertArgs {
         input: input,
         output: output,
         target_format: target_format,
+        explicit_to: explicit_to,
         pnm_subtype: pnm_subtype,
         quality: quality,
         lossless: lossless,
         threads: threads,
         backend: backend,
         durability: durability,
+        error_policy: error_policy,
     })
 }
 
@@ -482,6 +498,9 @@ pub fn domain_error_message(err: fastconv.domain.Error) -> str {
         .GpuZeroCopyRejectsCpuFilters => "GPU zero-copy rejects CPU filters",
         .GpuZeroCopyRejectsAudio => "GPU zero-copy rejects audio transcode",
         .InvalidCodecCopy => "invalid stream copy codec",
+        .EmptyBatch => "batch must contain at least one item",
+        .DuplicateBatchTarget => "multiple batch inputs map to the same output target",
+        .BatchSourceTargetAlias => "batch output target aliases a batch source file",
     }
 }
 

@@ -40,13 +40,18 @@ test "help texts match Phase 1 implemented surface only" {
     assert top_help().contains("convert")
     assert top_help().contains("version")
     assert top_help().contains("wav")
+    assert top_help().contains("convert <src_dir> <dst_dir> --to <fmt>")
     assert convert_help().contains("--to")
     assert convert_help().contains("--quality")
     assert convert_help().contains("--lossless")
     assert convert_help().contains("--threads")
     assert convert_help().contains("--backend cpu|auto")
+    assert convert_help().contains("--continue-on-error")
     assert convert_help().contains("--durable")
     assert convert_help().contains("Refuses to overwrite")
+    assert !convert_help().contains("--compression-level")
+    assert !convert_help().contains("--chroma")
+    assert !convert_help().contains("--overwrite")
 }
 
 test "parse_cli treats args[0] as first user argument" {
@@ -110,6 +115,8 @@ test "convert flag parsing supports before/after positionals and equals form" {
             assert c.threads == .Some(4u32)
             assert c.backend == .Cpu
             assert c.durability == .Standard
+            assert !c.explicit_to
+            assert c.error_policy == .FailFast
         },
         _ => assert false,
     }
@@ -123,6 +130,20 @@ test "convert flag parsing supports before/after positionals and equals form" {
             assert c.threads == .Some(256u32)
             assert c.backend == .Auto
             assert c.durability == .Durable
+            assert !c.explicit_to
+            assert c.error_policy == .FailFast
+        },
+        _ => assert false,
+    }
+    let batch_args = parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--quality", "80", "--continue-on-error"])?
+    match batch_args {
+        .Convert(c) => {
+            assert c.input == "in_dir"
+            assert c.output == "out_dir"
+            assert c.explicit_to
+            assert c.target_format == .Image(.Jpeg)
+            assert c.quality == .Some(80u8)
+            assert c.error_policy == .ContinueOnError
         },
         _ => assert false,
     }
@@ -159,6 +180,10 @@ test "convert flag parsing supports before/after positionals and equals form" {
     assert (try { parse_cli(["convert", "a.png", "b.png", "--lossless=true"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--durable=true"])? }) is .Err(_)
     assert (try { parse_cli(["convert", "a.png", "b.png", "--durable", "--durable"])? }) is .Err(_)
+    let coe_val = try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error=true"])? }
+    assert coe_val is .Err(err) && err.message == "--continue-on-error does not take a value"
+    let coe_dup = try { parse_cli(["convert", "in_dir", "out_dir", "--to", "jpg", "--continue-on-error", "--continue-on-error"])? }
+    assert coe_dup is .Err(err) && err.message == "duplicate flag --continue-on-error"
 }
 
 test "convert rejects GPU backends, invalid quality/threads, and Phase 2+ formats" {

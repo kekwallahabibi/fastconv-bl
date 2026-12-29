@@ -4,6 +4,27 @@ namespace fastconv.domain
 pub const MAX_WORKERS: u32 = 256
 pub const MAX_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024
 
+/// Conservative per-worker RAM estimate (256 MiB) used to size heavy 4K image batches.
+pub const DEFAULT_BATCH_WORKER_EST_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum batch entries retained during preflight and domain validation (`R-MEM-02`).
+pub const MAX_BATCH_ENTRIES: u64 = 100000
+
+/// Maximum aggregate UTF-8 path bytes retained across batch-preflight metadata (`R-MEM-02`).
+pub const MAX_BATCH_PATH_BYTES: u64 = 64 * 1024 * 1024
+
+/// Maximum generated target filename length in bytes (POSIX `NAME_MAX = 255`).
+pub const MAX_TARGET_FILENAME_BYTES: u64 = 255
+
+/// Error handling policy for batch execution.
+/// - `FailFast`: cancel remaining siblings on the first failure and preserve the root cause.
+/// - `ContinueOnError`: record each item's failure and complete remaining items.
+@derive(Copy, Eq)
+pub enum BatchErrorPolicy {
+    FailFast,
+    ContinueOnError,
+}
+
 /// Output durability policy for atomic file publication.
 ///
 /// - `Standard`: exclusive `0o600` temp file + atomic `link_os`/`rename_os` + rollback
@@ -38,6 +59,109 @@ pub enum Error {
     GpuZeroCopyRejectsCpuFilters,
     GpuZeroCopyRejectsAudio,
     InvalidCodecCopy,
+    EmptyBatch,
+    DuplicateBatchTarget,
+    BatchSourceTargetAlias,
+}
+
+/// Validated canonical source/target path pair checked by `validate_batch_plan`.
+@derive(Eq)
+pub struct BatchPathPair {
+    pub canonical_source: str
+    pub canonical_target: str
+}
+
+/// Recommend worker concurrency for heavy batch conversions.
+///
+/// Defaults to `physical_cores` (falling back to `logical_cpus` when `physical_cores == 0`,
+/// and clamped to `<= logical_cpus` when `logical_cpus > 0`), bounded by
+/// `max_mem_bytes / est_worker_bytes`, and clamped into `1..=MAX_WORKERS`.
+pub fn recommended_batch_workers(
+    logical_cpus: u64,
+    physical_cores: u64,
+    max_mem_bytes: u64,
+    est_worker_bytes: u64,
+) -> u64 {
+    let cpu_cap: u64 = if physical_cores > 0 {
+        if logical_cpus > 0 && physical_cores > logical_cpus {
+            logical_cpus
+        } else {
+            physical_cores
+        }
+    } else if logical_cpus > 0 {
+        logical_cpus
+    } else {
+        1u64
+    }
+    let mem_cap: u64 = if est_worker_bytes == 0 {
+        cpu_cap
+    } else {
+        max_mem_bytes / est_worker_bytes
+    }
+    let raw = if mem_cap < cpu_cap { mem_cap } else { cpu_cap }
+    let max_w = MAX_WORKERS.to_u64()
+    if raw == 0 {
+        1u64
+    } else if raw > max_w {
+        max_w
+    } else {
+        raw
+    }
+}
+
+/// Validate pure batch-plan invariants in `O(N log N)` worst-case time without `Random`:
+/// - `items` must be non-empty
+/// - no canonical target may appear more than once (e.g. `a.png` + `a.jpg` -> `a.jpg`)
+/// - no canonical target may alias any canonical source (within or across items)
+pub fn validate_batch_plan(items: [BatchPathPair]) -> () fails { Error } {
+    if items.is_empty() {
+        fail .EmptyBatch
+    }
+    let n = items.len()
+    if n > MAX_BATCH_ENTRIES {
+        fail .BudgetExceeded
+    }
+    let total_path_bytes: u64 = 0
+    for item in items {
+        let sl = item.canonical_source.len()
+        let tl = item.canonical_target.len()
+        let rem = MAX_BATCH_PATH_BYTES - total_path_bytes
+        if sl > rem || tl > rem - sl {
+            fail .BudgetExceeded
+        }
+        total_path_bytes += sl + tl
+    }
+    let sources: Vec<str> = Vec.with_capacity(n)
+    let targets: Vec<str> = Vec.with_capacity(n)
+    for item in items {
+        if item.canonical_source == item.canonical_target {
+            fail .BatchSourceTargetAlias
+        }
+        sources.push(item.canonical_source.clone())
+        targets.push(item.canonical_target.clone())
+    }
+    sources.sort()
+    targets.sort()
+    let ti: u64 = 1
+    while (ti < n) {
+        if targets[ti] == targets[ti - 1] {
+            fail .DuplicateBatchTarget
+        }
+        ti += 1
+    }
+    let si: u64 = 0
+    let tj: u64 = 0
+    while (si < n && tj < n) {
+        let s = sources[si]
+        let t = targets[tj]
+        if s == t {
+            fail .BatchSourceTargetAlias
+        } else if s < t {
+            si += 1
+        } else {
+            tj += 1
+        }
+    }
 }
 
 /// Validated lossy quality factor in 0..=100.

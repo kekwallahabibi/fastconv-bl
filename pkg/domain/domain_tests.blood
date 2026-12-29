@@ -253,3 +253,48 @@ test "resource budget bounds, admission, and loop count" {
     let bad_pos = try { PositiveCount.from_u16(0)? }
     assert bad_pos is .Err(.InvalidLoopCount)
 }
+
+test "batch worker sizing, pnm output extensions, and batch plan invariants" {
+    // Physical cores capped by memory budget, clamped into 1..=MAX_WORKERS.
+    assert recommended_batch_workers(8, 4, 32 * 1024 * 1024 * 1024, 256 * 1024 * 1024) == 4
+    // 32-core host clamped to the enforced 3 GiB desktop batch cap yields 12 workers (256 MiB each).
+    assert recommended_batch_workers(32, 32, 3 * 1024 * 1024 * 1024, DEFAULT_BATCH_WORKER_EST_BYTES) == 12
+    assert recommended_batch_workers(8, 4, 512 * 1024 * 1024, 256 * 1024 * 1024) == 2
+    assert recommended_batch_workers(8, 4, 100 * 1024 * 1024, 256 * 1024 * 1024) == 1
+    assert recommended_batch_workers(6, 0, 16 * 1024 * 1024 * 1024, 256 * 1024 * 1024) == 6
+    assert recommended_batch_workers(0, 0, 0, 256 * 1024 * 1024) == 1
+    assert recommended_batch_workers(512, 512, 1024 * 1024 * 1024 * 1024, 256 * 1024 * 1024) == MAX_WORKERS.to_u64()
+    assert recommended_batch_workers(4, 8, 16 * 1024 * 1024 * 1024, 256 * 1024 * 1024) == 4
+
+    assert image_output_extension(.Jpeg, .Auto) == "jpg"
+    assert image_output_extension(.Pnm, .Pbm) == "pbm"
+    assert image_output_extension(.Pnm, .Pgm) == "pgm"
+    assert image_output_extension(.Pnm, .Ppm) == "ppm"
+    assert image_output_extension(.Pnm, .Pam) == "pam"
+    assert image_output_extension(.Pnm, .Auto) == "pnm"
+
+    assert (try { validate_batch_plan([])? }) is .Err(.EmptyBatch)
+
+    let ok_pairs: Vec<BatchPathPair> = [
+        BatchPathPair { canonical_source: "/in/a.png", canonical_target: "/out/a.jpg" },
+        BatchPathPair { canonical_source: "/in/b.png", canonical_target: "/out/b.jpg" },
+    ]
+    validate_batch_plan(ok_pairs.view_of())?
+
+    let dup_targets: Vec<BatchPathPair> = [
+        BatchPathPair { canonical_source: "/in/a.png", canonical_target: "/in/a.jpg" },
+        BatchPathPair { canonical_source: "/in/a.bmp", canonical_target: "/in/a.jpg" },
+    ]
+    assert (try { validate_batch_plan(dup_targets.view_of())? }) is .Err(.DuplicateBatchTarget)
+
+    let self_alias: Vec<BatchPathPair> = [
+        BatchPathPair { canonical_source: "/dir/a.jpg", canonical_target: "/dir/a.jpg" },
+    ]
+    assert (try { validate_batch_plan(self_alias.view_of())? }) is .Err(.BatchSourceTargetAlias)
+
+    let cross_alias: Vec<BatchPathPair> = [
+        BatchPathPair { canonical_source: "/dir/a.png", canonical_target: "/dir/a.jpg" },
+        BatchPathPair { canonical_source: "/dir/a.jpg", canonical_target: "/dir/b.jpg" },
+    ]
+    assert (try { validate_batch_plan(cross_alias.view_of())? }) is .Err(.BatchSourceTargetAlias)
+}

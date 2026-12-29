@@ -518,10 +518,10 @@ pub fn encode_image_into(
 }
 
 /// Encode an 8-bit frame to any supported Phase 1 image format into `out`,
-/// honoring an explicit `PnmSubtype` when `target_format == .Pnm`.
+/// honoring an explicit `fastconv.domain.PnmSubtype` when `target_format == .Pnm`.
 pub fn encode_image_into_with_pnm(
     target_format: fastconv.domain.ImageFormat,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     path: str,
     pixels: [u8],
     meta: FrameMeta,
@@ -603,7 +603,7 @@ pub fn convert_image_bytes_with_scratch(
 priv fn convert_image_bytes_inner(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     compression: fastconv.domain.ImageCompression,
     source_path: str,
     target_path: str,
@@ -701,12 +701,12 @@ pub fn convert_image_file_with_scratch(
     )?
 }
 
-/// Convert an image file atomically with explicit `PnmSubtype` and `PublishPolicy`
+/// Convert an image file atomically with explicit `fastconv.domain.PnmSubtype` and `PublishPolicy`
 /// (default `DurabilityPolicy.Standard`).
 pub fn convert_image_file_with_options(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     compression: fastconv.domain.ImageCompression,
     source_path: str,
     target_path: str,
@@ -734,16 +734,52 @@ pub fn convert_image_file_with_options(
     )?
 }
 
-/// Convert an image file atomically with explicit `PnmSubtype`, `PublishPolicy`, and `DurabilityPolicy`.
+/// Convert an image file atomically with explicit `fastconv.domain.PnmSubtype`, `PublishPolicy`, and `DurabilityPolicy`.
 pub fn convert_image_file_with_durability(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
-    pnm_subtype: PnmSubtype,
+    pnm_subtype: fastconv.domain.PnmSubtype,
     compression: fastconv.domain.ImageCompression,
     source_path: str,
     target_path: str,
     budget: fastconv.domain.ResourceBudget,
     cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_inner(
+        source_format,
+        target_format,
+        pnm_subtype,
+        compression,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        .None,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        durability,
+    )?
+}
+
+/// Convert an image file atomically while observing both an optional external
+/// `CancelToken` and an optional batch fail-fast `CancelToken`.
+pub fn convert_image_file_inner(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
     progress: Option<view ProgressTracker>,
     mut scratch: CodecScratch,
     staging_tag: u64,
@@ -791,7 +827,15 @@ pub fn convert_image_file_with_durability(
         finish_progress_for_error(progress, err)
         fail err
     }
-    let read_res = try { read_file_bounded(source_path, read_cap, mut scratch.input, cancel)? }
+    let pre_read_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_read_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let read_res = try { read_file_bounded_any(source_path, read_cap, mut scratch.input, cancel, secondary_cancel)? }
     match read_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -799,29 +843,89 @@ pub fn convert_image_file_with_durability(
             fail err
         },
     }
-    let conv_res = try {
-        convert_image_bytes_inner(
-            source_format,
-            target_format,
-            pnm_subtype,
-            compression,
-            source_path,
-            target_path,
-            scratch.input.view_of(),
-            budget,
-            cancel,
-            progress,
-            mut scratch,
-            true,
-        )?
+    let pb = PeakBudget.from_budget(budget)
+    let input_len = scratch.input.len()
+    let input_cap = scratch.input.cap()
+    let input_charge = if input_cap > input_len { input_cap } else { input_len }
+    let admit_res = try {
+        admit_conversion_scratch(mut pb, scratch, input_len, true, "image conversion")?
     }
-    let out_len = match conv_res {
-        .Ok(n) => n,
+    match admit_res {
+        .Ok(_) => (),
         .Err(err) => {
             finish_progress_for_error(progress, err)
             fail err
         },
     }
+    let pre_dec_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_dec_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let dec_res = try {
+        decode_image_into(
+            source_format,
+            source_path,
+            scratch.input.view_of(),
+            mut scratch.pixels,
+            mut pb,
+            budget.max_workers(),
+            cancel,
+        )?
+    }
+    // Release compressed input immediately after decode (before encode) to avoid
+    // keeping 15-24 MiB of compressed bytes live alongside encode buffers.
+    scratch.input = std.bytes.Bytes.new()
+    pb.release(input_charge)
+    let meta = match dec_res {
+        .Ok(m) => m,
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    report_pre_commit(progress, 1u64)
+    let pre_enc_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_enc_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let enc_res = try {
+        encode_image_into_with_pnm(
+            target_format,
+            pnm_subtype,
+            target_path,
+            scratch.pixels.view_of(),
+            meta,
+            compression,
+            mut scratch.encoded,
+            mut scratch.row_a,
+            mut pb,
+            cancel,
+        )?
+    }
+    match enc_res {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let pre_stage_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_stage_c {
+        .Ok(_) => (),
+        .Err(err) => {
+            finish_progress_for_error(progress, err)
+            fail err
+        },
+    }
+    let out_len = scratch.encoded.len()
     let staging_res = try { StagingTarget.reserve_with_options(target_path, staging_tag, true, publish_policy, durability)? }
     let staging = match staging_res {
         .Ok(s) => s,
@@ -830,7 +934,7 @@ pub fn convert_image_file_with_durability(
             fail err
         },
     }
-    let wr_res = try { staging.write_all(scratch.encoded.view_of(), cancel)? }
+    let wr_res = try { staging.write_all_any(scratch.encoded.view_of(), cancel, secondary_cancel)? }
     match wr_res {
         .Ok(_) => (),
         .Err(err) => {
@@ -839,7 +943,7 @@ pub fn convert_image_file_with_durability(
             fail err
         },
     }
-    let com_res = try { StagingTarget.commit_if(move staging, cancel)? }
+    let com_res = try { StagingTarget.commit_if_any(move staging, cancel, secondary_cancel)? }
     match com_res {
         .Ok(_) => {
             if progress is .Some(p) {

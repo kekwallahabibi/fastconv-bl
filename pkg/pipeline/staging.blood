@@ -116,12 +116,13 @@ priv fn write_slice_retry(
     data: [u8],
     path: str,
     cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let total = data.len()
     let sent: u64 = 0
     let cur_off = offset
     while (sent < total) {
-        check_cancelled(cancel)?
+        check_cancelled_any(cancel, secondary_cancel)?
         let res = try {
             std.sys.Fs.write_at(fd, cur_off, data[sent..total])?
         }
@@ -364,6 +365,16 @@ pub fn StagingTarget.write_all(
     data: [u8],
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    s.write_all_any(data, cancel, .None)?
+}
+
+/// Write all of `data` in bounded chunks (`<= 256 KiB`), polling up to two `CancelToken`s.
+pub fn StagingTarget.write_all_any(
+    mut s: StagingTarget,
+    data: [u8],
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if s.poisoned {
         fail .Io {
             path: s.target_path.clone(),
@@ -374,7 +385,7 @@ pub fn StagingTarget.write_all(
     let total = data.len()
     let pos: u64 = 0
     while (pos < total) {
-        let c_res = try { check_cancelled(cancel)? }
+        let c_res = try { check_cancelled_any(cancel, secondary_cancel)? }
         match c_res {
             .Ok(_) => (),
             .Err(err) => {
@@ -385,7 +396,7 @@ pub fn StagingTarget.write_all(
         let rem = total - pos
         let step = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
         let slice = data[pos..(pos + step)]
-        let wr = try { write_slice_retry(s.fd, s.bytes_written, slice, s.temp_path, cancel)? }
+        let wr = try { write_slice_retry(s.fd, s.bytes_written, slice, s.temp_path, cancel, secondary_cancel)? }
         match wr {
             .Ok(_) => (),
             .Err(err) => {
@@ -582,8 +593,18 @@ pub fn StagingTarget.commit_if(
     move s: StagingTarget,
     cancel: Option<std.tasks.CancelToken>,
 ) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let cancelled = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
-    if cancelled {
+    StagingTarget.commit_if_any(move s, cancel, .None)?
+}
+
+/// Pre-commit cancellation gate polling up to two cooperative `CancelToken`s before rename.
+pub fn StagingTarget.commit_if_any(
+    move s: StagingTarget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let c1 = if cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    let c2 = if secondary_cancel is .Some(tok) { tok.is_cancelled() } else { false }
+    if c1 || c2 {
         StagingTarget.abort(move s)
         fail .Cancelled
     }
@@ -606,8 +627,19 @@ pub fn read_file_bounded(
     mut out: std.bytes.Bytes,
     cancel: Option<std.tasks.CancelToken>,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    read_file_bounded_any(path, max_bytes, mut out, cancel, .None)?
+}
+
+/// Read a regular file with a `LIMIT + 1` cap while polling up to two `CancelToken`s.
+pub fn read_file_bounded_any(
+    path: str,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     out.clear()
-    check_cancelled(cancel)?
+    check_cancelled_any(cancel, secondary_cancel)?
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         err => fail map_io_error(path, err),
     }
@@ -627,7 +659,7 @@ pub fn read_file_bounded(
     }
     let total: u64 = 0
     loop {
-        check_cancelled(cancel)?
+        check_cancelled_any(cancel, secondary_cancel)?
         if total == max_bytes {
             let probe = std.bytes.Bytes.with_capacity(1u64)
             let p_res = try { std.sys.Fs.read_at(fd, total, 1u64, mut probe)? }

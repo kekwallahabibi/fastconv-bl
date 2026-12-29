@@ -41,6 +41,18 @@ pub fn image_supports_quality(fmt: ImageFormat) -> bool {
     }
 }
 
+/// Requested Netpbm/PAM output subtype.
+/// - `Auto`: pick `P5` (`Gray8`), `P6` (`Rgb8`), or `P7` (`GrayAlpha8`/`Rgba8`).
+/// - `Pbm`/`Pgm`/`Ppm`/`Pam`: require the exact subtype (fail explicitly if pixel format mismatches).
+@derive(Copy, Eq, Hash)
+pub enum PnmSubtype {
+    Auto,
+    Pbm,
+    Pgm,
+    Ppm,
+    Pam,
+}
+
 /// Canonical lowercase file extension for an image format.
 pub fn image_extension(fmt: ImageFormat) -> str {
     match fmt {
@@ -56,6 +68,21 @@ pub fn image_extension(fmt: ImageFormat) -> str {
         .Ico => "ico",
         .Pnm => "pnm",
         .Heic => "heic",
+    }
+}
+
+/// Canonical lowercase output extension honoring an explicit Netpbm subtype.
+pub fn image_output_extension(fmt: ImageFormat, pnm_subtype: PnmSubtype) -> str {
+    if fmt == .Pnm {
+        match pnm_subtype {
+            .Pbm => "pbm",
+            .Pgm => "pgm",
+            .Ppm => "ppm",
+            .Pam => "pam",
+            .Auto => "pnm",
+        }
+    } else {
+        image_extension(fmt)
     }
 }
 
