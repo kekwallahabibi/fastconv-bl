@@ -238,15 +238,30 @@ test "steady-state tokenize_block and adler32 perform zero heap allocations" {
     assert scratch.tokens.len() > 0
 }
 
-test "ZlibStripEncoder.new_bounded enforces cap and inflate max_rem checks distance first" {
-    assert (try { ZlibStripEncoder.new_bounded(.Fast, 1024, 0)? }) is .Err(.OutputTooLarge)
+test "BoundedZlibStripEncoder enforces cap on push and finish and inflate max_rem checks distance first" {
+    assert (try { BoundedZlibStripEncoder.new(.Fast, 0)? }) is .Err(.OutputTooLarge)
     let data = test_xorshift(0x55AA_1234, 16 * 1024)
-    let enc = ZlibStripEncoder.new_bounded(.Fast, 4096, 64)?
+    let enc = BoundedZlibStripEncoder.new(.Fast, 64)?
     let push_res = try {
-        ZlibStripEncoder.push_checked(mut enc, data.view_of())?
-        ZlibStripEncoder.finish_checked(move enc, false)?
+        BoundedZlibStripEncoder.push(mut enc, data.view_of())?
+        BoundedZlibStripEncoder.finish(move enc, false)?
     }
     assert push_res is .Err(.OutputTooLarge)
+
+    // Multi-block Stored overflow must terminate immediately with .OutputTooLarge (never hang).
+    let stored_big = Vec.filled(262145, 0x41u8)
+    let benc_s = BoundedZlibStripEncoder.new(.Stored, 1)?
+    let s_res = try {
+        BoundedZlibStripEncoder.push(mut benc_s, stored_big.view_of())?
+        BoundedZlibStripEncoder.finish(move benc_s, true)?
+    }
+    assert s_res is .Err(.OutputTooLarge)
+
+    // Finalize-only overflow (1-byte buffered Stored block needs 6 bytes, cap is 4).
+    let benc_f = BoundedZlibStripEncoder.new(.Stored, 4)?
+    BoundedZlibStripEncoder.push(mut benc_f, b"x")?
+    let f_res = try { BoundedZlibStripEncoder.finish(move benc_f, true)? }
+    assert f_res is .Err(.OutputTooLarge)
 
     // CodeRabbit trigger: zlib stream with length-3 dist-3 match right after 2 literals.
     // Both expected_len=1 (hits max_rem==0) and expected_len=2 (hits batch) must return .InvalidDistanceTooFar.

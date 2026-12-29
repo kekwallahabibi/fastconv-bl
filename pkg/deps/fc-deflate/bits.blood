@@ -164,14 +164,13 @@ priv fn bw_with_capacity(capacity: u64) -> BitWriter {
     }
 }
 
-/// Construct a bounded BitWriter whose output buffer never grows past `max_bytes`.
-priv fn bw_with_limit(capacity: u64, max_bytes: u64) -> BitWriter fails { Error } {
+/// Construct a bounded BitWriter allocating `max_bytes` once so emission never reallocates.
+priv fn bw_with_limit(max_bytes: u64) -> BitWriter fails { Error } {
     if max_bytes == 0 {
         fail .OutputTooLarge
     }
-    let init_cap = std.num.min(capacity, max_bytes)
     BitWriter {
-        out: std.bytes.Bytes.with_capacity(init_cap),
+        out: std.bytes.Bytes.with_capacity(max_bytes),
         acc: 0,
         nbits: 0,
         max_bytes: .Some(max_bytes),
@@ -179,8 +178,7 @@ priv fn bw_with_limit(capacity: u64, max_bytes: u64) -> BitWriter fails { Error 
     }
 }
 
-/// Ensure `w.out` can accept `need` bytes without exceeding `w.max_bytes`.
-/// When bounded and doubling would exceed the cap, reallocates to an exact capped capacity.
+/// Ensure `w.out` can accept `need` bytes within the preallocated `w.max_bytes` cap.
 priv fn bw_ensure_spare(mut w: BitWriter, need: u64) -> bool {
     let .Some(lim) = w.max_bytes else {
         return true
@@ -193,18 +191,6 @@ priv fn bw_ensure_spare(mut w: BitWriter, need: u64) -> bool {
         w.overflowed = true
         return false
     }
-    let cap = w.out.cap()
-    if cap >= cur && cap - cur >= need {
-        return true
-    }
-    let required = cur + need
-    let dbl = std.u64.saturating_mul(cap, 2)
-    let target = std.num.min(lim, std.num.max(required, dbl))
-    let grown = std.bytes.Bytes.with_capacity(target)
-    if cur > 0 {
-        grown.push_bytes(w.out.view_of())
-    }
-    w.out = grown
     true
 }
 
