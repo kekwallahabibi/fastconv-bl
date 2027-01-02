@@ -257,6 +257,8 @@ priv fn pop_queued(mut r: PacketReader) -> Option<Packet> {
             r.queued_bytes = 0
             r.queued_entries = 0
             r.queue_dead = 0
+        } else {
+            maybe_compact_queue(mut r)
         }
         if packet.consumed {
             continue
@@ -595,15 +597,15 @@ pub fn PacketReader.read_stream_packet(
                         r.queued_bytes = 0
                         r.queued_entries = 0
                         r.queue_dead = 0
+                    } else {
+                        maybe_compact_queue(mut r)
                     }
                 } else {
-                    // Leave a tombstone; rebuild only once tombstones are at
-                    // least half the queued span, so compaction is amortized
-                    // instead of moving every retained packet per read.
+                    // Leave a tombstone; maybe_compact_queue rebuilds only
+                    // once consumed slots (tombstones plus the drained
+                    // prefix) are at least half the queue, amortizing cost.
                     r.queue_dead += 1
-                    if r.queue_dead * 2 >= r.queue.len() - r.queue_head {
-                        compact_queue(mut r)
-                    }
+                    maybe_compact_queue(mut r)
                 }
                 // EOS markers sit in queue order after the link's packets and
                 // ahead of any chained link, so each EOS is reported exactly
@@ -624,9 +626,19 @@ pub fn PacketReader.read_stream_packet(
     }
 }
 
+/// Rebuilds the queue via `compact_queue` once consumed slots — the drained
+/// prefix (`queue_head`) plus tombstones (`queue_dead`) — are at least half
+/// the retained span (and at least 64 slots), so reclamation stays amortized
+/// under mixed `read_packet`/`read_stream_packet` draining.
+priv fn maybe_compact_queue(mut r: PacketReader) {
+    let consumed = r.queue_head + r.queue_dead
+    if consumed >= 64 && consumed * 2 >= r.queue.len() {
+        compact_queue(mut r)
+    }
+}
+
 /// Rebuilds the queue dropping tombstone slots at/after `queue_head` (and
-/// the drained prefix before it). Called only once tombstones reach half
-/// the queued span, so its cost amortizes over the extractions that made it.
+/// the drained prefix before it).
 priv fn compact_queue(mut r: PacketReader) {
     let live = r.queue.len() - r.queue_head - r.queue_dead
     let rebuilt: Vec<Packet> = Vec.with_capacity(live)

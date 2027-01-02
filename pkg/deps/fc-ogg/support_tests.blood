@@ -84,6 +84,7 @@ priv fn expect_read_err(bytes: [u8]) -> Error {
 /// the individual writer tests instead.
 priv fn test_encode_one(data: [u8], serial: u32, end: PacketWriteEndInfo, granule: u64) -> Vec<u8> fails { Error } {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     w.write_packet(data, serial, end, granule)?
     w.into_bytes()
 }

@@ -75,13 +75,18 @@ pub enum Error {
     ContinuationMismatch,
     /// An EOS page (or the end of input) leaves a packet unfinished.
     EndsMidPacket,
-    /// More than `MAX_STREAMS` logical streams are open at once.
+    /// More than `MAX_STREAMS` logical streams are open at once in the
+    /// reader, or more than `MAX_WRITER_STREAMS` distinct serials were
+    /// registered over a writer's lifetime.
     TooManyStreams,
     /// An assembled packet would grow past `MAX_PACKET_BYTES`.
     PacketTooLarge,
     /// Completed packets retained by the reader would grow past
-    /// `MAX_QUEUED_BYTES`.
+    /// `MAX_QUEUED_BYTES` (payload) or `MAX_QUEUED_PACKETS` (entries,
+    /// including empty packets and EOS markers).
     QueueTooLarge,
+    /// A writer was finished while a registered stream had no EOS page.
+    UnfinishedStream,
     /// Framed output retained by a writer would grow past
     /// `MAX_WRITER_OUTPUT_BYTES`.
     OutputTooLarge,
@@ -103,9 +108,10 @@ impl std.Show for Error {
             .SequenceGap => "Ogg page sequence number gap",
             .ContinuationMismatch => "Ogg continuation flag mismatch",
             .EndsMidPacket => "Ogg stream ends in the middle of a packet",
-            .TooManyStreams => "too many concurrent Ogg logical streams",
+            .TooManyStreams => "too many concurrent or registered Ogg logical streams",
             .PacketTooLarge => "Ogg packet exceeds MAX_PACKET_BYTES",
-            .QueueTooLarge => "Ogg queued packets exceed MAX_QUEUED_BYTES",
+            .QueueTooLarge => "Ogg queued packets exceed queue byte/entry limits",
+            .UnfinishedStream => "Ogg writer finished with a stream lacking EOS",
             .OutputTooLarge => "Ogg writer output exceeds MAX_WRITER_OUTPUT_BYTES",
             .StreamEnded => "cannot write to an ended Ogg stream",
             .InterleavedMidPacket => "cannot interleave Ogg streams in the middle of a packet",

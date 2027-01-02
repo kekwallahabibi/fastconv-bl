@@ -122,7 +122,9 @@ test "rejects an oversized assembled packet" {
     // a packet its own reader would refuse.
     let big = test_filled(16 * 1024 * 1024 + 255, 0x5A)
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     assert try { w.write_packet(big.view_of(), 1, .EndStream, 0)? } is .Err(.PacketTooLarge)
     assert w.output_len() == 0
     assert w.pending_segments() == 0
+    w.abort()
 }

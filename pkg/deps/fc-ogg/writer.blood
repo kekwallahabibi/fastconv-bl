@@ -20,9 +20,17 @@ priv struct WriterStream {
 /// Callers take framed bytes out incrementally with `drain_output` (retained
 /// output is capped at `MAX_WRITER_OUTPUT_BYTES`) or finally with
 /// `into_bytes`, and finish a stream with `PacketWriteEndInfo.EndStream`.
-pub struct PacketWriter {
+///
+/// The writer is `linear`: it must be consumed exactly once by `finish`
+/// (strict: every registered stream must have its EOS page),
+/// `into_bytes` (lenient: flushes the open page), or `abort` (discards).
+/// Dropping it unconsumed is a compile error, so a pending page can never
+/// be silently lost.
+pub linear struct PacketWriter {
     priv out: std.bytes.Bytes
     priv streams: std.Map<u32, WriterStream>
+    /// Registered serials whose EOS page has not been emitted yet.
+    priv open_streams: u64
     /// Serial of the page being accumulated.
     priv serial: u32
     priv segments: Vec<u8>
@@ -38,6 +46,7 @@ pub fn PacketWriter.new() -> PacketWriter {
     PacketWriter {
         out: std.bytes.Bytes.new(),
         streams: Map.new(),
+        open_streams: 0,
         serial: 0,
         segments: [],
         body: std.bytes.Bytes.new(),
@@ -99,6 +108,16 @@ pub fn PacketWriter.write_packet(
             if w.streams.len() >= MAX_WRITER_STREAMS {
                 fail .TooManyStreams
             }
+            // Register at acceptance, not at first flush: a serial whose
+            // packet sits in the open page already counts against the cap,
+            // so a serial switch cannot smuggle in an over-cap record.
+            w.streams.insert(stream_serial, WriterStream {
+                serial: stream_serial,
+                next_sequence: 0,
+                bos_written: false,
+                eos_written: false,
+            })
+            w.open_streams += 1
         },
     }
     // Pages belong to one stream; a packet for another serial closes the open
@@ -169,6 +188,7 @@ pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
         return
     }
     let entry = writer_stream_entry(w, w.serial)
+    let was_registered = w.streams.lookup(w.serial).is_some()
     let bos = !entry.bos_written
     let flags: u8 = 0
     if w.continued {
@@ -216,6 +236,12 @@ pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
     updated.next_sequence = next_sequence(sequence)
     updated.eos_written = updated.eos_written || eos
     w.streams.insert(w.serial, updated)
+    if !was_registered && !updated.eos_written {
+        w.open_streams += 1
+    }
+    if was_registered && !entry.eos_written && updated.eos_written {
+        w.open_streams -= 1
+    }
 
     // A page whose last segment is 255 ends inside a packet, so the next page
     // for this stream must carry the continuation flag.
@@ -260,5 +286,31 @@ pub fn PacketWriter.into_bytes(move w: PacketWriter) -> Vec<u8> {
     if !w.segments.is_empty() {
         flush_page(mut w, false)
     }
-    std.bytes.Bytes.into_vec(move w.out)
+    match w {
+        PacketWriter { out, .. } => std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Strict finalization: flushes any open page, then verifies every
+/// registered stream emitted its EOS page. Fails with
+/// `Error.UnfinishedStream` when a stream is still open (the writer is
+/// consumed either way; call `abort` instead when discarding is intended).
+pub fn PacketWriter.finish(move w: PacketWriter) -> Vec<u8> fails { Error } {
+    if !w.segments.is_empty() {
+        flush_page(mut w, false)
+    }
+    if w.open_streams > 0 {
+        PacketWriter.abort(move w)
+        fail .UnfinishedStream
+    }
+    match w {
+        PacketWriter { out, .. } => std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Discards the writer and all framed-but-undrained output.
+pub fn PacketWriter.abort(move w: PacketWriter) {
+    match w {
+        PacketWriter { .. } => (),
+    }
 }

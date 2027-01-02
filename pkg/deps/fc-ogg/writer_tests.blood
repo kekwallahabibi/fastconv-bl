@@ -8,6 +8,7 @@ test "empty packet is one zero segment page" {
 
 test "laces 255 and 510 byte packets with exact wire bytes" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     let p255 = test_filled(255, 0x01)
     let p510 = test_filled(510, 0x02)
     w.write_packet(p255.view_of(), 1, .NormalPacket, 10)?
@@ -54,6 +55,7 @@ test "packet spans pages with continuation and minus one granule" {
 
 test "new page after 255 segments at packet boundary" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     let packet = [7u8]
     let i: u64 = 0
     while (i < 300) {
@@ -72,6 +74,7 @@ test "new page after 255 segments at packet boundary" {
 
 test "bos and eos flags once per stream with per stream sequences" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     let p: u32 = 0
     while (p < 3) {
         w.write_packet([1, 2, 3], 5, .EndPage, p.to_u64())?
@@ -95,13 +98,22 @@ test "bos and eos flags once per stream with per stream sequences" {
 
 test "rejects writes after end of stream" {
     let w = PacketWriter.new()
-    w.write_packet([1], 1, .EndStream, 0)?
+    match try { w.write_packet([1], 1, .EndStream, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
     assert try { w.write_packet([2], 1, .EndPage, 0)? } is .Err(.StreamEnded)
+    let bytes = w.finish()?
+    assert bytes.len() == 29
 }
 
 test "rejects serial switch of a different stream only at page start" {
     // Switching serial at a packet boundary flushes the open page first.
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     w.write_packet([1], 1, .NormalPacket, 0)?
     assert w.pending_body_bytes() == 1
     assert w.pending_segments() == 1
@@ -117,10 +129,12 @@ test "rejects serial switch of a different stream only at page start" {
 
 test "flush_page on empty writer is a no-op and pending stays zero" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     w.flush_page(true)
     assert w.output_len() == 0
     assert w.pending_body_bytes() == 0
     assert w.pending_segments() == 0
+    w.abort()
 }
 
 test "exact 255 byte boundary packet ends with zero lace" {
@@ -134,15 +148,29 @@ test "exact 255 byte boundary packet ends with zero lace" {
 
 test "flush_page eos on an open stream closes the serial" {
     let w = PacketWriter.new()
-    w.write_packet([1], 1, .NormalPacket, 0)?
+    match try { w.write_packet([1], 1, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
     w.flush_page(true)
     assert try { w.write_packet([2], 1, .EndPage, 0)? } is .Err(.StreamEnded)
     assert w.output_len() == 29
+    let bytes = w.finish()?
+    assert bytes.len() == 29
 }
 
 test "flush_page eos after end_page emits a zero segment eos page" {
     let w = PacketWriter.new()
-    w.write_packet([1], 1, .EndPage, 0)?
+    match try { w.write_packet([1], 1, .EndPage, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
     w.flush_page(true)
     // One normal page plus a 27-byte zero-segment EOS page (sequence 1).
     assert w.output_len() == 29 + 27
@@ -163,6 +191,7 @@ test "flush_page eos after end_page emits a zero segment eos page" {
 
 test "drain_output releases framed bytes and writing continues" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     w.write_packet([1], 1, .EndPage, 0)?
     let first = w.drain_output()
     assert first.len() == 29
@@ -178,6 +207,7 @@ test "drain_output releases framed bytes and writing continues" {
 
 test "writer caps distinct serials at MAX_WRITER_STREAMS" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     let failures: u64 = 0
     let serial: u32 = 0
     while (serial <= 1030) {
@@ -188,10 +218,59 @@ test "writer caps distinct serials at MAX_WRITER_STREAMS" {
         serial += 1
     }
     assert failures == 7
+    w.abort()
+}
+
+test "finish rejects a stream without eos and abort consumes" {
+    let w = PacketWriter.new()
+    match try { w.write_packet([1], 1, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
+    assert try { w.finish()? } is .Err(.UnfinishedStream)
+    let w2 = PacketWriter.new()
+    match try { w2.write_packet([1], 1, .EndStream, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w2)
+            fail err
+        },
+    }
+    let bytes = w2.finish()?
+    assert bytes.len() == 29
+    let w3 = PacketWriter.new()
+    match try { w3.write_packet([9], 9, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w3)
+            fail err
+        },
+    }
+    w3.abort()
+}
+
+test "a pending serial counts against the writer stream cap" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let serial: u32 = 0
+    while (serial < 1023) {
+        w.write_packet([1], serial, .EndStream, 0)?
+        serial += 1
+    }
+    // 1023 registered; a NormalPacket for serial A is accepted as the 1024th
+    // even though its page has not flushed yet.
+    w.write_packet([1], 2000, .NormalPacket, 0)?
+    // Serial B would be the 1025th and fails before any flush registers A.
+    assert try { w.write_packet([1], 2001, .NormalPacket, 0)? } is .Err(.TooManyStreams)
+    w.abort()
 }
 
 test "into_bytes flushes an open page instead of discarding it" {
     let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
     w.write_packet([1, 2, 3], 1, .NormalPacket, 5)?
     let bytes = w.into_bytes()
     let packets = expect_read_ok(bytes.view_of())
