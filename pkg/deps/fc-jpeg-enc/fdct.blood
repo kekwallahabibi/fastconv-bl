@@ -148,8 +148,8 @@ priv fn quantize_block_with_recip(
 // 1-D scaled pass (7 multiplies, vs 13 for the previous LLM/Chen-Hao core):
 // odd frequencies come from two cross-plane reflections in the
 // `(d0+d3, d0-d3)` / `(d1+d2, d1-d2)` basis (angles `3pi/16` and `-7pi/16`),
-// whose outputs combine as `F1 ~ r0+r3`, `F3 ~ r0+r1-r2-r3`,
-// `F5 ~ r0-r1+r2-r3`, `F7 ~ r1+r2`; even frequencies `F2`/`F6` share the
+// whose outputs combine as `F1 ~ r0+r3`, `F3 ~ r0+r1+r2-r3`,
+// `F5 ~ r0-r1-r2-r3`, `F7 ~ r1-r2` (note the `r2` sign flip); even frequencies `F2`/`F6` share the
 // single product `(a+b) * 0.707106781` plus one scaled term. Output `k` is
 // `lambda_aan[k] * F_k * 2^even_lshift` with
 // `lambda_aan = [1, 1.272757, 1.847759, 1.799952, 1.414214, 1.799952, 1.847759, 1.272757]`.
@@ -169,7 +169,7 @@ priv fn quantize_block_with_recip(
 //   pass-1 output is `<= 8636` in magnitude (all `<< i32.MAX`).
 // - Pass 2 (inputs `<= 8636`): `s`/`dd` in `+-17,272`, `p`/`a`/`b` in
 //   `+-34,544`; the largest multiply-sum is `o6` at
-//   `<= 34,544*2*5793 + 34,544*19,777 + 4096 = 1,083,530,384 < i32.MAX`.
+//   `<= 34,544*2*5793 + 34,544*19,777 + 4096 = 1,083,407,568 < i32.MAX`.
 //   (Checked `*` by splat constant is kept: stdlib has no `wrapping_mul`
 //   for `i32x8`, and the bounds above leave >= 2x margin.)
 // - Quantize: `|raw| <= 4 * 8192 * lambda_aan[u] * lambda_aan[v] + rounding`

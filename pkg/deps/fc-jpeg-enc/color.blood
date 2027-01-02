@@ -5,8 +5,13 @@ namespace fc.jpeg_enc
 // `fc.yuv.rgb_to_ycbcr_bt601_full_row` uses BT.601 full-range Q15 coefficients
 // (`9798, 19235, 3735`, `-5529, -10855, 16384`, `16384, -13720, -2664`) with
 // `libjpeg`-matched chroma rounding (`128 * 32768 + 16383`) so the prepared path
-// and streaming strip fast path produce bit-identical YCbCr planes (including
+// and streaming strip fast path produce matching YCbCr planes (including
 // neutral grays at 128 and exact `.5` chroma boundaries like `(253, 0, 0)` -> Cr 254).
+// The one intentional exception is 4:2:0 `Average`: the streaming strip path
+// computes `Cb`/`Cr` once per 2x2 quad from exact RGB sums (`fc.yuv` box-pair
+// helper, single `>>17` rounding), while the prepared path rounds per pixel
+// and then box-averages via `subsample_plane`; the two can differ by <= 1 LSB
+// in chroma (see `fc.yuv` docs). All other sampling factors/methods are exact.
 //
 // We deliberately do NOT call `fc.yuv.rgb_to_yuv420` / `rgba_to_yuv420` here:
 // `fc.yuv`'s `fwd420_bt601_full` averages `(r, g, b)` across the 2x2 quad BEFORE
@@ -14,7 +19,8 @@ namespace fc.jpeg_enc
 // pixel to clamped `(y, cb, cr)` FIRST and then box-averages `cb`/`cr`. Calling
 // `fc.yuv.rgb_to_ycbcr_bt601_full_row` followed by `subsample_plane` preserves
 // exact consistency across all 8 sampling factors, both `Nearest` and `Average`
-// methods, `optimized_huffman`, and all odd dimensions.
+// methods, `optimized_huffman`, and all odd dimensions (subject to the <= 1 LSB
+// 4:2:0 streaming exception above).
 
 /// Dispatch interleaved `Rgb`, `Rgba`, or `CmykAsYcck` conversion directly into
 /// `fc.yuv`'s SIMD Q15 BT.601 full-range row kernel (alpha/4th byte ignored,
