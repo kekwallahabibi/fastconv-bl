@@ -54,12 +54,19 @@ test "ogg incremental crc matches one shot at every split" {
     let data = test_concat([79, 103, 103, 83, 0, 2], std.bytes.of_str("see the incremental CRC agree"))
     let whole = checksum(data.view_of())
     let split: u64 = 0
+    let mismatches: u64 = 0
+    let checked: u64 = 0
     while (split <= data.len()) {
         let left = data.view_of()[0..split]
         let right = data.view_of()[split..data.len()]
-        assert crc_update(crc_update(0, left), right) == whole
+        if crc_update(crc_update(0, left), right) != whole {
+            mismatches += 1
+        }
+        checked += 1
         split += 1
     }
+    assert checked == data.len() + 1
+    assert mismatches == 0
 }
 
 test "ogg pending cap counts before growth" {
