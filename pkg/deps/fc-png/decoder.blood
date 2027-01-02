@@ -1460,8 +1460,14 @@ priv fn render_sequential_streaming(
     // trailer/deflate errors keep one-shot `zlib_decompress` precedence
     // (inflate fully precedes rendering there). The stream is capped at
     // `raw_len`, so draining is bounded; a drain error replaces the row
-    // error. The already-allocated strip buffer is the drain sink.
-    if !fc.deflate.zlib_stream_finished(stream) {
+    // error. The already-allocated strip buffer is the drain sink. A stream
+    // that already failed inflate is dead (`zlib_stream_next` contract) and
+    // is never resumed: its deflate error already has final precedence.
+    let stream_dead: bool = match failed {
+        .Some(.Deflate(_)) => true,
+        _ => false,
+    }
+    if !stream_dead && !fc.deflate.zlib_stream_finished(stream) {
         let drain_mut = scratch.strip_buf.view_of_mut()
         let draining = true
         while (draining && !fc.deflate.zlib_stream_finished(stream)) {
