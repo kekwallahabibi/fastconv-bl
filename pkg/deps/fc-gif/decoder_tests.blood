@@ -1,0 +1,488 @@
+namespace fc.gif
+
+// Raw-byte decoder fixtures: interlacing, headers, GCE/Plain Text, malformed streams, limits.
+
+priv fn pack_codes(codes: [(u16, u8)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let acc: u32 = 0
+    let bits: u8 = 0
+    for pair in codes {
+        let code = pair.0
+        let width = pair.1
+        acc = acc | (code.to_u32() << bits.to_u32())
+        bits += width
+        while (bits >= 8u8) {
+            out.push_byte((acc & 0xFFu32).to_u8())
+            acc >>= 8u32
+            bits -= 8u8
+        }
+    }
+    if bits > 0u8 {
+        out.push_byte((acc & 0xFFu32).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, width: u16, height: u16, palette: [u8]) {
+    out.push_str("GIF89a")
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    if palette.len() == 0 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    } else {
+        let entries = palette.len() / 3u64
+        let bits: u8 = 0
+        let v = entries
+        while (v > 2u64) {
+            v >>= 1u64
+            bits += 1u8
+        }
+        out.push_byte(0x80u8 | bits)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_bytes(palette)
+    }
+}
+
+priv fn push_descriptor(
+    mut out: std.bytes.Bytes,
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    packed: u8,
+) {
+    out.push_byte(0x2Cu8)
+    out.push_u16_le(left)
+    out.push_u16_le(top)
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    out.push_byte(packed)
+}
+
+priv fn push_image_data(mut out: std.bytes.Bytes, min_code_size: u8, codes: [(u16, u8)]) {
+    let payload = pack_codes(codes)
+    out.push_byte(min_code_size)
+    let pos: u64 = 0
+    let pv = payload.view_of()
+    while (pos < pv.len()) {
+        let rem = pv.len() - pos
+        let take = if rem < 255u64 { rem } else { 255u64 }
+        out.push_byte(take.to_u8())
+        out.push_bytes(pv[pos..pos + take])
+        pos += take
+    }
+    out.push_byte(0u8)
+}
+
+priv fn gray256_palette() -> Vec<u8> {
+    let pal = std.bytes.Bytes.with_capacity(768u64)
+    let i: u64 = 0
+    while (i < 256u64) {
+        let v = i.to_u8()
+        pal.push_byte(v)
+        pal.push_byte(v)
+        pal.push_byte(v)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move pal)
+}
+
+priv fn bw_palette() -> [u8; 6] {
+    [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+}
+
+priv fn make_simple_gif(width: u16, height: u16, move indices: Vec<u8>) -> Vec<u8> fails { Error } {
+    let bw = bw_palette()
+    let enc = Encoder.new(width, height, bw)?
+    let frame = Frame.from_indexed_pixels(width, height, move indices, .None)
+    match try { enc.write_frame(frame)? } {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+}
+
+test "interlaced_frames_deinterlace_in_pass_order" {
+    let palette = gray256_palette()
+    let buf = std.bytes.Bytes.new()
+    push_header(mut buf, 3u16, 5u16, palette.view_of())
+    push_descriptor(mut buf, 0u16, 0u16, 3u16, 5u16, 0x40u8)
+    // Interlaced row order for height 5: passes (0,8), (4,8), (2,4), (1,2).
+    let codes = Vec.new<(u16, u8)>()
+    codes.push((256u16, 9u8))
+    let rows: [u16; 5] = [0u16, 4u16, 2u16, 1u16, 3u16]
+    for row in rows {
+        let c: u64 = 0
+        while (c < 3u64) {
+            codes.push((row, 9u8))
+            c += 1u64
+        }
+    }
+    codes.push((257u16, 9u8))
+    push_image_data(mut buf, 8u8, codes.view_of())
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(frame) = dec.read_next_frame()? else {
+        assert false
+    }
+    assert frame.width == 3u16
+    assert frame.height == 5u16
+    let row: u64 = 0
+    while (row < 5u64) {
+        let col: u64 = 0
+        while (col < 3u64) {
+            let off = (row * 3u64 + col) * 4u64
+            let expected = row.to_u8()
+            assert frame.buffer[off] == expected
+            assert frame.buffer[off + 1u64] == expected
+            assert frame.buffer[off + 2u64] == expected
+            assert frame.buffer[off + 3u64] == 255u8
+            col += 1u64
+        }
+        row += 1u64
+    }
+
+    let options = DecodeOptions.new()
+    options.set_color_output(.Indexed)
+    let dec_idx = options.read_info(bytes.view_of())?
+    let .Some(indexed) = dec_idx.read_next_frame()? else {
+        assert false
+    }
+    let r2: u64 = 0
+    while (r2 < 5u64) {
+        let c2: u64 = 0
+        while (c2 < 3u64) {
+            assert indexed.buffer[r2 * 3u64 + c2] == r2.to_u8()
+            c2 += 1u64
+        }
+        r2 += 1u64
+    }
+}
+
+test "gif87a_header_is_accepted" {
+    let bytes = make_simple_gif(1u16, 1u16, [1u8].to_vec())?
+    bytes[3] = '8'
+    bytes[4] = '7'
+    bytes[5] = 'a'
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(frame) = dec.read_next_frame()? else {
+        assert false
+    }
+    assert frame.buffer.view_of() == [255u8, 255u8, 255u8, 255u8]
+}
+
+test "garbage_and_truncated_streams_error_cleanly" {
+    let bad = std.bytes.of_str("NOTAGIF")
+    let r_bad = try { DecodeOptions.new().read_info(bad.view_of())? }
+    assert r_bad.err() == .Some(.InvalidHeader)
+
+    let short_hdr = std.bytes.of_str("GIF8")
+    let r_short = try { DecodeOptions.new().read_info(short_hdr.view_of())? }
+    assert r_short.err() == .Some(.Truncated)
+
+    let no_lsd = std.bytes.of_str("GIF89a")
+    let r_no_lsd = try { DecodeOptions.new().read_info(no_lsd.view_of())? }
+    assert r_no_lsd.err() == .Some(.Truncated)
+
+    let bytes = make_simple_gif(2u16, 2u16, [0u8, 1u8, 1u8, 0u8].to_vec())?
+    let bv = bytes.view_of()
+    let failures: u64 = 0
+    let cut: u64 = 0
+    while (cut < bv.len()) {
+        let outcome = try {
+            let dec = DecodeOptions.new().read_info(bv[0..cut])?
+            while (dec.next_frame_info()?.is_some()) {
+            }
+        }
+        if outcome.is_err() {
+            failures += 1u64
+        }
+        cut += 1u64
+    }
+    // Every prefix errors except the 2 clean block-boundary EOFs (after GCT, and before 0x3B).
+    assert failures == bv.len() - 2u64
+
+    let data_cut = bv.len() - 2u64
+    let dec2 = DecodeOptions.new().read_info(bv[0..data_cut])?
+    let r_dec = try { dec2.read_next_frame()? }
+    assert r_dec.err() == .Some(.Truncated)
+}
+
+test "oversized_frame_hits_memory_limit" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 65535u16, 65535u16, bw)
+    push_descriptor(mut buf, 0u16, 0u16, 65535u16, 65535u16, 0u8)
+    buf.push_byte(2u8)
+    buf.push_byte(1u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let res = try { dec.next_frame_info()? }
+    assert res.err() == .Some(.MemoryLimitExceeded)
+}
+
+test "tiny_memory_limit_errors_before_allocating" {
+    assert MemoryLimit.bytes(0u64).is_none()
+    let zero_res = try { MemoryLimit.new(0u64)? }
+    assert zero_res.err() == .Some(.InvalidData("memory limit must be non-zero"))
+
+    let buf1 = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf1, 1u16, 1u16, bw)
+    let b1 = std.bytes.Bytes.into_vec(move buf1)
+    let opts1 = DecodeOptions.new()
+    opts1.set_memory_limit(MemoryLimit.min())
+    let r1 = try { opts1.read_info(b1.view_of())? }
+    assert r1.err() == .Some(.MemoryLimitExceeded)
+
+    // No global color table: local table is the first allocation.
+    let buf2 = std.bytes.Bytes.new()
+    let empty: [u8; 0] = []
+    push_header(mut buf2, 1u16, 1u16, empty)
+    push_descriptor(mut buf2, 0u16, 0u16, 1u16, 1u16, 0x80u8)
+    buf2.push_bytes(bw)
+    let b2 = std.bytes.Bytes.into_vec(move buf2)
+    let opts2 = DecodeOptions.new()
+    opts2.set_memory_limit(MemoryLimit.min())
+    let dec2 = opts2.read_info(b2.view_of())?
+    let r2 = try { dec2.next_frame_info()? }
+    assert r2.err() == .Some(.MemoryLimitExceeded)
+}
+
+test "skip_frame_decoding_counts_frames_without_decoding" {
+    let bw = bw_palette()
+    let enc = Encoder.new(2u16, 2u16, bw)?
+    let write_res = try {
+        enc.set_repeat(.Infinite)?
+        let idx: u8 = 0
+        while (idx < 3u8) {
+            let v = idx % 2u8
+            enc.write_frame(Frame.from_indexed_pixels(2u16, 2u16, [v, v, v, v].to_vec(), .None))?
+            idx += 1u8
+        }
+    }
+    let bytes = match write_res {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+
+    let opts1 = DecodeOptions.new()
+    opts1.skip_frame_decoding(true)
+    let dec1 = opts1.read_info(bytes.view_of())?
+    let count: u64 = 0
+    while (dec1.next_frame_info()?.is_some()) {
+        count += 1u64
+    }
+    assert count == 3u64
+    assert dec1.repeat() == .Infinite
+
+    let opts2 = DecodeOptions.new()
+    opts2.skip_frame_decoding(true)
+    let dec2 = opts2.read_info(bytes.view_of())?
+    assert dec2.next_frame_info()?.is_some()
+    let out = Vec.filled<u8>(16u64, 0u8)
+    let res = try { dec2.read_into_buffer(mut out.items.slice_mut(0u64, 16u64))? }
+    assert res.err() == .Some(.InvalidFrame)
+}
+
+test "index_beyond_palette_errors" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 8u8, [(256u16, 9u8), (5u16, 9u8), (257u16, 9u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let r = try { dec.read_next_frame()? }
+    assert r.err() == .Some(.InvalidPalette)
+
+    let opts_idx = DecodeOptions.new()
+    opts_idx.set_color_output(.Indexed)
+    let dec_idx = opts_idx.read_info(bytes.view_of())?
+    let r_idx = try { dec_idx.read_next_frame()? }
+    assert r_idx.err() == .Some(.InvalidPalette)
+}
+
+test "transparent_index_past_palette_is_allowed" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    // GCE: transparent flag set, transparent index = 5 (past 2-entry palette).
+    buf.push_bytes([0x21u8, 0xF9u8, 0x04u8, 0x01u8, 0u8, 0u8, 5u8, 0u8])
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 8u8, [(256u16, 9u8), (5u16, 9u8), (257u16, 9u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(f) = dec.read_next_frame()? else {
+        assert false
+    }
+    assert f.buffer.view_of() == [0u8, 0u8, 0u8, 0u8]
+
+    let opts_idx = DecodeOptions.new()
+    opts_idx.set_color_output(.Indexed)
+    let dec_idx = opts_idx.read_info(bytes.view_of())?
+    let .Some(fi) = dec_idx.read_next_frame()? else {
+        assert false
+    }
+    assert fi.buffer.view_of() == [5u8]
+}
+
+test "frame_without_any_palette_errors" {
+    let buf = std.bytes.Bytes.new()
+    let empty: [u8; 0] = []
+    push_header(mut buf, 1u16, 1u16, empty)
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 2u8, [(4u16, 3u8), (0u16, 3u8), (5u16, 3u8)])
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let r = try { dec.next_frame_info()? }
+    assert r.err() == .Some(.InvalidPalette)
+}
+
+test "zero_canvas_is_accepted_at_read_info" {
+    let buf = std.bytes.Bytes.new()
+    let empty: [u8; 0] = []
+    push_header(mut buf, 0u16, 0u16, empty)
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.width() == 0u16
+    assert dec.height() == 0u16
+    assert dec.next_frame_info()?.is_none()
+}
+
+test "extra_indices_after_expected_count_error" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 2u8, [(4u16, 3u8), (0u16, 3u8), (1u16, 3u8), (5u16, 3u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let r = try { dec.read_next_frame()? }
+    assert r.err() == .Some(.Lzw(.OutputTooLarge))
+}
+
+test "clean_eof_at_block_boundary_ends_iteration" {
+    let bytes = make_simple_gif(1u16, 1u16, [0u8].to_vec())?
+    let last = bytes.pop()?
+    assert last == 0x3Bu8
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.read_next_frame()?.is_some()
+    assert dec.next_frame_info()?.is_none()
+}
+
+test "min_code_size_one_is_treated_as_two" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 1u8, [(4u16, 3u8), (0u16, 3u8), (5u16, 3u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(frame) = dec.read_next_frame()? else {
+        assert false
+    }
+    assert frame.buffer.view_of() == [0u8, 0u8, 0u8, 255u8]
+}
+
+test "read_into_buffer_rejects_wrong_length_and_preserves_pending" {
+    let bytes = make_simple_gif(2u16, 2u16, [0u8, 1u8, 1u8, 0u8].to_vec())?
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.next_frame_info()?.is_some()
+
+    let short_buf = Vec.filled<u8>(15u64, 0u8)
+    let r_short = try { dec.read_into_buffer(mut short_buf.items.slice_mut(0u64, 15u64))? }
+    assert r_short.err() == .Some(.InvalidFrame)
+
+    let full_buf = Vec.filled<u8>(16u64, 0u8)
+    let short_scratch = Vec.filled<u8>(3u64, 0u8)
+    let r_scratch = try {
+        dec.read_into_buffer_with_scratch(
+            mut full_buf.items.slice_mut(0u64, 16u64),
+            mut short_scratch.items.slice_mut(0u64, 3u64),
+        )?
+    }
+    assert r_scratch.err() == .Some(.InvalidFrame)
+
+    // Pending frame survives both rejected calls.
+    let ok_scratch = Vec.filled<u8>(4u64, 0u8)
+    dec.read_into_buffer_with_scratch(
+        mut full_buf.items.slice_mut(0u64, 16u64),
+        mut ok_scratch.items.slice_mut(0u64, 4u64),
+    )?
+    assert full_buf.view_of()[0..4] == [0u8, 0u8, 0u8, 255u8]
+    assert full_buf.view_of()[4..8] == [255u8, 255u8, 255u8, 255u8]
+}
+
+test "plain_text_extension_resets_pending_gce" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    // GCE sets delay=42, dispose=Previous, transparent=1.
+    buf.push_bytes([0x21u8, 0xF9u8, 0x04u8, 0x0Du8, 42u8, 0u8, 1u8, 0u8])
+    // Plain Text extension (0x01) consumes and resets the GCE.
+    buf.push_bytes([0x21u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8])
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 2u8, [(4u16, 3u8), (0u16, 3u8), (5u16, 3u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(info) = dec.next_frame_info()? else {
+        assert false
+    }
+    assert info.delay == 0u16
+    assert info.dispose == .Any
+    assert info.transparent.is_none()
+}
+
+test "animexts_loop_extension_is_parsed" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    buf.push_bytes([0x21u8, 0xFFu8, 0x0Bu8])
+    buf.push_str("ANIMEXTS1.0")
+    buf.push_bytes([0x03u8, 0x01u8, 0x07u8, 0x00u8, 0x00u8])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.next_frame_info()?.is_none()
+    assert dec.repeat() == .Finite(7u16)
+}
+
+test "bad_gce_size_and_unknown_block_error" {
+    let buf1 = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf1, 1u16, 1u16, bw)
+    buf1.push_bytes([0x21u8, 0xF9u8, 0x03u8, 0u8, 0u8, 0u8, 0u8])
+    let b1 = std.bytes.Bytes.into_vec(move buf1)
+    let dec1 = DecodeOptions.new().read_info(b1.view_of())?
+    let r1 = try { dec1.next_frame_info()? }
+    assert r1.err() == .Some(.InvalidData("graphic control extension block size is not 4"))
+
+    let buf2 = std.bytes.Bytes.new()
+    push_header(mut buf2, 1u16, 1u16, bw)
+    buf2.push_byte(0xAAu8)
+    let b2 = std.bytes.Bytes.into_vec(move buf2)
+    let dec2 = DecodeOptions.new().read_info(b2.view_of())?
+    let r2 = try { dec2.next_frame_info()? }
+    assert r2.err() == .Some(.InvalidData("unknown top-level GIF block"))
+}

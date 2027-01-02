@@ -1,0 +1,146 @@
+namespace fc.gif
+
+// External-oracle fixtures captured offline from `ffmpeg` n9.1.
+//
+// No external tool is invoked at test time; GIF payloads are frozen hex literals.
+
+priv fn hex_nibble(ascii: u8) -> u8 {
+    if ascii >= '0' && ascii <= '9' {
+        ascii - '0'
+    } else if ascii >= 'a' && ascii <= 'f' {
+        ascii - 'a' + 10u8
+    } else {
+        0u8
+    }
+}
+
+priv fn decode_hex(hex: str) -> Vec<u8> {
+    let n = hex.len() / 2u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while (i + 1u64 < hex.len()) {
+        let hi = hex_nibble(hex.byte(i))
+        let lo = hex_nibble(hex.byte(i + 1u64))
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_repeat_ff(mut s: str, count: u64) {
+    let i: u64 = 0
+    while (i < count) {
+        s.push("ff")
+        i += 1u64
+    }
+}
+
+// Frozen 829-byte still 2x2 GIF89a produced by ffmpeg n9.1 (-loop 0, palettegen=max_colors=4).
+priv fn ref_still_2x2_gif() -> Vec<u8> {
+    let s: str = "47494638396102000200f71f000000ff00ff00ff0000ffffff"
+    // Remainder of 256-entry GCT is 0xFF padding (756 bytes).
+    push_repeat_ff(mut s, 756u64)
+    s.push("21ff0b4e45545343415045322e300301000000")
+    s.push("21f904040a001f002c000000000200020000080700050400302020003b")
+    decode_hex(s)
+}
+
+// Frozen 855-byte animated 2x2 2-frame GIF89a produced by ffmpeg n9.1 (-loop 3).
+// Frame 0: solid red; Frame 1: solid blue with transparent index 1.
+priv fn ref_anim_2x2_gif() -> Vec<u8> {
+    let s: str = "47494638396102000200f71f000000ffff0000"
+    // Remainder of 256-entry GCT is repeating [0xff, 0x00, 0x00] (254 entries).
+    let i: u64 = 0
+    while (i < 254u64) {
+        s.push("ff0000")
+        i += 1u64
+    }
+    s.push("21ff0b4e45545343415045322e300301030000")
+    s.push("21f904040a001f002c00000000020002000008060003080c101000")
+    s.push("21f904050a0001002c0000000002000200000806000108041010003b")
+    decode_hex(s)
+}
+
+test "external_still_2x2_oracle" {
+    let bytes = ref_still_2x2_gif()
+    assert bytes.len() == 829u64
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.width() == 2u16
+    assert dec.height() == 2u16
+    let .Some(frame) = dec.read_next_frame()? else { assert false }
+    assert frame.width == 2u16
+    assert frame.height == 2u16
+    assert frame.delay == 10u16
+    assert frame.dispose == .Keep
+    assert frame.transparent.is_none()
+    let expected: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    assert frame.buffer.view_of() == expected
+    assert dec.read_next_frame()?.is_none()
+    assert dec.repeat() == .Infinite
+}
+
+test "external_anim_2x2_oracle" {
+    let bytes = ref_anim_2x2_gif()
+    assert bytes.len() == 855u64
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    assert dec.width() == 2u16
+    assert dec.height() == 2u16
+
+    let .Some(f0) = dec.read_next_frame()? else { assert false }
+    assert f0.delay == 10u16
+    assert f0.dispose == .Keep
+    assert f0.transparent.is_none()
+    let expected_f0: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+    ]
+    assert f0.buffer.view_of() == expected_f0
+
+    let .Some(f1) = dec.read_next_frame()? else { assert false }
+    assert f1.delay == 10u16
+    assert f1.dispose == .Keep
+    assert f1.transparent == .Some(1u8)
+    let expected_f1: [u8; 16] = [
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+    ]
+    assert f1.buffer.view_of() == expected_f1
+
+    assert dec.read_next_frame()?.is_none()
+    assert dec.repeat() == .Finite(3u16)
+}
+
+test "encoder_emits_exact_gif89a_wire_bytes" {
+    let bw: [u8; 6] = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+    let enc = Encoder.new(1u16, 1u16, bw)?
+    let setup = try {
+        enc.set_repeat(.Infinite)?
+        let f = Frame.from_indexed_pixels(1u16, 1u16, [1u8].to_vec(), .None)
+        f.delay = 5u16
+        f.dispose = .Background
+        enc.write_frame(f)?
+    }
+    let bytes = match setup {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+    // Header (6) + LSD (7) + GCT (6) + NETSCAPE2.0 (19) + GCE (8) + Desc (10) +
+    // min_code_size (1) + sub-block len (1) + 2 LZW bytes ([Clear=4, 1, EOI=5] at 3b = 0x4C,0x01) +
+    // block terminator (1) + trailer (1).
+    let expected = decode_hex(
+        "47494638396101000100800000000000ffffff21ff0b4e45545343415045322e30030100000021f90408050000002c00000000010001000002024c01003b"
+    )
+    assert bytes.view_of() == expected.view_of()
+}

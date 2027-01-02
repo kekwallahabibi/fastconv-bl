@@ -1,0 +1,512 @@
+namespace fc.gif
+
+// Encode/decode roundtrips and encoder validation tests for `fc.gif`.
+
+priv fn encode_one(
+    width: u16,
+    height: u16,
+    global_palette: [u8],
+    frame: Frame,
+) -> Vec<u8> fails { Error } {
+    let enc = Encoder.new(width, height, global_palette)?
+    match try { enc.write_frame(frame)? } {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+}
+
+priv fn decode_one(bytes: [u8], color: ColorOutput) -> Frame fails { Error } {
+    let options = DecodeOptions.new()
+    options.set_color_output(color)
+    let dec = options.read_info(bytes)?
+    let .Some(frame) = dec.read_next_frame()? else {
+        fail .InvalidFrame
+    }
+    frame
+}
+
+priv fn scan_repeat(bytes: [u8]) -> Repeat fails { Error } {
+    let dec = DecodeOptions.new().read_info(bytes)?
+    while (dec.next_frame_info()?.is_some()) {
+    }
+    dec.repeat()
+}
+
+priv fn exact_colors16() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let i: u64 = 0
+    while (i < 16u64) {
+        let v = i.to_u8()
+        out.push_byte(v * 17u8)
+        out.push_byte(255u8 - v * 11u8)
+        out.push_byte(v ^ 0x55u8)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "indexed_roundtrip_uses_global_palette" {
+    let palette: [u8; 12] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8]
+    let indices: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 3u8, 2u8, 1u8, 0u8]
+    let frame = Frame.from_indexed_pixels(4u16, 2u16, indices.to_vec(), .None)
+    let bytes = encode_one(4u16, 2u16, palette, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    assert decoded.width == 4u16
+    assert decoded.height == 2u16
+    let i: u64 = 0
+    while (i < 8u64) {
+        let p = i * 4u64
+        let base = indices[i].to_u64() * 3u64
+        assert decoded.buffer[p] == palette[base]
+        assert decoded.buffer[p + 1u64] == palette[base + 1u64]
+        assert decoded.buffer[p + 2u64] == palette[base + 2u64]
+        assert decoded.buffer[p + 3u64] == 255u8
+        i += 1u64
+    }
+    let idx_dec = decode_one(bytes.view_of(), .Indexed)?
+    assert idx_dec.buffer.view_of() == indices
+}
+
+test "palette_roundtrip_uses_local_palette" {
+    let palette: [u8; 9] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8]
+    let indices: [u8; 6] = [2u8, 0u8, 1u8, 2u8, 1u8, 0u8]
+    let empty: [u8; 0] = []
+    let frame = Frame.from_palette_pixels(3u16, 2u16, indices.to_vec(), palette.to_vec(), .None)
+    let bytes = encode_one(3u16, 2u16, empty, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    let i: u64 = 0
+    while (i < 6u64) {
+        let p = i * 4u64
+        let base = indices[i].to_u64() * 3u64
+        assert decoded.buffer[p] == palette[base]
+        assert decoded.buffer[p + 1u64] == palette[base + 1u64]
+        assert decoded.buffer[p + 2u64] == palette[base + 2u64]
+        assert decoded.buffer[p + 3u64] == 255u8
+        i += 1u64
+    }
+}
+
+test "grayscale_alpha_keeps_opaque_black_and_transparency" {
+    let pixels: [u8; 8] = [0u8, 255u8, 0u8, 0u8, 128u8, 255u8, 255u8, 255u8]
+    let frame = Frame.from_grayscale_with_alpha(2u16, 2u16, pixels)
+    assert frame.transparent == .Some(0u8)
+    let empty: [u8; 0] = []
+    let bytes = encode_one(2u16, 2u16, empty, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    assert decoded.buffer.view_of()[0..4] == [0u8, 0u8, 0u8, 255u8]
+    assert decoded.buffer.view_of()[4..8] == [0u8, 0u8, 0u8, 0u8]
+    assert decoded.buffer.view_of()[8..12] == [128u8, 128u8, 128u8, 255u8]
+    assert decoded.buffer.view_of()[12..16] == [255u8, 255u8, 255u8, 255u8]
+}
+
+test "rgb_exact_roundtrip_at_all_speeds" {
+    let source = exact_colors16()
+    let sv = source.view_of()
+    let empty: [u8; 0] = []
+    let speeds: [i32; 3] = [1i32, 10i32, 30i32]
+    for speed in speeds {
+        let frame = Frame.from_rgb_speed(4u16, 4u16, sv, speed)
+        let bytes = encode_one(4u16, 4u16, empty, frame)?
+        let decoded = decode_one(bytes.view_of(), .RGBA)?
+        let i: u64 = 0
+        while (i < 16u64) {
+            assert decoded.buffer[i * 4u64] == sv[i * 3u64]
+            assert decoded.buffer[i * 4u64 + 1u64] == sv[i * 3u64 + 1u64]
+            assert decoded.buffer[i * 4u64 + 2u64] == sv[i * 3u64 + 2u64]
+            assert decoded.buffer[i * 4u64 + 3u64] == 255u8
+            i += 1u64
+        }
+    }
+}
+
+test "rgba_exact_roundtrip_at_all_speeds" {
+    let colors = exact_colors16()
+    let cv = colors.view_of()
+    let source = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0
+    while (i < 16u64) {
+        source.push_byte(cv[i * 3u64])
+        source.push_byte(cv[i * 3u64 + 1u64])
+        source.push_byte(cv[i * 3u64 + 2u64])
+        source.push_byte(if i % 4u64 == 0u64 { 0u8 } else { 255u8 })
+        i += 1u64
+    }
+    let sv = source.view_of()
+    let empty: [u8; 0] = []
+    let speeds: [i32; 3] = [1i32, 10i32, 30i32]
+    for speed in speeds {
+        let frame = Frame.from_rgba_speed(4u16, 4u16, sv, speed)
+        let bytes = encode_one(4u16, 4u16, empty, frame)?
+        let decoded = decode_one(bytes.view_of(), .RGBA)?
+        let p: u64 = 0
+        while (p < 16u64) {
+            let off = p * 4u64
+            if p % 4u64 == 0u64 {
+                assert decoded.buffer[off] == 0u8
+                assert decoded.buffer[off + 1u64] == 0u8
+                assert decoded.buffer[off + 2u64] == 0u8
+                assert decoded.buffer[off + 3u64] == 0u8
+            } else {
+                assert decoded.buffer[off] == cv[p * 3u64]
+                assert decoded.buffer[off + 1u64] == cv[p * 3u64 + 1u64]
+                assert decoded.buffer[off + 2u64] == cv[p * 3u64 + 2u64]
+                assert decoded.buffer[off + 3u64] == 255u8
+            }
+            p += 1u64
+        }
+    }
+}
+
+test "sparse_opaque_pixel_survives_stride_sampling" {
+    let pixels: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 200u8, 100u8, 50u8, 255u8]
+    let frame = Frame.from_rgba_speed(2u16, 1u16, pixels, 30i32)
+    let .Some(pal) = frame.palette else {
+        assert false
+    }
+    assert pal.len() >= 6u64
+    let empty: [u8; 0] = []
+    let bytes = encode_one(2u16, 1u16, empty, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    assert decoded.buffer.view_of()[0..4] == [0u8, 0u8, 0u8, 0u8]
+    assert decoded.buffer.view_of()[4..8] == [200u8, 100u8, 50u8, 255u8]
+}
+
+test "many_colors_quantize_and_decode" {
+    let source = std.bytes.Bytes.with_capacity(32u64 * 32u64 * 3u64)
+    let y: u64 = 0
+    while (y < 32u64) {
+        let x: u64 = 0
+        while (x < 32u64) {
+            source.push_byte((x * 8u64).to_u8())
+            source.push_byte((y * 8u64).to_u8())
+            source.push_byte(((x + y) * 4u64).to_u8())
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let sv = source.view_of()
+    let frame = Frame.from_rgb_speed(32u16, 32u16, sv, 10i32)
+    let .Some(pal) = frame.palette else {
+        assert false
+    }
+    assert pal.len() <= 256u64 * 3u64
+    let empty: [u8; 0] = []
+    let bytes = encode_one(32u16, 32u16, empty, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    assert decoded.width == 32u16
+    assert decoded.height == 32u16
+    assert decoded.buffer.len() == 32u64 * 32u64 * 4u64
+    let total_err: u64 = 0
+    let p: u64 = 0
+    while (p < 1024u64) {
+        let c: u64 = 0
+        while (c < 3u64) {
+            let a = decoded.buffer[p * 4u64 + c]
+            let b = sv[p * 3u64 + c]
+            let d = if a >= b { a - b } else { b - a }
+            total_err += d.to_u64()
+            c += 1u64
+        }
+        p += 1u64
+    }
+    assert total_err < sv.len() * 24u64
+}
+
+test "multi_frame_animated_roundtrip" {
+    let gpal: [u8; 12] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8]
+    let enc = Encoder.new(4u16, 4u16, gpal)?
+    let write_res = try {
+        enc.set_repeat(.Finite(5u16))?
+
+        let f0 = Frame.from_indexed_pixels(4u16, 4u16, Vec.filled<u8>(16u64, 0u8), .None)
+        f0.delay = 12u16
+        f0.dispose = .Keep
+        enc.write_frame(f0)?
+
+        let f1 = Frame.from_indexed_pixels(2u16, 2u16, [1u8, 2u8, 2u8, 3u8].to_vec(), .Some(3u8))
+        f1.left = 1u16
+        f1.top = 1u16
+        f1.delay = 25u16
+        f1.dispose = .Background
+        enc.write_frame(f1)?
+
+        let lpal: [u8; 6] = [10u8, 20u8, 30u8, 200u8, 100u8, 50u8]
+        let f2 = Frame.from_palette_pixels(2u16, 1u16, [0u8, 1u8].to_vec(), lpal.to_vec(), .None)
+        f2.left = 2u16
+        f2.top = 3u16
+        f2.delay = 8u16
+        f2.dispose = .Previous
+        enc.write_frame(f2)?
+    }
+    let bytes = match write_res {
+        .Ok(()) => Encoder.finish(move enc)?,
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(d0) = dec.read_next_frame()? else { assert false }
+    assert d0.delay == 12u16
+    assert d0.dispose == .Keep
+    assert d0.transparent.is_none()
+    assert d0.buffer.view_of()[0..4] == [255u8, 0u8, 0u8, 255u8]
+
+    let .Some(d1) = dec.read_next_frame()? else { assert false }
+    assert d1.left == 1u16
+    assert d1.top == 1u16
+    assert d1.width == 2u16
+    assert d1.height == 2u16
+    assert d1.delay == 25u16
+    assert d1.dispose == .Background
+    assert d1.transparent == .Some(3u8)
+    assert d1.buffer.view_of()[0..4] == [0u8, 255u8, 0u8, 255u8]
+    assert d1.buffer.view_of()[12..16] == [0u8, 0u8, 0u8, 0u8]
+
+    let .Some(d2) = dec.read_next_frame()? else { assert false }
+    assert d2.left == 2u16
+    assert d2.top == 3u16
+    assert d2.delay == 8u16
+    assert d2.dispose == .Previous
+    assert d2.buffer.view_of()[0..4] == [10u8, 20u8, 30u8, 255u8]
+    assert d2.buffer.view_of()[4..8] == [200u8, 100u8, 50u8, 255u8]
+
+    assert dec.read_next_frame()?.is_none()
+    assert dec.repeat() == .Finite(5u16)
+}
+
+test "repeat_extension_roundtrips" {
+    let bw: [u8; 6] = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+    let repeats: [Repeat; 3] = [.Finite(0u16), .Finite(3u16), .Infinite]
+    for r in repeats {
+        let enc = Encoder.new(1u16, 1u16, bw)?
+        let wr = try {
+            enc.set_repeat(r)?
+            enc.write_frame(Frame.from_indexed_pixels(1u16, 1u16, [0u8].to_vec(), .None))?
+        }
+        let bytes = match wr {
+            .Ok(()) => Encoder.finish(move enc)?,
+            .Err(err) => {
+                Encoder.abort(move enc)
+                fail err
+            },
+        }
+        assert scan_repeat(bytes.view_of())? == r
+    }
+    let plain = encode_one(1u16, 1u16, bw, Frame.from_indexed_pixels(1u16, 1u16, [0u8].to_vec(), .None))?
+    assert scan_repeat(plain.view_of())? == .Finite(0u16)
+    // Finite(0) omits the 19-byte NETSCAPE2.0 extension, matching plain encoding byte-for-byte.
+    let enc0 = Encoder.new(1u16, 1u16, bw)?
+    let wr0 = try {
+        enc0.set_repeat(.Finite(0u16))?
+        enc0.write_frame(Frame.from_indexed_pixels(1u16, 1u16, [0u8].to_vec(), .None))?
+    }
+    let bytes0 = match wr0 {
+        .Ok(()) => Encoder.finish(move enc0)?,
+        .Err(err) => {
+            Encoder.abort(move enc0)
+            fail err
+        },
+    }
+    assert bytes0.view_of() == plain.view_of()
+}
+
+test "large_frame_spans_multiple_subblocks" {
+    // 64x64 pseudo-random pattern with 256-entry palette ensures >255 bytes of LZW output.
+    let pal = std.bytes.Bytes.with_capacity(768u64)
+    let p: u64 = 0
+    while (p < 256u64) {
+        pal.push_byte(p.to_u8())
+        pal.push_byte(((p * 3u64) & 0xFFu64).to_u8())
+        pal.push_byte(((p * 7u64) & 0xFFu64).to_u8())
+        p += 1u64
+    }
+    let idx = std.bytes.Bytes.with_capacity(4096u64)
+    let state: u32 = 0x12345678u32
+    let i: u64 = 0
+    while (i < 4096u64) {
+        state = (state ^ (state << 13u32))
+        state = (state ^ (state >> 17u32))
+        state = (state ^ (state << 5u32))
+        idx.push_byte((state & 0xFFu32).to_u8())
+        i += 1u64
+    }
+    let expected = std.bytes.Bytes.into_vec(move idx)
+    let bytes = encode_one(
+        64u16,
+        64u16,
+        pal.view_of(),
+        Frame.from_indexed_pixels(64u16, 64u16, expected.clone(), .None),
+    )?
+    // Must exceed header + palette + 1 full 255-byte sub-block.
+    assert bytes.len() > 13u64 + 768u64 + 260u64
+    let decoded = decode_one(bytes.view_of(), .Indexed)?
+    assert decoded.buffer.view_of() == expected.view_of()
+}
+
+test "read_into_buffer_matches_read_next_frame" {
+    let pal = exact_colors16()
+    let indices: [u8; 12] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 1u8, 2u8]
+    let empty: [u8; 0] = []
+    let bytes = encode_one(
+        4u16,
+        3u16,
+        empty,
+        Frame.from_palette_pixels(4u16, 3u16, indices.to_vec(), move pal, .None),
+    )?
+    let whole = decode_one(bytes.view_of(), .RGBA)?
+    let dec = DecodeOptions.new().read_info(bytes.view_of())?
+    let .Some(info) = dec.next_frame_info()? else { assert false }
+    let need = info.width.to_u64() * info.height.to_u64() * 4u64
+    let buf = Vec.filled<u8>(need, 0u8)
+    dec.read_into_buffer(mut buf.items.slice_mut(0u64, need))?
+    assert whole.buffer.view_of() == buf.view_of()
+}
+
+test "indexed_constructors_normalize_buffer_length" {
+    let short_f = Frame.from_indexed_pixels(2u16, 2u16, [1u8, 2u8].to_vec(), .None)
+    assert short_f.buffer.view_of() == [1u8, 2u8, 0u8, 0u8]
+    let long_f = Frame.from_palette_pixels(
+        2u16,
+        2u16,
+        [1u8, 2u8, 3u8, 4u8, 5u8, 6u8].to_vec(),
+        [0u8, 0u8, 0u8].to_vec(),
+        .None,
+    )
+    assert long_f.buffer.view_of() == [1u8, 2u8, 3u8, 4u8]
+}
+
+test "rgba_speed_length_mismatch_does_not_trap" {
+    let lengths: [u64; 5] = [0u64, 3u64, 7u64, 64u64, 100u64]
+    for len in lengths {
+        let pixels = Vec.filled<u8>(len, 128u8)
+        let frame = Frame.from_rgba_speed(4u16, 4u16, pixels.view_of(), 10i32)
+        assert frame.buffer.len() == 16u64
+        assert frame.palette.is_some()
+    }
+}
+
+test "encoder_rejects_invalid_frames_and_palettes" {
+    let empty: [u8; 0] = []
+    match try { Encoder.new(0u16, 4u16, empty)? } {
+        .Ok(e) => {
+            Encoder.abort(move e)
+            assert false
+        },
+        .Err(err) => assert err == .InvalidFrame,
+    }
+
+    let bad_pal: [u8; 2] = [0u8, 0u8]
+    match try { Encoder.new(4u16, 4u16, bad_pal)? } {
+        .Ok(e) => {
+            Encoder.abort(move e)
+            assert false
+        },
+        .Err(err) => assert err == .InvalidPalette,
+    }
+
+    let oversized = Vec.filled<u8>(257u64 * 3u64, 0u8)
+    match try { Encoder.new(4u16, 4u16, oversized.view_of())? } {
+        .Ok(e) => {
+            Encoder.abort(move e)
+            assert false
+        },
+        .Err(err) => assert err == .InvalidPalette,
+    }
+
+    let bw: [u8; 6] = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+    let enc = Encoder.new(4u16, 4u16, bw)?
+    let mismatched = Frame.empty()
+    mismatched.width = 2u16
+    mismatched.height = 2u16
+    mismatched.buffer = [0u8, 0u8, 0u8].to_vec()
+    let r_mis = try { enc.write_frame(mismatched)? }
+    assert r_mis.err() == .Some(.InvalidFrame)
+
+    let outside = Frame.from_indexed_pixels(2u16, 2u16, [0u8, 0u8, 0u8, 0u8].to_vec(), .None)
+    outside.left = 3u16
+    let r_out = try { enc.write_frame(outside)? }
+    assert r_out.err() == .Some(.InvalidFrame)
+
+    let bad_idx = Frame.from_indexed_pixels(2u16, 2u16, [0u8, 1u8, 2u8, 0u8].to_vec(), .None)
+    let r_idx = try { enc.write_frame(bad_idx)? }
+    assert r_idx.err() == .Some(.InvalidPalette)
+
+    match try { enc.write_frame(Frame.from_indexed_pixels(2u16, 2u16, [0u8, 1u8, 1u8, 0u8].to_vec(), .None))? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            Encoder.abort(move enc)
+            fail err
+        },
+    }
+    let r_rep = try { enc.set_repeat(.Infinite)? }
+    assert r_rep.err() == .Some(.InvalidFrame)
+    Encoder.abort(move enc)
+
+    let enc_nopal = Encoder.new(4u16, 4u16, empty)?
+    let r_nopal = try { enc_nopal.write_frame(Frame.from_indexed_pixels(1u16, 1u16, [0u8].to_vec(), .None))? }
+    assert r_nopal.err() == .Some(.InvalidPalette)
+    Encoder.abort(move enc_nopal)
+}
+
+test "encoder_output_cap_poisons_and_blocks_trailer" {
+    let bw: [u8; 6] = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+    match try { Encoder.with_max_output_bytes(2u16, 2u16, bw, 10u64)? } {
+        .Ok(e) => {
+            Encoder.abort(move e)
+            assert false
+        },
+        .Err(err) => assert err == .MemoryLimitExceeded,
+    }
+
+    let enc = Encoder.with_max_output_bytes(2u16, 2u16, bw, 25u64)?
+    assert !enc.is_poisoned()
+    let r_w = try {
+        enc.write_frame(Frame.from_indexed_pixels(2u16, 2u16, [0u8, 1u8, 1u8, 0u8].to_vec(), .None))?
+    }
+    assert r_w.err() == .Some(.MemoryLimitExceeded)
+    assert enc.is_poisoned()
+    let r_fin = try { Encoder.finish(move enc)? }
+    assert r_fin.err() == .Some(.MemoryLimitExceeded)
+}
+
+test "exact_256_colors_plus_transparency_quantizes" {
+    // 256 distinct opaque colors plus 1 transparent pixel requires 257 entries,
+    // which must fall back to median-cut with target = 255 opaque entries.
+    let src = std.bytes.Bytes.with_capacity(257u64 * 4u64)
+    let i: u64 = 0
+    while (i < 256u64) {
+        src.push_byte(i.to_u8())
+        src.push_byte(((i * 7u64) & 0xFFu64).to_u8())
+        src.push_byte(((i * 13u64) & 0xFFu64).to_u8())
+        src.push_byte(255u8)
+        i += 1u64
+    }
+    src.push_byte(0u8)
+    src.push_byte(0u8)
+    src.push_byte(0u8)
+    src.push_byte(0u8)
+    let frame = Frame.from_rgba_speed(257u16, 1u16, src.view_of(), 10i32)
+    assert frame.transparent == .Some(0u8)
+    let .Some(pal) = frame.palette else { assert false }
+    assert pal.len() <= 256u64 * 3u64
+    let empty: [u8; 0] = []
+    let bytes = encode_one(257u16, 1u16, empty, frame)?
+    let decoded = decode_one(bytes.view_of(), .RGBA)?
+    assert decoded.buffer.view_of()[256u64 * 4u64..257u64 * 4u64] == [0u8, 0u8, 0u8, 0u8]
+}
+
+test "error_describe_and_show_preserve_messages" {
+    assert describe(.InvalidHeader) == "not a GIF87a or GIF89a stream"
+    assert describe(.Truncated) == "truncated GIF stream"
+    assert describe(.MemoryLimitExceeded) == "GIF data exceeds the configured memory limit"
+    assert describe(.InvalidPalette) == "invalid or missing GIF color table"
+    assert describe(.InvalidFrame) == "invalid GIF frame descriptor"
+    assert describe(.InvalidCode) == "invalid GIF LZW code stream"
+    assert describe(.InvalidData("bad")) == "invalid GIF data: bad"
+    assert describe(.Io("boom")) == "I/O error: boom"
+    assert describe(.Lzw(.Truncated)) == "LZW error: truncated LZW stream"
+}

@@ -1,0 +1,234 @@
+namespace fc.gif
+
+// Pure-Blood GIF87a/GIF89a codec built on the `fc.lzw` foundation.
+//
+// Implements block parsing, streaming frame iteration, deinterlacing, one-bit
+// transparency, disposal metadata, NETSCAPE2.0/ANIMEXTS1.0 loop extensions,
+// median-cut palette quantization, and linear streaming GIF89a encoding.
+// LZW compression and decompression delegate directly to `fc.lzw` with
+// `Flavor.Gif`.
+
+/// Default decoder memory budget: 512 MiB.
+pub const DEFAULT_MEMORY_LIMIT: u64 = 512 * 1024 * 1024
+
+/// Maximum number of entries in a GIF global or local color table.
+pub const MAX_PALETTE_ENTRIES: u64 = 256
+
+/// Signed index ceiling (`std.i64.MAX`) for overflow-safe byte-size math.
+priv const MAX_SIGNED_LEN: u64 = 9223372036854775807
+
+/// Errors produced while parsing, decoding, or encoding GIF streams.
+@derive(Eq)
+pub enum Error {
+    /// The stream does not start with a `GIF87a` or `GIF89a` signature.
+    InvalidHeader,
+    /// The stream ended in the middle of a header, descriptor, or block.
+    Truncated,
+    /// A palette, frame, or output buffer would exceed the configured `MemoryLimit`.
+    MemoryLimitExceeded,
+    /// A color table is missing, malformed, or too small for the indices.
+    InvalidPalette,
+    /// A frame descriptor, buffer length, or encoder state transition is invalid.
+    InvalidFrame,
+    /// The LZW code stream or `min_code_size` is malformed.
+    InvalidCode,
+    /// Structured data that does not fit a more specific variant.
+    InvalidData(str),
+    /// The `fc.lzw` codec reported a failure.
+    Lzw(fc.lzw.Error),
+    /// Underlying byte source or sink failure carrying the root cause message.
+    Io(str),
+}
+
+/// Format an `Error` as a human-readable message preserving any underlying cause.
+pub fn describe(err: Error) -> str {
+    match err {
+        .InvalidHeader => "not a GIF87a or GIF89a stream",
+        .Truncated => "truncated GIF stream",
+        .MemoryLimitExceeded => "GIF data exceeds the configured memory limit",
+        .InvalidPalette => "invalid or missing GIF color table",
+        .InvalidFrame => "invalid GIF frame descriptor",
+        .InvalidCode => "invalid GIF LZW code stream",
+        .InvalidData(reason) => "invalid GIF data: $reason",
+        .Lzw(lzw_err) => {
+            let msg = fc.lzw.describe(lzw_err)
+            "LZW error: $msg"
+        },
+        .Io(msg) => "I/O error: $msg",
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(describe(x))
+    }
+}
+
+/// Loop count from a `NETSCAPE2.0` or `ANIMEXTS1.0` application extension.
+@derive(Copy, Eq, Show)
+pub enum Repeat {
+    /// Loop forever (wire count 0).
+    Infinite,
+    /// Replay `n` times after the first play (wire count `n`).
+    Finite(u16),
+}
+
+/// Default repeat mode: play once (`Repeat.Finite(0)`).
+pub fn Repeat.default() -> Repeat {
+    .Finite(0u16)
+}
+
+/// How the canvas is treated before the next frame is drawn.
+@derive(Copy, Eq, Show)
+pub enum DisposalMethod {
+    /// No disposal specified (code 0).
+    Any,
+    /// Keep the frame on the canvas (code 1).
+    Keep,
+    /// Clear the frame rectangle to the background (code 2).
+    Background,
+    /// Restore the canvas to its state before the frame (code 3).
+    Previous,
+}
+
+/// Decode the disposal field from a graphic control extension packed byte.
+pub fn DisposalMethod.from_packed(packed: u8) -> DisposalMethod {
+    match (packed >> 2) & 0x07u8 {
+        1u8 => .Keep,
+        2u8 => .Background,
+        3u8 => .Previous,
+        _ => .Any,
+    }
+}
+
+/// Return the GIF89a packed 3-bit code for `dispose`.
+pub fn DisposalMethod.code(dispose: DisposalMethod) -> u8 {
+    match dispose {
+        .Any => 0u8,
+        .Keep => 1u8,
+        .Background => 2u8,
+        .Previous => 3u8,
+    }
+}
+
+/// Color space produced by `Decoder.read_into_buffer` and `Decoder.read_next_frame`.
+@derive(Copy, Eq, Show)
+pub enum ColorOutput {
+    /// Expanded RGBA8 pixels (transparent pixels are `[0, 0, 0, 0]`).
+    RGBA,
+    /// Raw palette indices, one byte per pixel.
+    Indexed,
+}
+
+/// Strictly positive upper bound on decoder memory in bytes.
+@derive(Copy, Eq)
+pub struct MemoryLimit {
+    priv bytes: u64
+}
+
+/// Default memory limit (`DEFAULT_MEMORY_LIMIT`, 512 MiB).
+pub fn MemoryLimit.default() -> MemoryLimit {
+    MemoryLimit { bytes: DEFAULT_MEMORY_LIMIT }
+}
+
+/// Smallest representable non-zero memory limit (1 byte).
+pub fn MemoryLimit.min() -> MemoryLimit {
+    MemoryLimit { bytes: 1u64 }
+}
+
+/// Construct a `MemoryLimit` if `bytes > 0`; returns `.None` for zero.
+pub fn MemoryLimit.bytes(bytes: u64) -> Option<MemoryLimit> {
+    if bytes == 0 {
+        .None
+    } else {
+        .Some(MemoryLimit { bytes })
+    }
+}
+
+/// Construct a `MemoryLimit`, failing `.InvalidData` when `bytes == 0`.
+pub fn MemoryLimit.new(bytes: u64) -> MemoryLimit fails { Error } {
+    if bytes == 0 {
+        fail .InvalidData("memory limit must be non-zero")
+    }
+    MemoryLimit { bytes }
+}
+
+/// Return the configured byte limit.
+pub fn MemoryLimit.get(limit: MemoryLimit) -> u64 {
+    limit.bytes
+}
+
+/// Checked addition bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_SIGNED_LEN || b > MAX_SIGNED_LEN - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked multiplication bounded by `MAX_SIGNED_LEN` (`std.i64.MAX`).
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > MAX_SIGNED_LEN / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Fail `.MemoryLimitExceeded` when `bytes` exceeds `limit`.
+priv fn check_memory_limit(limit: u64, bytes: u64) -> () fails { Error } {
+    if bytes > limit {
+        fail .MemoryLimitExceeded
+    }
+}
+
+/// Fail `.MemoryLimitExceeded` when `current + added` would exceed `max_bytes`.
+priv fn check_output_cap(max_bytes: Option<u64>, current: u64, added: u64) -> () fails { Error } {
+    match max_bytes {
+        .Some(limit) => {
+            if current > limit || added > limit - current {
+                fail .MemoryLimitExceeded
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Append a single byte to `out`, enforcing `max_bytes` before mutating.
+priv fn push_byte_checked(mut out: std.bytes.Bytes, b: u8, max_bytes: Option<u64>) -> () fails { Error } {
+    check_output_cap(max_bytes, out.len(), 1u64)?
+    out.push_byte(b)
+}
+
+/// Append a byte slice to `out`, enforcing `max_bytes` before mutating.
+priv fn push_bytes_checked(mut out: std.bytes.Bytes, data: [u8], max_bytes: Option<u64>) -> () fails { Error } {
+    check_output_cap(max_bytes, out.len(), data.len())?
+    out.push_bytes(data)
+}
+
+/// Read a little-endian `u16` from `data[offset..offset + 2]`, or fail `.Truncated`.
+priv fn read_u16_le(data: [u8], offset: u64) -> u16 fails { Error } {
+    if offset > data.len() || data.len() - offset < 2 {
+        fail .Truncated
+    }
+    std.bytes.load_u16_le(data, offset)
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
