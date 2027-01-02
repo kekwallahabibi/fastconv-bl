@@ -1767,7 +1767,7 @@ test "standard_tables const codes match build_table reference" {
     }
 }
 
-test "large output over 2MiB encodes with geometric BitWriter growth" {
+test "large output over 2MiB encodes with stepped BitWriter growth" {
     // 1024x1024 incompressible noise forces a > 2 MiB scan at q100.
     let noise = Vec.with_capacity<u8>(1024 * 1024 * 3)
     let nstate: u64 = 0x243F6A8885A308D3

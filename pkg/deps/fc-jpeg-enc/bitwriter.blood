@@ -10,6 +10,7 @@ namespace fc.jpeg_enc
 
 priv const STAGE_CAP: u64 = 4096
 priv const GROWTH_STEP_THRESHOLD: u64 = 1024 * 1024
+priv const GROWTH_STEP_LARGE: u64 = 1024 * 1024
 
 /// Destination mode for `BitWriter`.
 @derive(Copy, Eq)
@@ -81,14 +82,21 @@ priv fn bw_latch(mut bw: BitWriter, err: Error) {
     }
 }
 
-/// Geometric (doubling) growth capped by `max_allowed` at every scale, so
-/// multi-MiB outputs need O(log N) reallocations instead of O(N) 1 MiB steps.
+/// Bounded-step growth per R-MEM-02 (doubling `< 1 MiB`, fixed 1 MiB steps
+/// above) capped by `max_allowed` at every scale, so transient coexistence
+/// capacity stays within the caller's memory budget.
 priv fn compute_grown_cap(current: u64, need: u64, max_allowed: u64) -> u64 {
     let base: u64 = if current < 256 { 256 } else { current }
     let next = base
     while (next < need) {
-        let doubled = if next > MAX_SIGNED_LEN / 2 { MAX_SIGNED_LEN } else { next * 2 }
-        next = max_u64(doubled, need)
+        let grown = if next < GROWTH_STEP_THRESHOLD {
+            if next > MAX_SIGNED_LEN / 2 { MAX_SIGNED_LEN } else { next * 2 }
+        } else if next > MAX_SIGNED_LEN - GROWTH_STEP_LARGE {
+            MAX_SIGNED_LEN
+        } else {
+            next + GROWTH_STEP_LARGE
+        }
+        next = max_u64(grown, need)
         if next > max_allowed {
             next = max_allowed
             break
