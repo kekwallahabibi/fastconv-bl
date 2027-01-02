@@ -305,7 +305,8 @@ pub enum BatchOutcome {
     Failed { err: Error },
 }
 
-/// Summary of a completed batch execution with truthful executed worker count.
+/// Summary of a completed batch execution with the spawned outer worker count
+/// (`effective_workers`); inner strip fan-out is bounded by the same budget.
 pub struct BatchSummary {
     pub outcomes: Vec<BatchOutcome>
     pub succeeded: u64
@@ -402,7 +403,7 @@ pub fn execute_batch(
 /// (JPEG strip cap 4), where `authorized_w = min(Tasks.width(),
 /// budget.max_workers())`, so total concurrent tasks never exceed the caller's
 /// worker budget (`R-MEM-06`; `--threads` bounds nested fan-out too) and
-/// `BatchSummary.effective_workers` reports that total. Inner strips still
+/// `BatchSummary.effective_workers` reports the spawned outer workers. Inner strips still
 /// reserve against the outer per-worker `PeakBudget`, so there is no memory
 /// oversubscription. Image jobs require each target's parent directory to
 /// already exist (batch staging does not create parents per job; the CLI
@@ -612,6 +613,6 @@ pub fn execute_batch_with_policy(
         succeeded: succeeded,
         failed: failed,
         cancelled: cancelled,
-        effective_workers: (eff_w.to_u64() * inner_w).to_u32(),
+        effective_workers: eff_w,
     }
 }

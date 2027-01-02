@@ -935,27 +935,37 @@ pub fn encode_jpeg_into_with_options(
     // Encoder strip workspace (mirrors `fc.jpeg_enc.strip_workspace_bytes`:
     // Luma needs only the standard Huffman tables; RGB/RGBA need `24 * width`
     // of strip rows at most, plus the same tables). The tables allowance is
-    // 16 KiB: above the 5532-byte minimum, covering the encoder's actual
-    // `fixed_working` (inline tables plus retained symbol capacities).
+    // 8 KiB: above the 5532-byte minimum, covering the encoder's actual
+    // `fixed_working` (inline tables plus retained symbol capacities) while
+    // still fitting tiny tight-budget encodes (e.g. 1x1 Gray8 in ~12 KiB).
     // The dst bound is capped so reserving it always leaves at least this
     // workspace resident in `enc_mem = pb.remaining()`; flooring or
     // retry-growing past the cap would starve the encoder and spuriously fail
     // tight budgets that the old owned-Vec path admitted whenever
     // ws + actual_output fit.
     let ws_exact: u64 = if color == .Luma {
-        16384u64
+        8192u64
     } else if is_420 {
         let cw = (w64 + 1u64) / 2u64
         let strip_ch = if (h64 + 1u64) / 2u64 < 8u64 { (h64 + 1u64) / 2u64 } else { 8u64 }
-        (w64 + cw) * strip_ch * 2u64 + 16384u64
+        (w64 + cw) * strip_ch * 2u64 + 8192u64
     } else {
         let strip_rows = if h64 < 8u64 { h64 } else { 8u64 }
-        w64 * strip_rows * 3u64 + 16384u64
+        w64 * strip_rows * 3u64 + 8192u64
     }
-    let dst_cap: u64 = if rem_mem > max_out && rem_mem - max_out > ws_exact {
-        max_out
-    } else if max_out > ws_exact {
-        max_out - ws_exact
+    // `rem_mem` excludes the already-charged retained `out.cap()`; credit it so
+    // caller-reused scratch can encode again when only the retained destination
+    // allocation plus the remainder can hold ws + output.
+    let avail_total = rem_mem + out.cap()
+    let eff_max_out = if avail_total < fc.jpeg_enc.MAX_OUTPUT_BYTES {
+        avail_total
+    } else {
+        fc.jpeg_enc.MAX_OUTPUT_BYTES
+    }
+    let dst_cap: u64 = if avail_total > eff_max_out && avail_total - eff_max_out > ws_exact {
+        eff_max_out
+    } else if eff_max_out > ws_exact {
+        eff_max_out - ws_exact
     } else {
         0u64
     }
@@ -975,9 +985,12 @@ pub fn encode_jpeg_into_with_options(
     // retained capacity nothing is allocated or re-charged (steady-state reuse).
     let out_charge = out.cap()
     while (true) {
-        if dst_bound > out.cap() {
+        if dst_bound > out.cap() || pb.remaining() < ws_exact {
             // Drop the old allocation before releasing/re-reserving so old and
-            // new buffers never coexist uncharged during the allocation.
+            // new buffers never coexist uncharged during the allocation. The
+            // second arm rebudgets retained capacity when the remainder alone
+            // cannot hold the encoder workspace (dst fits retained cap, but
+            // `enc_mem` would starve).
             out = std.bytes.Bytes.new()
             pb.release(out_charge)
             let _ = pb.reserve(dst_bound, "jpeg encoded vector")?
@@ -987,6 +1000,7 @@ pub fn encode_jpeg_into_with_options(
         out.resize(dst_bound, 0u8)
         let enc_mem = pb.remaining()
         let attempt_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, enc_mem)
+        let attempt_enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(attempt_enc, eff_max_out)
         let res = try {
             fc.jpeg_enc.JpegEncoder.encode_into(
                 attempt_enc,
