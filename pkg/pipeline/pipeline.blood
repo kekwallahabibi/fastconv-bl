@@ -88,6 +88,8 @@ pub fn execute_plan_with_durability(
         publish_policy,
         pnm_subtype,
         durability,
+        true,
+        DEFAULT_SCRATCH_RETAIN_BYTES,
     )?
 }
 
@@ -104,10 +106,12 @@ priv fn execute_plan_inner(
     publish_policy: PublishPolicy,
     pnm_subtype: fastconv.domain.PnmSubtype,
     durability: fastconv.domain.DurabilityPolicy,
+    ensure_parent_dir: bool,
+    other_retain_cap: u64,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     match plan.as_plan() {
         .ImageCpu { source, target, compression, compression_level, chroma } => {
-            convert_image_file_inner_with_chroma(
+            convert_image_file_inner_with_chroma_impl(
                 source,
                 target,
                 pnm_subtype,
@@ -124,6 +128,8 @@ priv fn execute_plan_inner(
                 staging_tag,
                 publish_policy,
                 durability,
+                ensure_parent_dir,
+                other_retain_cap,
             )?
         },
         .AudioCpu { codec, target } => {
@@ -281,6 +287,7 @@ pub fn execute_plan_noreplace_with_durability(
 }
 
 /// One validated job submitted to `execute_batch` / `execute_batch_with_policy`.
+/// For image jobs, `target_path`'s parent directory must already exist.
 pub struct BatchJob {
     pub source_path: str
     pub target_path: str
@@ -298,7 +305,8 @@ pub enum BatchOutcome {
     Failed { err: Error },
 }
 
-/// Summary of a completed batch execution with truthful executed worker count.
+/// Summary of a completed batch execution with the spawned outer worker count
+/// (`effective_workers`); inner strip fan-out is bounded by the same budget.
 pub struct BatchSummary {
     pub outcomes: Vec<BatchOutcome>
     pub succeeded: u64
@@ -326,13 +334,19 @@ pub fn BatchSummary.first_failure(s: BatchSummary) -> Option<Error> {
     }
 }
 
-/// Derive a per-worker memory budget so concurrent workers share `budget.max_memory_bytes()`.
+/// Derive a per-worker memory budget so concurrent outer workers share
+/// `budget.max_memory_bytes()`.
 ///
-/// Always forces inner `max_workers = 1` (`R-MEM-06`) even when `workers <= 1`, preventing
-/// nested oversubscription when inner codecs add parallel strip processing.
+/// Memory (and the streaming cap) are divided by the OUTER `workers` count only:
+/// inner strip workers (`inner_workers`, e.g. parallel JPEG strips) share the outer
+/// worker's `PeakBudget` reservation, so they never oversubscribe memory. The inner
+/// `max_workers` is a plain passthrough (`max(inner_workers, 1)`); callers running
+/// two-level parallelism must keep `outer * inner <= min(Tasks.width(),
+/// budget.max_workers())` themselves (see `execute_batch_with_policy`).
 pub fn per_worker_budget(
     budget: fastconv.domain.ResourceBudget,
     workers: u32,
+    inner_workers: u32,
 ) -> fastconv.domain.ResourceBudget fails { fastconv.domain.Error } {
     let w: u64 = if workers <= 1 { 1u64 } else { workers.to_u64() }
     let max_mem = budget.max_memory_bytes() / w
@@ -345,7 +359,29 @@ pub fn per_worker_budget(
     } else {
         stream_cap
     }
-    fastconv.domain.ResourceBudget.from_limits(clamped_mem, clamped_stream, 1u32)?
+    let inner: u32 = if inner_workers == 0 { 1u32 } else { inner_workers }
+    fastconv.domain.ResourceBudget.from_limits(clamped_mem, clamped_stream, inner)?
+}
+
+/// Weighted per-buffer retain caps for one batch worker budget: `pixels` may retain
+/// up to half the worker budget (capped at the 32 MiB default, enough for a 23.7 MiB
+/// 4K RGB8 frame) while every other scratch buffer retains up to an eighth (capped
+/// at the 16 MiB default). A 64 MiB worker budget therefore retains 32 MiB pixels /
+/// 8 MiB other; 128 MiB reaches both defaults (32 / 16 MiB).
+priv fn batch_retain_caps(worker_mem_bytes: u64) -> (u64, u64) {
+    let pixels_half = worker_mem_bytes / 2u64
+    let pixels_cap = if DEFAULT_PIXELS_RETAIN_BYTES < pixels_half {
+        DEFAULT_PIXELS_RETAIN_BYTES
+    } else {
+        pixels_half
+    }
+    let other_eighth = worker_mem_bytes / 8u64
+    let other_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < other_eighth {
+        DEFAULT_SCRATCH_RETAIN_BYTES
+    } else {
+        other_eighth
+    }
+    (pixels_cap, other_cap)
 }
 
 /// Execute a batch of validated jobs with `BatchErrorPolicy.ContinueOnError`.
@@ -362,9 +398,18 @@ pub fn execute_batch(
 ///
 /// Spawns `eff_w = min(budget.max_workers(), Tasks.width(), jobs.len())` workers via
 /// `std.tasks.run_workers`, claiming job indices dynamically from a `@align(128)`
-/// `CachePadded<Atomic<u64>>` counter (`R-CORE-02`). Forces inner `max_workers = 1`
-/// per worker (`R-MEM-06`), retains `pixels` up to 32 MiB while keeping other scratch
-/// buffers capped at 16 MiB, and honors `BatchErrorPolicy` (`FailFast` cancels
+/// `CachePadded<Atomic<u64>>` counter (`R-CORE-02`). Runs two-level parallelism: each
+/// outer worker gets `inner_w = min(authorized_w / eff_w, 4)` inner strip workers
+/// (JPEG strip cap 4), where `authorized_w = min(Tasks.width(),
+/// budget.max_workers())`, so total concurrent tasks never exceed the caller's
+/// worker budget (`R-MEM-06`; `--threads` bounds nested fan-out too) and
+/// `BatchSummary.effective_workers` reports the spawned outer workers. Inner strips still
+/// reserve against the outer per-worker `PeakBudget`, so there is no memory
+/// oversubscription. Image jobs require each target's parent directory to
+/// already exist (batch staging does not create parents per job; the CLI
+/// pre-creates its destination directory). Retains `pixels` up to
+/// `min(32 MiB, worker_mem / 2)` and other scratch up to `min(16 MiB, worker_mem / 8)`
+/// (see `batch_retain_caps`), and honors `BatchErrorPolicy` (`FailFast` cancels
 /// remaining siblings on the first non-cancellation failure).
 pub fn execute_batch_with_policy(
     jobs: [BatchJob],
@@ -394,7 +439,14 @@ pub fn execute_batch_with_policy(
     let capped_w_u64: u64 = if avail_w < desired_w { avail_w } else { desired_w }
     let capped_w: u64 = if capped_w_u64 == 0 { 1u64 } else { capped_w_u64 }
     let eff_w: u32 = capped_w.to_u32()
-    let worker_budget = per_worker_budget(budget, eff_w) catch {
+    // Inner fan-out derives from the authorized budget (`R-MEM-06`): total
+    // concurrent tasks never exceed `min(Tasks.width(), budget.max_workers())`,
+    // so `--threads`/budget caps bound nested codec parallelism too.
+    let authorized_w: u64 = if avail_w < max_w.to_u64() { avail_w } else { max_w.to_u64() }
+    let inner_div: u64 = authorized_w / capped_w
+    let inner_min: u64 = if inner_div == 0 { 1u64 } else { inner_div }
+    let inner_w: u64 = if inner_min > 4u64 { 4u64 } else { inner_min }
+    let worker_budget = per_worker_budget(budget, eff_w, inner_w.to_u32()) catch {
         dom_err => {
             let i: u64 = 0
             while (i < n) {
@@ -432,17 +484,7 @@ pub fn execute_batch_with_policy(
             .None
         }
 
-    let per_buf_budget = worker_budget.max_memory_bytes() / 5u64
-    let other_retain_cap = if DEFAULT_SCRATCH_RETAIN_BYTES < per_buf_budget {
-        DEFAULT_SCRATCH_RETAIN_BYTES
-    } else {
-        per_buf_budget
-    }
-    let pixels_retain_cap = if DEFAULT_PIXELS_RETAIN_BYTES < per_buf_budget {
-        DEFAULT_PIXELS_RETAIN_BYTES
-    } else {
-        per_buf_budget
-    }
+    let (pixels_retain_cap, other_retain_cap) = batch_retain_caps(worker_budget.max_memory_bytes())
 
     let outcomes_shared = std.sync.Shared.new_mutex(move outcomes)
 
@@ -490,6 +532,8 @@ pub fn execute_batch_with_policy(
                     job.publish_policy,
                     job.pnm_subtype,
                     job.durability,
+                    false,
+                    other_retain_cap,
                 )?
             }
             match res {

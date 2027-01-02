@@ -526,7 +526,7 @@ pub fn admit_conversion_scratch(
     context: str,
 ) -> () fails { Error } {
     let work_cap = s.work_retained_bytes()?
-    let _ = pb.reserve(work_cap, "$context scratch")?
+    let _ = pb.reserve(work_cap, "scratch")?
     let input_charge = if input_aliases_scratch {
         if s.input.cap() > input_len { s.input.cap() } else { input_len }
     } else {
@@ -535,11 +535,11 @@ pub fn admit_conversion_scratch(
             .None => fail .BudgetExceeded {
                 required_bytes: MAX_SIGNED_LEN,
                 limit_bytes: pb.limit(),
-                context: "$context input",
+                context: context.clone(),
             },
         }
     }
-    let _ = pb.reserve(input_charge, "$context input")?
+    let _ = pb.reserve(input_charge, context)?
 }
 
 /// Zero-fill `buf` to exact length `target_len`, assuming caller already charged `PeakBudget`.
