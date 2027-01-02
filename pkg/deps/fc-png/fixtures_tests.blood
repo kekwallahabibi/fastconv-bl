@@ -612,7 +612,10 @@ test "tiny adam7 subbyte and 16bit trns decode pixel exact" {
 }
 
 test "limits enforce combined decode footprint across raw, scratch, compressed, inflate, and metadata" {
-    // 16x16 8-bit grayscale: raw_len = 272, prev_row = 16, curr_row = 16 -> frame fixed = 304.
+    // 16x16 8-bit grayscale: raw_len = 272 (not charged on the streaming
+    // path), prev_row = 16, curr_row = stride 17, streaming strip buffer =
+    // min(raw_len, 16 rows) = 272 -> planner rows = 305, plus the inflate
+    // scratch tables and the 32 KiB core history window.
     let w: u32 = 16
     let h: u32 = 16
     let pixels = Vec.filled(256, 7u8)
@@ -630,7 +633,7 @@ test "limits enforce combined decode footprint across raw, scratch, compressed, 
 
     // Enough for frame data + row scratch + compressed bytes, but not inflate workspace -> rejected.
     let d2 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d2, Limits { bytes: 304 + bytes.len() })
+    Decoder.set_limits(mut d2, Limits { bytes: 576 + bytes.len() })
     let r2 = Decoder.read_info(move d2)?
     let res2 = try { Reader.next_frame(mut r2, mut buf.view_of_mut())? }
     assert res2 is .Err(.LimitsExceeded)
@@ -639,7 +642,7 @@ test "limits enforce combined decode footprint across raw, scratch, compressed, 
 
     // Combined frame + inflate workspace + compressed staging limit succeeds pixel-exact.
     let d3 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d3, Limits { bytes: 304 + fc.deflate.INFLATE_SCRATCH_BYTES + bytes.len() })
+    Decoder.set_limits(mut d3, Limits { bytes: 305 + fc.deflate.INFLATE_SCRATCH_BYTES + fc.deflate.INFLATE_HISTORY_BYTES + bytes.len() })
     let r3 = Decoder.read_info(move d3)?
     let _f3 = Reader.next_frame(mut r3, mut buf.view_of_mut())?
     assert_bytes_eq(buf.view_of(), pixels.view_of())

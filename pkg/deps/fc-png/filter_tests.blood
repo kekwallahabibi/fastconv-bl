@@ -1,0 +1,226 @@
+namespace fc.png
+
+// Exhaustive + randomized filter-kernel verification for the Wave-2 SIMD
+// Paeth paths. Scalar `paeth` / scalar row filters are the reference oracle.
+
+// Deterministic xorshift32 PRNG for reproducible random rows.
+priv fn rng_next(mut state: u32) -> u32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    state
+}
+
+priv fn rng_bytes(seed: u32, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(len)
+    let s: u32 = seed
+    for _i in 0u64..len {
+        s = rng_next(mut s)
+        out.push_byte(((s >> 24) & 0xFF).to_u8())
+    }
+    out
+}
+
+/// Scalar Paeth unfilter reference (in place), independent of the SIMD kernels.
+priv fn ref_unfilter_paeth_unchecked(mut row: [u8], prev: [u8], bpp: u64) {
+    let len = row.len()
+    let split = std.num.min(bpp, len)
+    for i in 0u64..split {
+        row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
+    }
+    let i = split
+    while (i < len) {
+        row[i] = wrap_add_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+        i += 1
+    }
+}
+
+/// Scalar Paeth filter (encode) reference writing into `out`.
+priv fn ref_filter_paeth_unchecked(row: [u8], prev: [u8], bpp: u64, mut out: [u8]) {
+    let len = row.len()
+    let split = std.num.min(bpp, len)
+    for i in 0u64..split {
+        out[i] = wrap_sub_u8(row[i], paeth(0, prev[i], 0))
+    }
+    let i = split
+    while (i < len) {
+        out[i] = wrap_sub_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+        i += 1
+    }
+}
+
+test "paeth_step exhaustive over all 256^3 triples" {
+    // Batch the full (a,b,c) cube through i16x16 lanes: 16^3 windows of
+    // 16 lanes cover 16,777,216 triples. Lane j of window (x,y,z) is the
+    // triple (a = x*16+j, b = y, c = z) for j in 0..16; every a in 0..256
+    // appears exactly once across x/j, and every (b,c) pair once per j.
+    let checked: u64 = 0
+    for x in 0u64..16 {
+        for y in 0u64..256 {
+            for z in 0u64..256 {
+                let a_arr: [i16; 16] = [
+                    (x * 16 + 0).to_i16(), (x * 16 + 1).to_i16(), (x * 16 + 2).to_i16(),
+                    (x * 16 + 3).to_i16(), (x * 16 + 4).to_i16(), (x * 16 + 5).to_i16(),
+                    (x * 16 + 6).to_i16(), (x * 16 + 7).to_i16(), (x * 16 + 8).to_i16(),
+                    (x * 16 + 9).to_i16(), (x * 16 + 10).to_i16(), (x * 16 + 11).to_i16(),
+                    (x * 16 + 12).to_i16(), (x * 16 + 13).to_i16(), (x * 16 + 14).to_i16(),
+                    (x * 16 + 15).to_i16(),
+                ]
+                let a = std.simd.i16x16.from_array(a_arr)
+                let b = std.simd.i16x16.splat(y.to_i16())
+                let c = std.simd.i16x16.splat(z.to_i16())
+                let got = paeth_step(a, b, c)
+                for j in 0u64..16 {
+                    let av = (x * 16 + j).to_u8()
+                    let bv = y.to_u8()
+                    let cv = z.to_u8()
+                    let want = paeth(av, bv, cv).to_i16()
+                    let lane = std.simd.i16x16.lane(got, j)
+                    if lane != want {
+                        assert false
+                    }
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 16777216
+}
+
+test "paeth bpp4 in-place kernel matches scalar reference" {
+    let lens: [u64; 8] = [0, 1, 4, 5, 15, 16, 17, 64]
+    for li in 0u64..lens.len() {
+        let len = lens[li]
+        let seed: u32 = 0x9E3779B9 ^ (len.to_u32().wrapping_mul(2654435761u32))
+        let orig = rng_bytes(seed, len)
+        let prev = rng_bytes(seed ^ 0x1234567, len)
+        let got = orig.clone()
+        unfilter_row(FILTER_PAETH, mut got.view_of_mut(), prev.view_of(), 4)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 4)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+    // Long random rows exercise many sliding-window vector steps.
+    for seed in [1u32, 7, 12345, 999999] {
+        let orig = rng_bytes(seed, 4096)
+        let prev = rng_bytes(seed ^ 0xABCDEF, 4096)
+        let got = orig.clone()
+        unfilter_row(FILTER_PAETH, mut got.view_of_mut(), prev.view_of(), 4)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 4)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+}
+
+test "paeth bpp3 in-place kernel matches scalar reference" {
+    let lens: [u64; 8] = [0, 1, 3, 4, 15, 16, 17, 63]
+    for li in 0u64..lens.len() {
+        let len = lens[li]
+        let seed: u32 = 0x85EBCA6B ^ (len.to_u32().wrapping_mul(2246822519u32))
+        let orig = rng_bytes(seed, len)
+        let prev = rng_bytes(seed ^ 0x7654321, len)
+        let got = orig.clone()
+        unfilter_row(FILTER_PAETH, mut got.view_of_mut(), prev.view_of(), 3)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 3)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+    for seed in [2u32, 11, 54321, 777] {
+        let orig = rng_bytes(seed, 4095)
+        let prev = rng_bytes(seed ^ 0xFEDCBA, 4095)
+        let got = orig.clone()
+        unfilter_row(FILTER_PAETH, mut got.view_of_mut(), prev.view_of(), 3)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 3)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+}
+
+test "paeth bpp4 fused from matches scalar reference" {
+    for seed in [3u32, 17, 31415] {
+        let orig = rng_bytes(seed, 1024)
+        let prev = rng_bytes(seed ^ 0x1111111, 1024)
+        let got = Vec.filled(1024, 0u8)
+        unfilter_row_from(FILTER_PAETH, orig.view_of(), prev.view_of(), mut got.view_of_mut(), 4)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 4)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+}
+
+test "paeth bpp3 fused from matches scalar reference" {
+    for seed in [5u32, 29, 27182] {
+        let orig = rng_bytes(seed, 1023)
+        let prev = rng_bytes(seed ^ 0x2222222, 1023)
+        let got = Vec.filled(1023, 0u8)
+        unfilter_row_from(FILTER_PAETH, orig.view_of(), prev.view_of(), mut got.view_of_mut(), 3)?
+        let want = orig.clone()
+        ref_unfilter_paeth_unchecked(mut want.view_of_mut(), prev.view_of(), 3)
+        assert_bytes_eq(got.view_of(), want.view_of())
+    }
+}
+
+test "sub and average fused from match in-place reference" {
+    for seed in [4u32, 23, 4242] {
+        let orig = rng_bytes(seed, 1024)
+        let prev = rng_bytes(seed ^ 0x3333333, 1024)
+        for bpp in [3u64, 4] {
+            for filter in [1u8, 3] {
+                let got = Vec.filled(1024, 0u8)
+                unfilter_row_from(filter, orig.view_of(), prev.view_of(), mut got.view_of_mut(), bpp)?
+                let want = orig.clone()
+                unfilter_row(filter, mut want.view_of_mut(), prev.view_of(), bpp)?
+                assert_bytes_eq(got.view_of(), want.view_of())
+            }
+        }
+    }
+}
+
+test "paeth encode bpp3 bpp4 matches scalar reference" {
+    for seed in [6u32, 31, 999] {
+        let row = rng_bytes(seed, 2048)
+        let prev = rng_bytes(seed ^ 0x4444444, 2048)
+        for bpp in [3u64, 4] {
+            let got = Vec.filled(2048, 0u8)
+            filter_row(FILTER_PAETH, row.view_of(), prev.view_of(), bpp, mut got.view_of_mut())?
+            let want = Vec.filled(2048, 0u8)
+            ref_filter_paeth_unchecked(row.view_of(), prev.view_of(), bpp, mut want.view_of_mut())
+            assert_bytes_eq(got.view_of(), want.view_of())
+            // Encode then decode round-trips back to the source row.
+            let back = got.clone()
+            unfilter_row(FILTER_PAETH, mut back.view_of_mut(), prev.view_of(), bpp)?
+            assert_bytes_eq(back.view_of(), row.view_of())
+        }
+    }
+}
+
+test "balanced and high paeth rows roundtrip through encoder" {
+    // Width 64 RGBA8 (bpp 4) and RGB8 (bpp 3) random frames: Balanced/High
+    // pick adaptive filters (incl. Paeth); decode must reproduce pixels.
+    for color in [ColorType.Rgb, ColorType.Rgba] {
+        let width: u32 = 64
+        let height: u32 = 17
+        let channels = color.channels()
+        let row_len = width.to_u64() * channels
+        let total = row_len * height.to_u64()
+        let px = rng_bytes(0xC0FFEE, total)
+        for comp in [Compression.Balanced, Compression.High] {
+            let enc = Encoder.new(width, height)
+            Encoder.set_color(mut enc, color)
+            Encoder.set_depth(mut enc, .Eight)
+            Encoder.set_compression(mut enc, comp)
+            let writer = Encoder.write_header(move enc)?
+            let wr = try { Writer.write_image_data(mut writer, px.view_of())? }
+            match wr {
+                .Ok(_) => (),
+                .Err(err) => {
+                    Writer.abort(move writer)
+                    fail err
+                },
+            }
+            let png = Writer.finish(move writer)?
+            let (img, _iw, _ih) = test_decode_first_frame_with(png.view_of(), Transformations.default(), DecodeOptions.default())?
+            assert_bytes_eq(img.view_of(), px.view_of())
+        }
+    }
+}

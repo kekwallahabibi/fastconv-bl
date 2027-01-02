@@ -288,6 +288,7 @@ priv const CRC_T7: [u32; 256] = [
 ]
 
 /// Continue an IEEE CRC-32 checksum over `data` using slice-by-8 tables.
+@overflow(wrap)
 pub fn crc32_update(crc: u32, data: [u8]) -> u32 {
     let state: u32 = crc ^ 0xFFFF_FFFF
     let i: u64 = 0

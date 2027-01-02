@@ -74,6 +74,9 @@ priv struct FramePlan {
     priv passes: [PassGeom; 7]
 }
 
+/// Strip height for streaming sequential inflate (`16` rows per `ZlibStream` fill).
+priv const STREAM_STRIP_ROWS: u64 = 16
+
 /// Persistent reusable decode scratch buffers cleared and retained across APNG frames.
 priv struct DecodeScratch {
     priv prev_row: Vec<u8>
@@ -81,6 +84,8 @@ priv struct DecodeScratch {
     priv unpacked: Vec<u8>
     priv compressed: Vec<u8>
     priv adam7_buf: Vec<u8>
+    priv strip_buf: Vec<u8>
+    priv inflate: Option<fc.deflate.InflateScratch>
 }
 
 priv fn decode_scratch_new() -> DecodeScratch {
@@ -90,10 +95,16 @@ priv fn decode_scratch_new() -> DecodeScratch {
         unpacked: Vec.new(),
         compressed: Vec.new(),
         adam7_buf: Vec.new(),
+        strip_buf: Vec.new(),
+        inflate: .None,
     }
 }
 
 /// Resize `buf` to `len` reusing existing capacity when possible, zeroing `0..len` if `zero`.
+///
+/// Single zero pass: `resize_u8` already zeroes the grown region, so only the
+/// pre-existing prefix `0..min(cur, len)` needs an explicit zero sweep when
+/// `zero` is set (truncation path included); never zero the same byte twice.
 priv fn ensure_scratch_len(mut buf: Vec<u8>, len: u64, zero: bool) {
     let cur = buf.len()
     if cur > len {
@@ -102,8 +113,9 @@ priv fn ensure_scratch_len(mut buf: Vec<u8>, len: u64, zero: bool) {
         buf.resize_u8(len, 0u8)
     }
     if zero {
+        let prefix = std.num.min(cur, len)
         let slice = buf.view_of_mut()
-        for i in 0u64..len {
+        for i in 0u64..prefix {
             slice[i] = 0u8
         }
     }
@@ -500,9 +512,61 @@ priv fn plan_frame(
         fail .LimitsExceeded
     }
     let prev_peak = std.num.max(scratch.prev_row.cap(), max_pass_row_raw)
-    let curr_peak = std.num.max(scratch.curr_row.cap(), max_pass_row_raw)
+    // Sequential streaming stages one tagged row (`row_raw + 1` bytes with the
+    // filter byte) in `curr_row`; interlaced staging is `row_raw` bytes.
+    let curr_want: u64 = if plan.interlaced {
+        max_pass_row_raw
+    } else {
+        match checked_add_u64(max_pass_row_raw, 1) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
+    }
+    let curr_peak = std.num.max(scratch.curr_row.cap(), curr_want)
     let unpacked_peak = std.num.max(scratch.unpacked.cap(), unpacked_row_len)
     let adam7_peak = std.num.max(scratch.adam7_buf.cap(), adam7_image_len)
+    // Sequential streaming feeds `ZlibStream` 16-row strips (scratch-held
+    // `strip_buf`); charge its capacity even before the first frame grows it.
+    // The strip is capped at `raw_len` (short frames never materialize 16
+    // rows), and `reserve` growth (geometric doubling, 64-byte minimum) can
+    // overshoot the requested size while the old buffer is still live, so
+    // charge the predicted post-reserve capacity on top of the retained one.
+    let strip_peak: u64 = if plan.interlaced {
+        scratch.strip_buf.cap()
+    } else {
+        let want: u64 = if h64 <= STREAM_STRIP_ROWS {
+            raw_len
+        } else {
+            let filtered_row = match checked_add_u64(row_raw, 1) {
+                .Some(v) => v,
+                .None => fail .Parameter("frame dimensions overflow the address space"),
+            }
+            match checked_mul_u64(filtered_row, STREAM_STRIP_ROWS) {
+                .Some(v) => v,
+                .None => fail .LimitsExceeded,
+            }
+        }
+        let cur_cap = scratch.strip_buf.cap()
+        if want <= cur_cap {
+            cur_cap
+        } else {
+            let doubled: u64 = if cur_cap == 0 {
+                if want < 64 { 64u64 } else { want }
+            } else if cur_cap > MAX_SIGNED_LEN / 2 {
+                want
+            } else {
+                cur_cap * 2
+            }
+            let pred = std.num.max(doubled, want)
+            if pred > MAX_SIGNED_LEN {
+                fail .LimitsExceeded
+            }
+            match checked_add_u64(cur_cap, pred) {
+                .Some(v) => v,
+                .None => fail .LimitsExceeded,
+            }
+        }
+    }
     let fixed_live = meta_bytes
     fixed_live = match checked_add_u64(fixed_live, prev_peak) {
         .Some(v) => v,
@@ -520,13 +584,33 @@ priv fn plan_frame(
         .Some(v) => v,
         .None => fail .LimitsExceeded,
     }
-    fixed_live = match checked_add_u64(fixed_live, raw_len) {
+    fixed_live = match checked_add_u64(fixed_live, strip_peak) {
         .Some(v) => v,
         .None => fail .LimitsExceeded,
+    }
+    // Only the interlaced path materializes the full filtered `raw` buffer;
+    // sequential frames stream in strips and never allocate it.
+    if plan.interlaced {
+        fixed_live = match checked_add_u64(fixed_live, raw_len) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
     }
     fixed_live = match checked_add_u64(fixed_live, fc.deflate.INFLATE_SCRATCH_BYTES) {
         .Some(v) => v,
         .None => fail .LimitsExceeded,
+    }
+    // The resumable core's 32 KiB history window is live on both paths; the
+    // `Vec` driver's 32 KiB chunk only on the interlaced (`core_drive_vec`) path.
+    fixed_live = match checked_add_u64(fixed_live, fc.deflate.INFLATE_HISTORY_BYTES) {
+        .Some(v) => v,
+        .None => fail .LimitsExceeded,
+    }
+    if plan.interlaced {
+        fixed_live = match checked_add_u64(fixed_live, fc.deflate.INFLATE_VEC_CHUNK_BYTES) {
+            .Some(v) => v,
+            .None => fail .LimitsExceeded,
+        }
     }
     if fixed_live > limits.bytes {
         fail .LimitsExceeded
@@ -1232,65 +1316,169 @@ priv fn apply_row_transform(
     }
 }
 
-priv fn render_sequential(
+/// Held `InflateScratch` for the streaming path (moved into `ZlibStream` on
+/// entry and back out on exit so APNG frames reuse one allocation).
+priv fn scratch_take_inflate(mut scratch: DecodeScratch) -> fc.deflate.InflateScratch {
+    let held: Option<fc.deflate.InflateScratch> = .None
+    std.mem.swap(mut held, mut scratch.inflate)
+    match move held {
+        .Some(s) => s,
+        .None => fc.deflate.inflate_scratch_new(),
+    }
+}
+
+/// Return a streamed `InflateScratch` to the decode scratch for reuse.
+priv fn scratch_put_inflate(mut scratch: DecodeScratch, move s: fc.deflate.InflateScratch) {
+    scratch.inflate = .Some(s)
+}
+
+/// Sequential streaming decode: inflate `compressed` through a resumable
+/// `ZlibStream` in 16-row strips (no full-frame filtered `raw` allocation),
+/// rendering each scanline as its bytes complete. A strip fill may split a
+/// row fragment at any byte, so the current tagged row is staged byte-wise
+/// in `curr_row` and rendered only when complete. Termination keys on
+/// `zlib_stream_finished` (a fill can return 0 without progress and is NOT
+/// termination when the stream is unfinished); total produced bytes must
+/// equal `raw_len` and the trailer is verified with `zlib_stream_finish`.
+priv fn render_sequential_streaming(
     info: Info,
     plan: OutputPlan,
     fp: FramePlan,
-    raw: [u8],
+    compressed: [u8],
     mut output: [u8],
     mut scratch: DecodeScratch,
 ) -> () fails { DecodingError } {
+    // The strip buffer must span `strip_cap` bytes so `zlib_stream_next`
+    // fills exactly one 16-row strip per call (loop keys on finished()).
+    let stride_in = fp.row_raw + 1
+    let strip_cap = std.num.min(fp.raw_len, stride_in * STREAM_STRIP_ROWS)
+    scratch.strip_buf.reserve(strip_cap)
+    ensure_scratch_len(mut scratch.strip_buf, strip_cap, false)
     ensure_scratch_len(mut scratch.prev_row, fp.row_raw, true)
-    let height = fp.height.to_u64()
-    let row_raw = fp.row_raw
-    let row_out = fp.row_out
-    let stride_in = row_raw + 1
     let need_unpack = plan.src_bits < 8
-    let direct_copy = !need_unpack && plan.transform == .Copy && row_raw == row_out
-    if !direct_copy {
-        ensure_scratch_len(mut scratch.curr_row, fp.row_raw, false)
-    }
+    let direct_copy = !need_unpack && plan.transform == .Copy && fp.row_raw == fp.row_out
+    // `curr_row` stages one tagged row (`stride_in` bytes) for both paths.
+    ensure_scratch_len(mut scratch.curr_row, stride_in, false)
+    let held = scratch_take_inflate(mut scratch)
+    let stream = fc.deflate.zlib_stream_with_scratch(move held, fp.raw_len)
+    let height = fp.height.to_u64()
     let sample_count = fp.width.to_u64() * plan.src_channels
-    let packed_at: u64 = 0
-    for row_idx in 0u64..height {
-        if packed_at + stride_in > raw.len() {
-            fail .Format("truncated image data")
-        }
-        let filter_byte = raw[packed_at]
-        let out_start = row_idx * row_out
-        if out_start + row_out > output.len() {
-            fail .Parameter("output buffer is smaller than the frame")
-        }
-        if direct_copy {
-            let src_row = raw[(packed_at + 1)..(packed_at + 1 + row_raw)]
-            unfilter_row_from(
-                filter_byte,
-                src_row,
-                scratch.prev_row.view_of(),
-                mut output[out_start..(out_start + row_out)],
-                plan.filter_bpp,
-            )?
-            if row_idx + 1 < height {
-                copy_slice_range(
-                    mut scratch.prev_row.view_of_mut(),
-                    0u64,
-                    output[out_start..(out_start + row_out)],
-                    0u64,
-                    row_raw,
-                )
+    let row_idx: u64 = 0
+    let have: u64 = 0
+    let strip_pos: u64 = 0
+    let strip_len: u64 = 0
+    let failed: Option<DecodingError> = .None
+    let stream = stream
+    while (row_idx < height && failed.is_none()) {
+        if have == stride_in {
+            let res = try {
+                let out_start = row_idx * fp.row_out
+                if out_start + fp.row_out > output.len() {
+                    fail .Parameter("output buffer is smaller than the frame")
+                }
+                if direct_copy {
+                    let staged = scratch.curr_row.view_of()
+                    unfilter_row_from(
+                        staged[0],
+                        staged[1..stride_in],
+                        scratch.prev_row.view_of(),
+                        mut output[out_start..(out_start + fp.row_out)],
+                        plan.filter_bpp,
+                    )?
+                    if row_idx + 1 < height {
+                        copy_slice_range(
+                            mut scratch.prev_row.view_of_mut(),
+                            0u64,
+                            output[out_start..(out_start + fp.row_out)],
+                            0u64,
+                            fp.row_raw,
+                        )
+                    }
+                } else {
+                    // Unfilter the staged payload in place, transform it, then
+                    // copy the decoded payload into `prev_row` for the next
+                    // scanline (the tagged `curr_row` buffer stays len stride).
+                    let filter_byte = scratch.curr_row.view_of()[0]
+                    let payload_mut = scratch.curr_row.view_of_mut()
+                    unfilter_row(filter_byte, mut payload_mut[1..stride_in], scratch.prev_row.view_of(), plan.filter_bpp)?
+                    if need_unpack {
+                        unpack_row_into(scratch.curr_row.view_of()[1..stride_in], sample_count, info.bit_depth, mut scratch.unpacked)
+                        apply_row_transform(info, plan, scratch.unpacked.view_of(), mut output, out_start, fp.row_out)?
+                    } else {
+                        apply_row_transform(info, plan, scratch.curr_row.view_of()[1..stride_in], mut output, out_start, fp.row_out)?
+                    }
+                    copy_slice_range(
+                        mut scratch.prev_row.view_of_mut(),
+                        0u64,
+                        scratch.curr_row.view_of(),
+                        1u64,
+                        fp.row_raw,
+                    )
+                }
             }
+            match res {
+                .Ok(_) => {
+                    row_idx += 1
+                    have = 0
+                },
+                .Err(err) => failed = .Some(err),
+            }
+        } else if strip_pos < strip_len {
+            let take = std.num.min(stride_in - have, strip_len - strip_pos)
+            scratch.curr_row.copy_from_slice(have, scratch.strip_buf.view_of(), strip_pos, take)
+            have += take
+            strip_pos += take
+        } else if fc.deflate.zlib_stream_finished(stream) {
+            failed = .Some(.Format("decompressed image data has the wrong length"))
         } else {
-            scratch.curr_row.copy_from_slice(0, raw, packed_at + 1, row_raw)
-            unfilter_row(filter_byte, mut scratch.curr_row.view_of_mut(), scratch.prev_row.view_of(), plan.filter_bpp)?
-            if need_unpack {
-                unpack_row_into(scratch.curr_row.view_of(), sample_count, info.bit_depth, mut scratch.unpacked)
-                apply_row_transform(info, plan, scratch.unpacked.view_of(), mut output, out_start, row_out)?
-            } else {
-                apply_row_transform(info, plan, scratch.curr_row.view_of(), mut output, out_start, row_out)?
+            let fill = scratch.strip_buf.view_of_mut()
+            let res = try { fc.deflate.zlib_stream_next(mut stream, compressed, mut fill)? }
+            match res {
+                .Ok(n) => {
+                    if n == 0 && !fc.deflate.zlib_stream_finished(stream) {
+                        failed = .Some(.Deflate(.Truncated))
+                    } else {
+                        strip_len = n
+                        strip_pos = 0
+                    }
+                },
+                .Err(err) => failed = .Some(.Deflate(err)),
             }
-            std.mem.swap(mut scratch.prev_row, mut scratch.curr_row)
         }
-        packed_at += stride_in
+    }
+    // Drain the stream to `Done`: when the final strip filled `dst` exactly,
+    // the end-of-block symbol is still pending, so one extra 1-byte fill (into
+    // `curr_row` staging slack) drives `zlib_stream_next` to consume it and
+    // set `finished` (and `consumed`) before trailer verification.
+    if failed.is_none() && !fc.deflate.zlib_stream_finished(stream) {
+        // `curr_row` always holds at least the filter byte plus one payload
+        // byte (`stride_in >= 2`), so its first byte is reusable drain space.
+        let drain_mut = scratch.curr_row.view_of_mut()
+        match try { fc.deflate.zlib_stream_next(mut stream, compressed, mut drain_mut[0..1])? } {
+            .Ok(_) => (),
+            .Err(err) => failed = .Some(.Deflate(err)),
+        }
+    }
+    let fin_res: Result<(), fc.deflate.Error> = try {
+        if failed.is_none() || fc.deflate.zlib_stream_finished(stream) {
+            fc.deflate.zlib_stream_finish(mut stream, compressed)?
+        }
+    }
+    let produced = fc.deflate.zlib_stream_produced(stream)
+    let back = fc.deflate.zlib_stream_take_scratch(move stream)
+    scratch_put_inflate(mut scratch, move back)
+    ensure_scratch_len(mut scratch.strip_buf, 0, false)
+    // Trailer verification precedes row/length errors, matching the one-shot
+    // `zlib_decompress` ordering (trailer checked before any rendering).
+    match fin_res {
+        .Err(err) => fail .Deflate(err),
+        .Ok(_) => (),
+    }
+    if failed is .Some(err) {
+        fail err
+    }
+    if produced != fp.raw_len {
+        fail .Format("decompressed image data has the wrong length")
     }
 }
 
@@ -1452,20 +1640,44 @@ pub fn Reader.next_frame(mut r: Reader, mut buffer: [u8]) -> FrameInfo fails { D
     if buffer.len() < fp.out_len {
         fail .Parameter("output buffer is smaller than the frame")
     }
-    // Phase 2: collect compressed data, inflate bounded by exact raw_len, and render with reused scratch.
+    // Phase 2: collect compressed data, then inflate bounded by exact raw_len.
+    // Sequential (non-interlaced) frames stream through `ZlibStream` in
+    // 16-row strips with no full-frame `raw` allocation; interlaced frames
+    // keep the full-raw path via the scratch-held `InflateScratch`.
     let dec_res = try {
         collect_frame_data(mut r, kind, fp.compressed_budget)?
-        let raw = fc.deflate.zlib_decompress_with_hint(r.scratch.compressed.view_of(), fp.raw_len, fp.raw_len) catch {
-            err => fail .Deflate(err),
-        }
-        r.scratch.compressed.clear()
-        if raw.len() != fp.raw_len {
-            fail .Format("decompressed image data has the wrong length")
-        }
         if r.plan.interlaced {
+            let held = scratch_take_inflate(mut r.scratch)
+            let raw_res = try {
+                fc.deflate.zlib_decompress_with_scratch_hint(r.scratch.compressed.view_of(), fp.raw_len, fp.raw_len, mut held)?
+            }
+            scratch_put_inflate(mut r.scratch, move held)
+            let raw = match raw_res {
+                .Ok(v) => v,
+                .Err(err) => fail .Deflate(err),
+            }
+            r.scratch.compressed.clear()
+            if raw.len() != fp.raw_len {
+                fail .Format("decompressed image data has the wrong length")
+            }
             render_interlaced(r.info, r.plan, fp, raw.view_of(), mut buffer, mut r.scratch)?
         } else {
-            render_sequential(r.info, r.plan, fp, raw.view_of(), mut buffer, mut r.scratch)?
+            // `compressed` is borrowed from `r.scratch`; move it out (no copy,
+            // no second full-payload allocation outside `Limits.bytes`) so the
+            // streaming renderer can also mutate `r.scratch` (strip buffer,
+            // held inflate scratch) without aliasing the input view. The
+            // buffer is restored (cleared, capacity retained) on both paths.
+            let compressed_owned: Vec<u8> = Vec.new()
+            std.mem.swap(mut compressed_owned, mut r.scratch.compressed)
+            let render_res = try {
+                render_sequential_streaming(r.info, r.plan, fp, compressed_owned.view_of(), mut buffer, mut r.scratch)?
+            }
+            compressed_owned.clear()
+            std.mem.swap(mut compressed_owned, mut r.scratch.compressed)
+            match render_res {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
         }
     }
     match dec_res {
