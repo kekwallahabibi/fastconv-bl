@@ -156,9 +156,9 @@ test "stream rejects truncated adler trailing and bad header input" {
         let r_cut = try { stream_collect(framed.view_of()[0..len], DEFAULT_MAX_OUTPUT, 258)? }
         assert r_cut is .Err(.Truncated)
     }
-    // A mid-body cut errors (specific variant depends on the surviving bits).
+    // A mid-body cut of this fixed input fails with exactly `.Truncated`.
     let r_mid = try { stream_collect(framed.view_of()[0..20], DEFAULT_MAX_OUTPUT, 258)? }
-    assert r_mid.is_err()
+    assert r_mid is .Err(.Truncated)
 
     let bad = framed.clone()
     let last = bad.len() - 1

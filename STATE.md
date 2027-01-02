@@ -1,6 +1,6 @@
 # fastconv-bl — Benchmark State
 
-Single authoritative snapshot for **streaming Paeth/Deflate inflate** (`perf/png-paeth-inflate-and-streaming`, measured on `c71d8e8` + working-tree diff `sha256:320f557e…`, rebased onto `c4c3238` (#24) for merge — #23/#24 touch only `fc-gif`/`fc-ogg`, so the measured diff is unchanged). Phase 1 Performance Closure baseline (`9b8d5f4`, PRs #16–#21) is the "Before" column below. A one-line `window_insert` segment-loop fix landed during pre-PR self-review (stored-block path only; see PR body).
+Historical (stale, pre-fix) snapshot for **streaming Paeth/Deflate inflate** (`perf/png-paeth-inflate-and-streaming`, measured on `c71d8e8` + working-tree diff `sha256:320f557e…`, rebased onto `c4c3238` (#24) for merge — #23/#24 touch only `fc-gif`/`fc-ogg`, so the measured diff is unchanged). These numbers predate the pre-PR self-review fixes and are **not authoritative for canonical use** until `$rebenchmark-main` re-measures the merged `origin/main`. Phase 1 Performance Closure baseline (`9b8d5f4`, PRs #16–#21) is the "Before" column below.
 
 > Updated: `2027-01-02`
 
@@ -23,7 +23,7 @@ Single authoritative snapshot for **streaming Paeth/Deflate inflate** (`perf/png
 | **Binary sizes** | `fastconv-bl`: `1.4M` (Phase 1 codecs) · `fastconv-bench`: `802K` · `fastconv-fixtures`: `654K` · `fastconv-verify`: `518K` · Rust `fastconv`: `13M` (`all-codecs`) |
 | **Filesystems** | Main suite `--work-dir`: `tmpfs` (`/tmp`) · Separate WAV check `--work-dir`: `btrfs` NVMe (`/dev/nvme0n1p1`, `/home`) |
 | **Repetitions & RSS** | `--reps 5` (+1 untimed warmup per side), pure-Blood `/proc/<pid>/status` `VmHWM` polled every 1 ms |
-| **Verification on this tree** | `blood check` ok, `blood lint` (advice-only), `blood test --all-reaching` 398/398 passed (0 failed), `blood build fastconv.verify.main` ok, `check-fastconv-rules-sync --base origin/main` OK (47/47) |
+| **Verification on measured tree** | `blood check` ok, `blood lint` (advice-only), `blood test --all-reaching` 398/398 passed (0 failed) on the measured (`c71d8e8`+diff) tree — the post-fix PR tree reports 501/501 separately; not a claim about the merged tree, `blood build fastconv.verify.main` ok, `check-fastconv-rules-sync --base origin/main` OK (47/47) |
 | **Validation** | All outputs probed via `fastconv.probe`, decoded via `ffmpeg -v error -xerror -f null -`, and checked for exact pixel/PCM match or RGB PSNR; `fastconv-bench` exited `1` solely because `png-to-jpg-q90` triggered the 2.00 dB PSNR parity gate on both Blood and Rust (see Caveats) |
 
 ## Exact Commands
