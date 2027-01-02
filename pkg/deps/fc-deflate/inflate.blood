@@ -3,17 +3,24 @@ namespace fc.deflate
 /// Upper-bound byte footprint of `InflateScratch` (RFC 1951 inflate workspace).
 ///
 /// Breakdown:
-/// - `HuffBuildScratch`: `counts` (32) + `next_code` (32) + `prefix_max` (512)
-///   + `offsets` (2048) + `assigned_sym` (576) + `assigned_rev` (576) + `assigned_len` (288) = 4,064 B
-/// - Five `DecodeTable` primary tables (`5 * 512 * 4`) = 10,240 B
+/// - `HuffBuildScratch`: `counts` (32) + `next_code` (32) + `prefix_max` (2048)
+///   + `offsets` (8192) + `assigned_sym` (576) + `assigned_rev` (576) + `assigned_len` (288)
+///   = 11,744 B (11-bit primary: `prefix_max`/`offsets` hold 2048 entries)
+/// - Five `DecodeTable` primary tables (`5 * 2048 * 4`) = 40,960 B
 /// - `code_lengths` (19) + `all_lengths` (318) = 337 B
-/// - Worst-case Kraft-complete dynamic secondary subtables (9-bit root, 15-bit max):
-///   `dyn_litlen` (340 * 4 = 1,360 B) + `dyn_dist` (80 * 4 = 320 B) = 1,680 B
+/// - Worst-case Kraft-complete dynamic secondary subtables (11-bit root, 15-bit max,
+///   so each sub-table holds at most `2^(15-11) = 16` entries):
+///   `dyn_litlen` (286 prefixes * 16 * 4 = 18,304 B) +
+///   `dyn_dist` (32 prefixes * 16 * 4 = 2,048 B) = 20,352 B
 ///   (`cl_table`, `fixed_litlen`, and `fixed_dist` have max code length <= 9, so 0 secondary B)
-pub const INFLATE_SCRATCH_BYTES: u64 = 16321
+///
+/// Excludes the resumable core's history window (`INFLATE_HISTORY_BYTES`) and
+/// the `Vec` driver's chunk buffer (`INFLATE_VEC_CHUNK_BYTES`); callers
+/// budgeting total inflate workspace must charge those separately per path.
+pub const INFLATE_SCRATCH_BYTES: u64 = 73393
 
 /// Reusable scratch state for inflate so multi-block streams allocate decode tables at most once.
-priv struct InflateScratch {
+pub struct InflateScratch {
     priv build: HuffBuildScratch
     priv fixed_ready: bool
     priv fixed_litlen: DecodeTable
@@ -26,7 +33,7 @@ priv struct InflateScratch {
 }
 
 /// Allocate reusable inflate scratch storage.
-priv fn inflate_scratch_new() -> InflateScratch {
+pub fn inflate_scratch_new() -> InflateScratch {
     InflateScratch {
         build: huff_build_scratch_new(),
         fixed_ready: false,
@@ -74,200 +81,421 @@ priv fn ensure_fixed_tables(mut scratch: InflateScratch) fails { Error } {
     scratch.fixed_ready = true
 }
 
-/// Decode a stored (uncompressed) block (BTYPE 0).
-priv fn decode_stored_block(
-    mut r: BitReader,
-    input: [u8],
-    mut out: std.bytes.Bytes,
-    max_output: u64,
-) fails { Error } {
-    br_align_to_byte(mut r)
-    let len = br_read(mut r, input, 16)?
-    let nlen = br_read(mut r, input, 16)?
-    if (len ^ nlen) != 0xFFFF {
-        fail .InvalidStoredLength
-    }
-    br_copy_aligned_bytes(mut r, input, mut out, len.to_u64(), max_output)?
+/// Phase of the resumable inflate core. Stored in `CoreState` so decoding can
+/// suspend at any `dst` boundary (mid-match, mid-stored-block, between blocks)
+/// and resume on the next call with the same full input.
+@derive(Eq, Copy)
+priv enum CorePhase {
+    /// Validate the two-byte zlib header (framed streams only).
+    Start,
+    /// Read `BFINAL`/`BTYPE` and dispatch to a stored or Huffman block.
+    BlockHeader,
+    /// Copy the remaining byte-aligned stored-block payload.
+    StoredCopy,
+    /// Decode Huffman symbols until end-of-block.
+    Huffman,
+    /// The final block is fully consumed; `consumed` holds the deflate byte count.
+    Done,
 }
 
-/// Append an LZ77 back-reference without zero-filling spare capacity, honoring overlap and `max_output`.
-priv fn copy_match(
-    mut out: std.bytes.Bytes,
-    distance: u64,
-    length: u64,
-    max_output: u64,
-) fails { Error } {
-    if distance == 0 || distance > out.len() {
-        fail .InvalidDistanceTooFar
-    }
-    check_output(max_output, out.len(), length)?
-    let _ = out.write_spare(length, { mut w =>
-        if distance == 1 {
-            w.fill(w.last_byte(), length)
-        } else {
-            w.copy_within(distance, length)
-        }
-    })
+/// Resumable decoder state shared by the streaming and `Vec` inflate paths:
+/// bit reader, 32 KiB circular history for back-references, incremental
+/// Adler-32, and any pending (split) match or stored-block remainder.
+priv struct CoreState {
+    priv reader: BitReader
+    priv window: Vec<u8>
+    priv phase: CorePhase
+    priv block_final: bool
+    priv dyn_tables: bool
+    priv pending_dist: u64
+    priv pending_len: u64
+    priv stored_remaining: u64
+    priv produced: u64
+    priv adler: u32
+    priv consumed: u64
+    priv max_output: u64
 }
 
-/// Decode literal/length and distance symbols until end-of-block (symbol 256),
-/// writing batches directly into spare capacity to avoid per-literal reserve/bounds checks.
-priv fn decode_huffman_block(
-    mut r: BitReader,
+/// Size of the circular LZ77 history window retained by the core (RFC 1951).
+priv const HISTORY_SIZE: u64 = 32768
+
+/// Chunk buffer size used by the `Vec` driver over the shared core.
+priv const VEC_CHUNK_SIZE: u64 = 32768
+
+/// Bytes allocated for the resumable core's circular history window
+/// (`CoreState.window`, charged separately from `INFLATE_SCRATCH_BYTES`).
+pub const INFLATE_HISTORY_BYTES: u64 = HISTORY_SIZE
+
+/// Bytes allocated for the `Vec` driver's chunk buffer (charged only on
+/// `core_drive_vec` paths, in addition to `INFLATE_HISTORY_BYTES`).
+pub const INFLATE_VEC_CHUNK_BYTES: u64 = VEC_CHUNK_SIZE
+
+/// Validate the two-byte zlib header (RFC 1950), before any allocation.
+priv fn check_zlib_header(input: [u8]) fails { Error } {
+    if input.len() < 2 {
+        fail .Truncated
+    }
+    let cmf = input[0]
+    let flg = input[1]
+    let header = (cmf.to_u16() << 8) | flg.to_u16()
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 || (header % 31) != 0 {
+        fail .InvalidZlibHeader
+    }
+    if (flg & 0x20) != 0 {
+        fail .UnsupportedZlibHeader
+    }
+}
+
+/// Input lookahead (bytes) required for the margin-guarded fast symbol path.
+priv const FAST_INPUT_MARGIN: u64 = 8
+
+/// Output room (bytes) required for the margin-guarded fast symbol path:
+/// one maximum-length match.
+priv const FAST_OUTPUT_MARGIN: u64 = 258
+
+/// Allocate fresh core state with an empty 32 KiB history window.
+priv fn core_state_new(max_output: u64, framed: bool) -> CoreState {
+    CoreState {
+        reader: br_new(),
+        window: Vec.filled(HISTORY_SIZE, 0u8),
+        phase: if framed { .Start } else { .BlockHeader },
+        block_final: false,
+        dyn_tables: false,
+        pending_dist: 0,
+        pending_len: 0,
+        stored_remaining: 0,
+        produced: 0,
+        adler: 1,
+        consumed: 0,
+        max_output: max_output,
+    }
+}
+
+/// Copy `count` bytes from `src[src_at..]` into `dst[dst_at..]` using `u8x32` SIMD
+/// chunks, then `u64` chunks, then a byte tail (distinct buffers; caller bounds-checks).
+priv fn copy_slice_range(mut dst: [u8], dst_at: u64, src: [u8], src_at: u64, count: u64) {
+    let i: u64 = 0
+    while (i + 32 <= count) {
+        let v = std.simd.u8x32.load(src, src_at + i)
+        std.simd.u8x32.store(v, mut dst, dst_at + i)
+        i += 32
+    }
+    while (i + 8 <= count) {
+        let w = std.bytes.load_u64_le(src, src_at + i)
+        std.bytes.store_u64_le_slice(mut dst, dst_at + i, w)
+        i += 8
+    }
+    while (i < count) {
+        dst[dst_at + i] = src[src_at + i]
+        i += 1
+    }
+}
+
+/// Insert `src` into the circular history window at absolute position `start_abs`
+/// (wrapping every `HISTORY_SIZE` bytes). A stored-block bulk copy into a large
+/// caller `dst` can exceed one full window turn, so loop segment by segment
+/// instead of assuming at most two segments.
+priv fn window_insert(mut window: Vec<u8>, start_abs: u64, src: [u8]) {
+    let n = src.len()
+    let done: u64 = 0
+    while (done < n) {
+        let slot = (start_abs + done) % HISTORY_SIZE
+        let seg = std.num.min(n - done, HISTORY_SIZE - slot)
+        copy_slice_range(mut window.view_of_mut(), slot, src, done, seg)
+        done += seg
+    }
+}
+
+/// Copy `count` bytes starting at absolute history position `src_abs` into
+/// `dst[dst_at..]` (wrapping every `HISTORY_SIZE` bytes).
+priv fn window_copy_to_dst(mut dst: [u8], dst_at: u64, window: Vec<u8>, src_abs: u64, count: u64) {
+    let slot = src_abs % HISTORY_SIZE
+    let first = std.num.min(count, HISTORY_SIZE - slot)
+    copy_slice_range(mut dst, dst_at, window.view_of(), slot, first)
+    if first < count {
+        copy_slice_range(mut dst, dst_at + first, window.view_of(), 0, count - first)
+    }
+}
+
+/// The single resumable inflate symbol loop shared by every entry point.
+///
+/// Decodes into the caller's `dst` slice, returning the number of bytes written.
+/// Splits literals, matches, and stored payloads at any `dst` boundary via
+/// `state` (`pending_len`/`pending_dist`, `stored_remaining`, reader position);
+/// returns short only when the final block is fully consumed (`phase == .Done`)
+/// or `dst` is empty. Errors propagate with `?` (no per-symbol handler).
+/// `input` is the full stream on every call (zlib-framed when `framed`, raw
+/// otherwise); the reader position in `state` indexes the deflate body.
+priv fn core_next(
+    mut state: CoreState,
+    mut scratch: InflateScratch,
+    framed: bool,
     input: [u8],
-    mut out: std.bytes.Bytes,
-    litlen: DecodeTable,
-    dist: DecodeTable,
-    max_output: u64,
-) fails { Error } {
-    let done = false
-    let pending_lit = false
-    let pending_lit_byte: u8 = 0
-    let pending_match = false
-    let pending_dist: u64 = 0
-    let pending_len: u64 = 0
-    while (!done) {
-        if pending_lit {
-            if out.len() >= max_output {
-                fail .OutputTooLarge
+    mut dst: [u8],
+) -> u64 fails { Error } {
+    if framed && input.len() < 2 {
+        fail .Truncated
+    }
+    let body: [u8] = if framed { input[2..input.len()] } else { input }
+    let dst_len = dst.len()
+    let written: u64 = 0
+    let adler_from: u64 = 0
+    loop {
+        if written >= dst_len || state.phase is .Done {
+            if written > adler_from {
+                state.adler = adler32_update(state.adler, dst[adler_from..written])
+                adler_from = written
             }
-            out.push_byte(pending_lit_byte)
-            pending_lit = false
+            return written
         }
-        if pending_match {
-            copy_match(mut out, pending_dist, pending_len, max_output)?
-            pending_match = false
+        if state.phase is .Start {
+            check_zlib_header(input)?
+            state.phase = .BlockHeader
+            continue
         }
-        let max_rem = max_output - out.len()
-        let cur_spare = if out.cap() > out.len() { out.cap() - out.len() } else { 0u64 }
-        if cur_spare == 0 && max_rem > 0 {
-            let sym = decode_symbol(litlen, mut r, input)?
-            if sym < 256 {
-                out.push_byte(sym.to_u8())
-            } else if sym == 256 {
-                return
+        if state.phase is .BlockHeader {
+            let is_final = br_read(mut state.reader, body, 1)? == 1
+            let btype = br_read(mut state.reader, body, 2)?
+            state.block_final = is_final
+            if btype == 0 {
+                br_align_to_byte(mut state.reader)
+                let len16 = br_read(mut state.reader, body, 16)?
+                let nlen16 = br_read(mut state.reader, body, 16)?
+                if (len16 ^ nlen16) != 0xFFFF {
+                    fail .InvalidStoredLength
+                }
+                let stored_len = len16.to_u64()
+                check_output(state.max_output, state.produced, stored_len)?
+                state.stored_remaining = stored_len
+                state.phase = .StoredCopy
+            } else if btype == 1 {
+                ensure_fixed_tables(mut scratch)?
+                state.dyn_tables = false
+                state.phase = .Huffman
+            } else if btype == 2 {
+                load_dynamic_tables(mut state.reader, body, mut scratch)?
+                state.dyn_tables = true
+                state.phase = .Huffman
             } else {
-                let lidx = (sym - 257).to_u64()
-                if lidx >= 29 {
-                    fail .InvalidCode
-                }
-                let base = LENGTH_BASE[lidx].to_u64()
-                let extra = LENGTH_EXTRA[lidx].to_u32()
-                let length = base + br_read(mut r, input, extra)?.to_u64()
-                let dsym = decode_symbol(dist, mut r, input)?
-                let didx = dsym.to_u64()
-                if didx >= 30 {
-                    fail .InvalidCode
-                }
-                let dbase = DIST_BASE[didx].to_u64()
-                let dextra = DIST_EXTRA[didx].to_u32()
-                let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
-                copy_match(mut out, distance, length, max_output)?
+                fail .InvalidBlockType
             }
             continue
         }
-        if max_rem == 0 {
-            let sym = decode_symbol(litlen, mut r, input)?
-            if sym == 256 {
-                return
-            }
-            if sym >= 257 {
-                let lidx = (sym - 257).to_u64()
-                if lidx >= 29 {
-                    fail .InvalidCode
-                }
-                let extra = LENGTH_EXTRA[lidx].to_u32()
-                let _ = br_read(mut r, input, extra)?
-                let dsym = decode_symbol(dist, mut r, input)?
-                let didx = dsym.to_u64()
-                if didx >= 30 {
-                    fail .InvalidCode
-                }
-                let dbase = DIST_BASE[didx].to_u64()
-                let dextra = DIST_EXTRA[didx].to_u32()
-                let distance = dbase + br_read(mut r, input, dextra)?.to_u64()
-                if distance == 0 || distance > out.len() {
-                    fail .InvalidDistanceTooFar
-                }
-            }
-            fail .OutputTooLarge
-        }
-        let batch = std.num.min(cur_spare, max_rem)
-        let inner_err: Option<Error> = .None
-        let _wrote = out.write_spare(batch, { mut w =>
-            loop {
-                let sym = decode_symbol(litlen, mut r, input) catch {
-                    e => {
-                        inner_err = .Some(e)
-                        return
-                    },
-                }
-                if sym < 256 {
-                    if w.remaining() == 0 {
-                        pending_lit = true
-                        pending_lit_byte = sym.to_u8()
-                        return
-                    }
-                    w.push(sym.to_u8())
-                } else if sym == 256 {
-                    done = true
-                    return
+        if state.phase is .StoredCopy {
+            if state.stored_remaining == 0 {
+                if state.block_final {
+                    state.consumed = br_bytes_consumed(state.reader)
+                    state.phase = .Done
                 } else {
-                    let lidx = (sym - 257).to_u64()
-                    if lidx >= 29 {
-                        inner_err = .Some(.InvalidCode)
-                        return
-                    }
-                    let base = LENGTH_BASE[lidx].to_u64()
-                    let extra = LENGTH_EXTRA[lidx].to_u32()
-                    let extra_val = br_read(mut r, input, extra) catch {
-                        e => {
-                            inner_err = .Some(e)
-                            return
-                        },
-                    }
-                    let length = base + extra_val.to_u64()
-                    let dsym = decode_symbol(dist, mut r, input) catch {
-                        e => {
-                            inner_err = .Some(e)
-                            return
-                        },
-                    }
-                    let didx = dsym.to_u64()
-                    if didx >= 30 {
-                        inner_err = .Some(.InvalidCode)
-                        return
-                    }
-                    let dbase = DIST_BASE[didx].to_u64()
-                    let dextra = DIST_EXTRA[didx].to_u32()
-                    let dextra_val = br_read(mut r, input, dextra) catch {
-                        e => {
-                            inner_err = .Some(e)
-                            return
-                        },
-                    }
-                    let distance = dbase + dextra_val.to_u64()
-                    if distance == 0 || distance > w.total_len() {
-                        inner_err = .Some(.InvalidDistanceTooFar)
-                        return
-                    }
-                    if length > w.remaining() {
-                        pending_match = true
-                        pending_dist = distance
-                        pending_len = length
-                        return
-                    }
-                    if distance == 1 {
-                        w.fill(w.last_byte(), length)
-                    } else {
-                        w.copy_within(distance, length)
+                    state.phase = .BlockHeader
+                }
+                continue
+            }
+            let space = dst_len - written
+            if state.reader.nbits >= 8 {
+                let buffered = std.num.min(
+                    state.stored_remaining,
+                    std.num.min(space, (state.reader.nbits >> 3).to_u64()),
+                )
+                let j: u64 = 0
+                while (j < buffered) {
+                    let b = (state.reader.acc & 0xFF).to_u8()
+                    dst[written] = b
+                    state.window[state.produced % HISTORY_SIZE] = b
+                    br_consume(mut state.reader, 8)
+                    state.produced += 1
+                    written += 1
+                    state.stored_remaining -= 1
+                    j += 1
+                }
+                if state.reader.nbits == 0 {
+                    // The bulk copy below jumps `pos` past the buffered bytes
+                    // without refilling; clear the drained accumulator so the
+                    // next branchless refill cannot OR stale over-loaded bits
+                    // into the following block header.
+                    state.reader.acc = 0
+                }
+                continue
+            }
+            let avail = body.len() - state.reader.pos
+            if avail == 0 {
+                fail .Truncated
+            }
+            let take = std.num.min(state.stored_remaining, std.num.min(space, avail))
+            // Defense-in-depth: mask stale bits above `nbits` before the pos jump
+            // so future refill edits cannot resurrect over-loaded accumulator bits.
+            state.reader.acc = state.reader.acc & bit_mask64(state.reader.nbits)
+            copy_slice_range(mut dst, written, body, state.reader.pos, take)
+            window_insert(mut state.window, state.produced, dst[written..(written + take)])
+            state.reader.pos += take
+            state.produced += take
+            written += take
+            state.stored_remaining -= take
+            continue
+        }
+        // Huffman phase: `state.phase` is `.Huffman` here (`.Done` returned above).
+        if state.pending_len > 0 {
+            let space = dst_len - written
+            if state.pending_dist == 1 {
+                // Overlapping run of the last byte: fill the whole sub-chunk.
+                let fill_byte = state.window[(state.produced - 1) % HISTORY_SIZE]
+                let take = std.num.min(state.pending_len, space)
+                let j: u64 = 0
+                if take > 32 {
+                    while (j + 32 <= take) {
+                        std.simd.u8x32.store(std.simd.u8x32.splat(fill_byte), mut dst, written + j)
+                        j += 32
                     }
                 }
+                while (j < take) {
+                    dst[written + j] = fill_byte
+                    j += 1
+                }
+                window_insert(mut state.window, state.produced, dst[written..(written + take)])
+                state.produced += take
+                written += take
+                state.pending_len -= take
+                continue
             }
-        })
-        if inner_err is .Some(e) {
-            fail e
+            // Copy in sub-chunks of at most `pending_dist` bytes so every source
+            // byte already exists in the window before its sub-chunk is inserted
+            // (overlap-safe); sub-chunks resume seamlessly across `dst` boundaries.
+            let take0 = std.num.min(state.pending_len, space)
+            let take = if take0 > state.pending_dist { state.pending_dist } else { take0 }
+            let src_abs = state.produced - state.pending_dist
+            if take > 32 {
+                window_copy_to_dst(mut dst, written, state.window, src_abs, take)
+            } else {
+                let j: u64 = 0
+                while (j < take) {
+                    dst[written + j] = state.window[(src_abs + j) % HISTORY_SIZE]
+                    j += 1
+                }
+            }
+            window_insert(mut state.window, state.produced, dst[written..(written + take)])
+            state.produced += take
+            written += take
+            state.pending_len -= take
+            continue
         }
+        // Margin guard: with >= 8 bytes of input lookahead and >= 258 bytes of
+        // output room the fast path may skip the per-symbol output checks (a
+        // maximal match always fits); otherwise the safe path checks explicitly.
+        // Distance validation precedes the output check in both paths.
+        let fast_loop = body.len() - br_bytes_consumed(state.reader) >= FAST_INPUT_MARGIN &&
+            state.max_output - state.produced >= FAST_OUTPUT_MARGIN
+        let sym = if state.dyn_tables {
+            decode_symbol(scratch.dyn_litlen, mut state.reader, body)?
+        } else {
+            decode_symbol(scratch.fixed_litlen, mut state.reader, body)?
+        }
+        if sym < 256 {
+            if !fast_loop && state.produced >= state.max_output {
+                fail .OutputTooLarge
+            }
+            let b = sym.to_u8()
+            dst[written] = b
+            state.window[state.produced % HISTORY_SIZE] = b
+            state.produced += 1
+            written += 1
+            continue
+        }
+        if sym == 256 {
+            if state.block_final {
+                state.consumed = br_bytes_consumed(state.reader)
+                state.phase = .Done
+            } else {
+                state.phase = .BlockHeader
+            }
+            continue
+        }
+        let lidx = (sym - 257).to_u64()
+        if lidx >= 29 {
+            fail .InvalidCode
+        }
+        let base_len = LENGTH_BASE[lidx].to_u64()
+        let extra_len_bits = LENGTH_EXTRA[lidx].to_u32()
+        let length = if extra_len_bits == 0 {
+            base_len
+        } else {
+            base_len + br_read(mut state.reader, body, extra_len_bits)?.to_u64()
+        }
+        let dsym = if state.dyn_tables {
+            decode_symbol(scratch.dyn_dist, mut state.reader, body)?
+        } else {
+            decode_symbol(scratch.fixed_dist, mut state.reader, body)?
+        }
+        let didx = dsym.to_u64()
+        if didx >= 30 {
+            fail .InvalidCode
+        }
+        let base_dist = DIST_BASE[didx].to_u64()
+        let extra_dist_bits = DIST_EXTRA[didx].to_u32()
+        let distance = if extra_dist_bits == 0 {
+            base_dist
+        } else {
+            base_dist + br_read(mut state.reader, body, extra_dist_bits)?.to_u64()
+        }
+        if distance == 0 || distance > state.produced {
+            fail .InvalidDistanceTooFar
+        }
+        if !fast_loop {
+            check_output(state.max_output, state.produced, length)?
+        }
+        state.pending_dist = distance
+        state.pending_len = length
+    }
+}
+
+/// Drive `core_next` over a 32 KiB chunk buffer, appending each chunk into a
+/// `Bytes` output, returning `(output, consumed_deflate_bytes, adler32)`.
+priv fn core_drive_vec(
+    input: [u8],
+    max_output: u64,
+    expected_len: u64,
+    framed: bool,
+    mut scratch: InflateScratch,
+) -> (Vec<u8>, u64, u32) fails { Error } {
+    let cap = initial_inflate_cap(input.len(), max_output, expected_len)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let chunk = Vec.filled(VEC_CHUNK_SIZE, 0u8)
+    let state = core_state_new(max_output, framed)
+    loop {
+        if state.phase is .Done {
+            break
+        }
+        let n = core_next(mut state, mut scratch, framed, input, mut chunk.view_of_mut())?
+        if n > 0 {
+            out.push_bytes(chunk.view_of()[0..n])
+        }
+        if n == 0 && state.phase is .Done == false {
+            fail .Truncated
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), state.consumed, state.adler)
+}
+
+/// Verify the zlib Adler-32 trailer of a fully decoded framed stream, in the
+/// same order as `zlib_decompress`: `Truncated`, then `ChecksumMismatch`,
+/// then `InvalidCode` for trailing bytes.
+priv fn check_zlib_trailer(input: [u8], consumed: u64, adler: u32) fails { Error } {
+    if input.len() < 2 {
+        fail .Truncated
+    }
+    let body_len = input.len() - 2
+    if consumed > body_len || body_len - consumed < 4 {
+        fail .Truncated
+    }
+    let t = consumed + 2
+    let expected = (input[t].to_u32() << 24)
+        | (input[t + 1].to_u32() << 16)
+        | (input[t + 2].to_u32() << 8)
+        | input[t + 3].to_u32()
+    if expected != adler {
+        fail .ChecksumMismatch
+    }
+    if consumed + 4 != body_len {
+        fail .InvalidCode
     }
 }
 
@@ -369,42 +597,8 @@ priv fn inflate_with_scratch_hint(
     expected_len: u64,
     mut scratch: InflateScratch,
 ) -> (Vec<u8>, u64) fails { Error } {
-    let cap = initial_inflate_cap(input.len(), max_output, expected_len)
-    let out = std.bytes.Bytes.with_capacity(cap)
-    let r = br_new()
-    loop {
-        let is_final = br_read(mut r, input, 1)? == 1
-        let btype = br_read(mut r, input, 2)?
-        if btype == 0 {
-            decode_stored_block(mut r, input, mut out, max_output)?
-        } else if btype == 1 {
-            ensure_fixed_tables(mut scratch)?
-            decode_huffman_block(
-                mut r,
-                input,
-                mut out,
-                scratch.fixed_litlen,
-                scratch.fixed_dist,
-                max_output,
-            )?
-        } else if btype == 2 {
-            load_dynamic_tables(mut r, input, mut scratch)?
-            decode_huffman_block(
-                mut r,
-                input,
-                mut out,
-                scratch.dyn_litlen,
-                scratch.dyn_dist,
-                max_output,
-            )?
-        } else {
-            fail .InvalidBlockType
-        }
-        if is_final {
-            let consumed = br_bytes_consumed(r)
-            return (std.bytes.Bytes.into_vec(move out), consumed)
-        }
-    }
+    let (out, consumed, _adler) = core_drive_vec(input, max_output, expected_len, false, mut scratch)?
+    (out, consumed)
 }
 
 /// Inflate a raw RFC 1951 stream, ignoring bytes after the final block.
@@ -426,34 +620,83 @@ pub fn zlib_decompress_with_hint(
     max_output: u64,
     expected_len: u64,
 ) -> Vec<u8> fails { Error } {
-    if input.len() < 2 {
-        fail .Truncated
-    }
-    let cmf = input[0]
-    let flg = input[1]
-    let header = (cmf.to_u16() << 8) | flg.to_u16()
-    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 || (header % 31) != 0 {
-        fail .InvalidZlibHeader
-    }
-    if (flg & 0x20) != 0 {
-        fail .UnsupportedZlibHeader
-    }
-    let body = input[2..input.len()]
+    check_zlib_header(input)?
     let scratch = inflate_scratch_new()
-    let (out, consumed) = inflate_with_scratch_hint(body, max_output, expected_len, mut scratch)?
-    if consumed > body.len() || body.len() - consumed < 4 {
+    let (out, consumed, adler) = core_drive_vec(input, max_output, expected_len, true, mut scratch)?
+    check_zlib_trailer(input, consumed, adler)?
+    out
+}
+
+/// Decompress an RFC 1950 zlib stream reusing caller-owned `scratch` across calls
+/// (decode tables are rebuilt per block; only allocations persist). Verifies
+/// Adler-32 and rejects trailing bytes.
+pub fn zlib_decompress_with_scratch_hint(
+    input: [u8],
+    max_output: u64,
+    expected_len: u64,
+    mut scratch: InflateScratch,
+) -> Vec<u8> fails { Error } {
+    check_zlib_header(input)?
+    let (out, consumed, adler) = core_drive_vec(input, max_output, expected_len, true, mut scratch)?
+    check_zlib_trailer(input, consumed, adler)?
+    out
+}
+
+/// Resumable streaming zlib decoder: owns its inflate scratch, bit reader,
+/// 32 KiB history window, and incremental Adler-32, so concatenated output
+/// strips equal `zlib_decompress` byte-for-byte without retaining full output.
+pub struct ZlibStream {
+    priv scratch: InflateScratch
+    priv state: CoreState
+}
+
+/// Allocate a fresh `ZlibStream` with its own scratch and empty history window.
+priv fn zlib_stream_from_scratch(move scratch: InflateScratch, max_output: u64) -> ZlibStream {
+    ZlibStream { scratch, state: core_state_new(max_output, true) }
+}
+
+/// Start a resumable zlib stream capped at `max_output` decoded bytes.
+pub fn zlib_stream_new(max_output: u64) -> ZlibStream {
+    zlib_stream_from_scratch(inflate_scratch_new(), max_output)
+}
+
+/// Start a resumable zlib stream reusing caller-owned `scratch`.
+pub fn zlib_stream_with_scratch(move scratch: InflateScratch, max_output: u64) -> ZlibStream {
+    zlib_stream_from_scratch(move scratch, max_output)
+}
+
+/// Recover the `InflateScratch` owned by a (typically finished) stream for reuse.
+pub fn zlib_stream_take_scratch(move s: ZlibStream) -> InflateScratch {
+    let scratch = move s.scratch
+    scratch
+}
+
+/// Decode the next strip into `dst`, returning the number of bytes filled.
+/// `input` is the full zlib stream on every call; literals, matches, and stored
+/// payloads may split at any `dst` boundary. Returns `0` only when the final
+/// block is fully consumed (an empty `dst` also returns `0` without progress).
+/// The stream is unusable after any error: discard it (or recover its scratch
+/// with `zlib_stream_take_scratch`) instead of calling `next` again.
+pub fn zlib_stream_next(mut s: ZlibStream, input: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    core_next(mut s.state, mut s.scratch, true, input, mut dst)?
+}
+
+/// Whether the final block has been fully consumed.
+pub fn zlib_stream_finished(s: ZlibStream) -> bool {
+    s.state.phase is .Done
+}
+
+/// Total decoded bytes produced so far.
+pub fn zlib_stream_produced(s: ZlibStream) -> u64 {
+    s.state.produced
+}
+
+/// Verify a finished stream against `input` (the full zlib stream): incremental
+/// Adler-32 must match the trailer and no trailing bytes may remain.
+pub fn zlib_stream_finish(mut s: ZlibStream, input: [u8]) -> () fails { Error } {
+    if s.state.phase is .Done {
+        check_zlib_trailer(input, s.state.consumed, s.state.adler)?
+    } else {
         fail .Truncated
     }
-    let t = consumed
-    let expected = (body[t].to_u32() << 24)
-        | (body[t + 1].to_u32() << 16)
-        | (body[t + 2].to_u32() << 8)
-        | body[t + 3].to_u32()
-    if expected != adler32(out.view_of()) {
-        fail .ChecksumMismatch
-    }
-    if t + 4 != body.len() {
-        fail .InvalidCode
-    }
-    out
 }

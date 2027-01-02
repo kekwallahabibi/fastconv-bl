@@ -24,28 +24,33 @@ pub const FILTERS: [u8; 5] = [
 ]
 
 /// Isolated single-byte wrapping addition required by RFC 2083 modulo-256 filters.
+@inline
 @overflow(wrap)
 priv fn wrap_add_u8(a: u8, b: u8) -> u8 {
     a + b
 }
 
 /// Isolated single-byte wrapping subtraction required by RFC 2083 modulo-256 filters.
+@inline
 @overflow(wrap)
 priv fn wrap_sub_u8(a: u8, b: u8) -> u8 {
     a - b
 }
 
 /// Floor average of two bytes without widening past `u8` (never overflows).
+@inline
 priv fn average(left: u8, above: u8) -> u8 {
     (left & above) + ((left ^ above) >> 1)
 }
 
 /// Absolute value of a small `i32` difference (range bounded by Paeth predictor).
+@inline
 priv fn abs_i32(x: i32) -> i32 {
     if x < 0 { 0 - x } else { x }
 }
 
 /// The Paeth predictor (RFC 2083 section 6.6).
+@inline
 pub fn paeth(left: u8, above: u8, upper_left: u8) -> u8 {
     let l = left.to_i32()
     let a = above.to_i32()
@@ -64,16 +69,113 @@ pub fn paeth(left: u8, above: u8, upper_left: u8) -> u8 {
 }
 
 /// 8-byte SWAR floor average of packed unsigned bytes (zero cross-lane carry).
+@inline
 priv fn avg_u8x8(a: u64, b: u64) -> u64 {
     (a & b) + (((a ^ b) & 0xFEFE_FEFE_FEFE_FEFEu64) >> 1)
 }
 
 /// 8-byte SWAR wrapping byte subtraction `(a - b) mod 256` per lane (never borrows or traps).
+@inline
 priv fn sub_u8x8(a: u64, b: u64) -> u64 {
     let hi: u64 = 0x8080_8080_8080_8080
     let lo: u64 = 0x7F7F_7F7F_7F7F_7F7F
     let t = (a | hi) - (b & lo)
     t ^ ((a ^ (b ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & hi)
+}
+
+/// Branchless `i16x16` Paeth predictor lanes over zero-extended `u8` inputs.
+///
+/// Exact RFC 2083 tie-breaking (`dl<=da&&dl<=dul->a`; `da<=dul->b`; else `c`)
+/// is reproduced with strict comparisons only:
+/// `pred = (min(apb,apc)<apa) ? (apc<apb ? c : b) : a`.
+/// Lane values stay in `[-255, 510]`, far inside `i16`, so the default
+/// `@overflow(trap)` can never engage here.
+/// Proven lane-for-lane against scalar `paeth` over all 256^3 `(a,b,c)` triples
+/// in `filter_tests.blood`.
+@inline
+priv fn paeth_step(
+    a: simd<i16, 16>,
+    b: simd<i16, 16>,
+    c: simd<i16, 16>,
+) -> simd<i16, 16> {
+    let pa = b - c
+    let pb = a - c
+    let pc = pa + pb
+    let apa = std.simd.i16x16.max(pa, 0i16 - pa)
+    let apb = std.simd.i16x16.max(pb, 0i16 - pb)
+    let apc = std.simd.i16x16.max(pc, 0i16 - pc)
+    let b_or_c = std.simd.i16x16.select(apc < apb, c, b)
+    let min_bc = std.simd.i16x16.min(apb, apc)
+    std.simd.i16x16.select(min_bc < apa, b_or_c, a)
+}
+
+/// Narrow-check the `16-bpp` valid lanes of an `i16x16` difference vector.
+/// Lane values are `(x mod 256)` results in `[-255, 255]`; the low byte equals
+/// the filtered byte. Extracts and writes only the first `count` lanes, which
+/// keeps in-place and overlapping-offset callers from touching bytes past `at + count`.
+@inline
+priv fn store_valid_lanes(diff: simd<i16, 16>, mut dst: [u8], at: u64, count: u64) {
+    let j: u64 = 0
+    while (j < count) {
+        dst[at + j] = std.simd.i16x16.lane(diff, j).to_u8()
+        j += 1
+    }
+}
+
+/// In-place Paeth unfilter for `bpp == 4` (4 valid lanes per step).
+///
+/// The decode recurrence lags by `bpp`, so one `i16x16` step starting at `i`
+/// can finalize only lanes `i..i+4`: their `left`/`upper_left` bytes are the
+/// already-finalized decoded bytes at `i-4` (resp. `prev[i-4]`). Loads are
+/// taken from the partially decoded row; stores touch only the 4 valid lanes.
+priv fn paeth_unfilter_bpp4_inplace(mut row: [u8], prev: [u8]) {
+    let len = row.len()
+    let split = std.num.min(4u64, len)
+    for i in 0u64..split {
+        row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
+    }
+    let i = split
+    while (i + 16 <= len) {
+        let l = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i - 4))
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i))
+        let c = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i - 4))
+        let f = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i))
+        let pred = paeth_step(l, b, c)
+        let sum = std.simd.i16x16.wrapping_add(f, pred)
+        store_valid_lanes(sum, mut row, i, 4)
+        i += 4
+    }
+    while (i < len) {
+        row[i] = wrap_add_u8(row[i], paeth(row[i - 4], prev[i], prev[i - 4]))
+        i += 1
+    }
+}
+
+/// In-place Paeth unfilter for `bpp == 3` (3 valid lanes per step).
+///
+/// Same sliding-window scheme as `bpp == 4`: the first 3 lanes of a 16-byte
+/// window at `i` depend only on already-finalized bytes at `i-3`.
+priv fn paeth_unfilter_bpp3_inplace(mut row: [u8], prev: [u8]) {
+    let len = row.len()
+    let split = std.num.min(3u64, len)
+    for i in 0u64..split {
+        row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
+    }
+    let i = split
+    while (i + 16 <= len) {
+        let l = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i - 3))
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i))
+        let c = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i - 3))
+        let f = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i))
+        let pred = paeth_step(l, b, c)
+        let sum = std.simd.i16x16.wrapping_add(f, pred)
+        store_valid_lanes(sum, mut row, i, 3)
+        i += 3
+    }
+    while (i < len) {
+        row[i] = wrap_add_u8(row[i], paeth(row[i - 3], prev[i], prev[i - 3]))
+        i += 1
+    }
 }
 
 /// Reverse one PNG scanline filter in place with zero heap allocations.
@@ -203,14 +305,20 @@ pub fn unfilter_row(filter: u8, mut row: [u8], prev: [u8], bpp: u64) -> () fails
             }
         },
         4 => {
-            let split = std.num.min(bpp, len)
-            for i in 0u64..split {
-                row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
-            }
-            let i = split
-            while (i < len) {
-                row[i] = wrap_add_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
-                i += 1
+            if bpp == 4 {
+                paeth_unfilter_bpp4_inplace(mut row, prev)
+            } else if bpp == 3 {
+                paeth_unfilter_bpp3_inplace(mut row, prev)
+            } else {
+                let split = std.num.min(bpp, len)
+                for i in 0u64..split {
+                    row[i] = wrap_add_u8(row[i], paeth(0, prev[i], 0))
+                }
+                let i = split
+                while (i < len) {
+                    row[i] = wrap_add_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+                    i += 1
+                }
             }
         },
         _ => fail .Format("invalid scanline filter type"),
@@ -248,7 +356,112 @@ priv fn unfilter_row_from(
                 i += 1
             }
         },
-        1 | 3 | 4 => {
+        1 => {
+            // Fused Sub: register-carried left pixel, bytes read once from `src`.
+            let split = std.num.min(bpp, len)
+            let r0: u8 = if split > 0 { src[0] } else { 0u8 }
+            let r1: u8 = if split > 1 { src[1] } else { 0u8 }
+            let r2: u8 = if split > 2 { src[2] } else { 0u8 }
+            let r3: u8 = if split > 3 { src[3] } else { 0u8 }
+            let i: u64 = 0
+            while (i < split) {
+                dst[i] = src[i]
+                i += 1
+            }
+            if bpp == 3 && len >= 3 {
+                let i: u64 = 3
+                while (i + 3 <= len) {
+                    r0 = wrap_add_u8(src[i], r0)
+                    r1 = wrap_add_u8(src[i + 1], r1)
+                    r2 = wrap_add_u8(src[i + 2], r2)
+                    dst[i] = r0
+                    dst[i + 1] = r1
+                    dst[i + 2] = r2
+                    i += 3
+                }
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], dst[i - 3])
+                    i += 1
+                }
+            } else if bpp == 4 && len >= 4 {
+                let i: u64 = 4
+                while (i + 4 <= len) {
+                    r0 = wrap_add_u8(src[i], r0)
+                    r1 = wrap_add_u8(src[i + 1], r1)
+                    r2 = wrap_add_u8(src[i + 2], r2)
+                    r3 = wrap_add_u8(src[i + 3], r3)
+                    dst[i] = r0
+                    dst[i + 1] = r1
+                    dst[i + 2] = r2
+                    dst[i + 3] = r3
+                    i += 4
+                }
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], dst[i - 4])
+                    i += 1
+                }
+            } else {
+                let i = split
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], dst[i - bpp])
+                    i += 1
+                }
+            }
+        },
+        3 => {
+            // Fused Average: left pixel carried in registers, `src` read once.
+            let split = std.num.min(bpp, len)
+            for i in 0u64..split {
+                dst[i] = wrap_add_u8(src[i], prev[i] >> 1)
+            }
+            if bpp == 3 && len >= 3 {
+                let r0 = dst[0]
+                let r1 = dst[1]
+                let r2 = dst[2]
+                let i: u64 = 3
+                while (i + 3 <= len) {
+                    r0 = wrap_add_u8(src[i], average(r0, prev[i]))
+                    r1 = wrap_add_u8(src[i + 1], average(r1, prev[i + 1]))
+                    r2 = wrap_add_u8(src[i + 2], average(r2, prev[i + 2]))
+                    dst[i] = r0
+                    dst[i + 1] = r1
+                    dst[i + 2] = r2
+                    i += 3
+                }
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], average(dst[i - 3], prev[i]))
+                    i += 1
+                }
+            } else if bpp == 4 && len >= 4 {
+                let r0 = dst[0]
+                let r1 = dst[1]
+                let r2 = dst[2]
+                let r3 = dst[3]
+                let i: u64 = 4
+                while (i + 4 <= len) {
+                    r0 = wrap_add_u8(src[i], average(r0, prev[i]))
+                    r1 = wrap_add_u8(src[i + 1], average(r1, prev[i + 1]))
+                    r2 = wrap_add_u8(src[i + 2], average(r2, prev[i + 2]))
+                    r3 = wrap_add_u8(src[i + 3], average(r3, prev[i + 3]))
+                    dst[i] = r0
+                    dst[i + 1] = r1
+                    dst[i + 2] = r2
+                    dst[i + 3] = r3
+                    i += 4
+                }
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], average(dst[i - 4], prev[i]))
+                    i += 1
+                }
+            } else {
+                let i = split
+                while (i < len) {
+                    dst[i] = wrap_add_u8(src[i], average(dst[i - bpp], prev[i]))
+                    i += 1
+                }
+            }
+        },
+        4 => {
             copy_slice_range(mut dst, 0u64, src, 0u64, len)
             unfilter_row(filter, mut dst[0..len], prev, bpp)?
         },
@@ -321,10 +534,31 @@ pub fn filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: [u8]) ->
             for i in 0u64..split {
                 out[i] = wrap_sub_u8(row[i], paeth(0, prev[i], 0))
             }
-            let i = split
-            while (i < len) {
-                out[i] = wrap_sub_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
-                i += 1
+            if bpp == 4 || bpp == 3 {
+                // Encode has no recurrence: the left byte is the known source
+                // pixel `bpp` behind, so full 16-lane windows are independent.
+                let step: u64 = if bpp == 4 { 4u64 } else { 3u64 }
+                let i = split
+                while (i + 16 <= len) {
+                    let l = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i - step))
+                    let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i))
+                    let c = std.simd.i16x16.widen_u8(std.simd.u8x16.load(prev, i - step))
+                    let r = std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, i))
+                    let pred = paeth_step(l, b, c)
+                    let diff = std.simd.i16x16.wrapping_sub(r, pred)
+                    store_valid_lanes(diff, mut out, i, 16)
+                    i += 16
+                }
+                while (i < len) {
+                    out[i] = wrap_sub_u8(row[i], paeth(row[i - step], prev[i], prev[i - step]))
+                    i += 1
+                }
+            } else {
+                let i = split
+                while (i < len) {
+                    out[i] = wrap_sub_u8(row[i], paeth(row[i - bpp], prev[i], prev[i - bpp]))
+                    i += 1
+                }
             }
         },
         _ => copy_slice_range(mut out, 0u64, row, 0u64, len),

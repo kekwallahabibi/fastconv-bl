@@ -277,6 +277,24 @@ test "invalid filter type is rejected" {
     assert r_over is .Err(.Deflate(.OutputTooLarge))
 }
 
+test "trailer checksum error precedes invalid filter row error" {
+    // 1x1 RGB8 with invalid filter byte 7 AND a corrupted Adler-32 trailer:
+    // one-shot ordering inflates and verifies the trailer first, so the
+    // checksum mismatch wins over the row-format error.
+    let raw: [u8; 4] = [7, 1, 2, 3]
+    let comp = fc.deflate.zlib_compress(raw, .Default)
+    let last = comp.len() - 1
+    comp[last] = comp[last] ^ 0xFF
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    out.push_bytes(test_ihdr(1, 1, 8, 2, 0).view_of())
+    out.push_bytes(test_chunk(KIND_IDAT, comp.view_of()).view_of())
+    out.push_bytes(test_chunk(KIND_IEND, b"").view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = try { test_decode_first_frame(bytes.view_of(), Transformations.default())? }
+    assert r is .Err(.Deflate(.ChecksumMismatch))
+}
+
 test "limits bound decompressed size, plte, trns, and default is unset" {
     assert Limits.default().bytes == std.u64.MAX
 
@@ -612,7 +630,10 @@ test "tiny adam7 subbyte and 16bit trns decode pixel exact" {
 }
 
 test "limits enforce combined decode footprint across raw, scratch, compressed, inflate, and metadata" {
-    // 16x16 8-bit grayscale: raw_len = 272, prev_row = 16, curr_row = 16 -> frame fixed = 304.
+    // 16x16 8-bit grayscale: raw_len = 272 (not charged on the streaming
+    // path), prev_row/curr_row growth peaks = 64-byte minimum buckets,
+    // streaming strip buffer = min(raw_len, 16 rows) = 272 -> planner rows =
+    // 400, plus the inflate scratch tables and the 32 KiB core history window.
     let w: u32 = 16
     let h: u32 = 16
     let pixels = Vec.filled(256, 7u8)
@@ -630,7 +651,7 @@ test "limits enforce combined decode footprint across raw, scratch, compressed, 
 
     // Enough for frame data + row scratch + compressed bytes, but not inflate workspace -> rejected.
     let d2 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d2, Limits { bytes: 304 + bytes.len() })
+    Decoder.set_limits(mut d2, Limits { bytes: 576 + bytes.len() })
     let r2 = Decoder.read_info(move d2)?
     let res2 = try { Reader.next_frame(mut r2, mut buf.view_of_mut())? }
     assert res2 is .Err(.LimitsExceeded)
@@ -639,7 +660,7 @@ test "limits enforce combined decode footprint across raw, scratch, compressed, 
 
     // Combined frame + inflate workspace + compressed staging limit succeeds pixel-exact.
     let d3 = Decoder.new(bytes.view_of())
-    Decoder.set_limits(mut d3, Limits { bytes: 304 + fc.deflate.INFLATE_SCRATCH_BYTES + bytes.len() })
+    Decoder.set_limits(mut d3, Limits { bytes: 400 + fc.deflate.INFLATE_SCRATCH_BYTES + fc.deflate.INFLATE_HISTORY_BYTES + bytes.len() })
     let r3 = Decoder.read_info(move d3)?
     let _f3 = Reader.next_frame(mut r3, mut buf.view_of_mut())?
     assert_bytes_eq(buf.view_of(), pixels.view_of())

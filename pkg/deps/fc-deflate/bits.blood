@@ -1,6 +1,7 @@
 namespace fc.deflate
 
 /// Fail with OutputTooLarge when appending `needed` bytes past `produced` would exceed `max_output`.
+@inline
 priv fn check_output(max_output: u64, produced: u64, needed: u64) fails { Error } {
     if produced > max_output || needed > max_output - produced {
         fail .OutputTooLarge
@@ -24,6 +25,7 @@ priv fn initial_inflate_cap(input_len: u64, max_output: u64, expected_len: u64) 
 }
 
 /// Low `count` bits mask for `count <= 64`.
+@inline
 priv fn bit_mask64(count: u32) -> u64 {
     if count >= 64 {
         std.u64.MAX
@@ -45,30 +47,28 @@ priv fn br_new() -> BitReader {
     BitReader { pos: 0, acc: 0, nbits: 0 }
 }
 
-/// Refill the accumulator using 8-byte and 4-byte LE loads when available, then byte tail.
+/// Refill the accumulator with a branchless 8-byte LE load when at least 8 input
+/// bytes remain and at most 56 bits are claimed, else fall back to the byte tail.
+/// The `nbits |= 56` claim advancement re-reads the top bytes on the next refill,
+/// so over-loaded bits beyond the claimed count are simply loaded again.
+@inline
 priv fn br_refill(mut r: BitReader, data: [u8]) {
-    let rem = data.len() - r.pos
-    if r.nbits == 0 && rem >= 8 {
-        r.acc = std.bytes.load_u64_le(data, r.pos)
-        r.pos += 8
-        r.nbits = 64
-        return
-    }
-    if r.nbits <= 32 && data.len() - r.pos >= 4 {
-        let word = std.bytes.load_u32_le(data, r.pos).to_u64()
-        r.acc = r.acc | (word << r.nbits.to_u64())
-        r.pos += 4
-        r.nbits += 32
-    }
-    while (r.nbits <= 56 && r.pos < data.len()) {
-        let b = data[r.pos].to_u64()
-        r.acc = r.acc | (b << r.nbits.to_u64())
-        r.pos += 1
-        r.nbits += 8
+    if r.nbits <= 56 && r.pos + 8 <= data.len() {
+        r.acc = r.acc | (std.bytes.load_u64_le(data, r.pos) << r.nbits.to_u64())
+        r.pos += ((63u32 - r.nbits) >> 3).to_u64()
+        r.nbits = r.nbits | 56
+    } else {
+        while (r.nbits <= 56 && r.pos < data.len()) {
+            let b = data[r.pos].to_u64()
+            r.acc = r.acc | (b << r.nbits.to_u64())
+            r.pos += 1
+            r.nbits += 8
+        }
     }
 }
 
 /// Drop `count` buffered bits (`count <= r.nbits`).
+@inline
 priv fn br_consume(mut r: BitReader, count: u32) {
     if count >= 64 {
         r.acc = 0
@@ -79,6 +79,7 @@ priv fn br_consume(mut r: BitReader, count: u32) {
 }
 
 /// Peek up to `count` bits (`count <= 32`), returning `(value, available_bits)`.
+@inline
 priv fn br_peek_upto(mut r: BitReader, data: [u8], count: u32) -> (u32, u32) {
     if r.nbits < count {
         br_refill(mut r, data)
@@ -89,6 +90,7 @@ priv fn br_peek_upto(mut r: BitReader, data: [u8], count: u32) -> (u32, u32) {
 }
 
 /// Read exactly `count` bits (`count <= 32`), or fail with Truncated.
+@inline
 priv fn br_read(mut r: BitReader, data: [u8], count: u32) -> u32 fails { Error } {
     if count == 0 {
         return 0
@@ -115,33 +117,6 @@ priv fn br_align_to_byte(mut r: BitReader) {
 /// Number of whole input bytes logically consumed (excluding eagerly buffered whole bytes).
 priv fn br_bytes_consumed(r: BitReader) -> u64 {
     r.pos - (r.nbits >> 3).to_u64()
-}
-
-/// Copy `len` byte-aligned stored-block bytes into `out`, enforcing `max_output` up front.
-priv fn br_copy_aligned_bytes(
-    mut r: BitReader,
-    data: [u8],
-    mut out: std.bytes.Bytes,
-    len: u64,
-    max_output: u64,
-) fails { Error } {
-    check_output(max_output, out.len(), len)?
-    let remaining = len
-    while (remaining > 0 && r.nbits >= 8) {
-        out.push_byte((r.acc & 0xFF).to_u8())
-        br_consume(mut r, 8)
-        remaining -= 1
-    }
-    let avail = data.len() - r.pos
-    let take = std.num.min(remaining, avail)
-    if take > 0 {
-        out.push_bytes(data[r.pos..(r.pos + take)])
-        r.pos += take
-        remaining -= take
-    }
-    if remaining > 0 {
-        fail .Truncated
-    }
 }
 
 /// LSB-first 64-bit accumulator bit writer flushing 32-bit LE words into a single Bytes buffer.

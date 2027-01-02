@@ -1,10 +1,10 @@
 namespace fc.deflate
 
-/// Bits indexed directly by the primary Huffman lookup table (2 KiB for 512 u32 slots).
-priv const PRIMARY_BITS: u32 = 9
+/// Bits indexed directly by the primary Huffman lookup table (8 KiB for 2048 u32 slots).
+priv const PRIMARY_BITS: u32 = 11
 
 /// Number of entries in the primary Huffman lookup table.
-priv const PRIMARY_SIZE: u64 = 1u64 << 9
+priv const PRIMARY_SIZE: u64 = 1u64 << PRIMARY_BITS
 
 /// Maximum offset representable in a packed 20-bit sub-table link entry.
 priv const MAX_SECONDARY_OFFSET: u64 = 0xFFFFF
@@ -62,6 +62,7 @@ priv fn huff_build_scratch_new() -> HuffBuildScratch {
 }
 
 /// Bit-reverse the low `len` bits of `code` (`len <= 16`).
+@inline
 priv fn reverse_bits(code: u16, len: u8) -> u16 {
     if len == 0 {
         return 0
@@ -70,6 +71,7 @@ priv fn reverse_bits(code: u16, len: u8) -> u16 {
 }
 
 /// Decode one Huffman symbol using the compact primary/secondary lookup tables.
+@inline
 priv fn decode_symbol(table: DecodeTable, mut r: BitReader, data: [u8]) -> u16 fails { Error } {
     let (index, avail) = br_peek_upto(mut r, data, PRIMARY_BITS)
     let entry = table.primary[index.to_u64()]
