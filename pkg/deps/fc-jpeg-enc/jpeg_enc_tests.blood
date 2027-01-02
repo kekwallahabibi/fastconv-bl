@@ -1767,6 +1767,17 @@ test "standard_tables const codes match build_table reference" {
     }
 }
 
+test "compute_grown_cap stepped policy: doubling below 1MiB, 1MiB steps above" {
+    // Below threshold: doubling.
+    assert compute_grown_cap(512 * 1024, 512 * 1024 + 1, 64 * 1024 * 1024) == 1024 * 1024
+    // At/above threshold: fixed 1 MiB step (2 MiB + 1 byte need -> 3 MiB, not 4 MiB).
+    assert compute_grown_cap(2 * 1024 * 1024, 2 * 1024 * 1024 + 1, 64 * 1024 * 1024) == 3 * 1024 * 1024
+    assert compute_grown_cap(8 * 1024 * 1024, 8 * 1024 * 1024 + 4096, 64 * 1024 * 1024) == 9 * 1024 * 1024
+    // No growth when need already fits; cap at max_allowed.
+    assert compute_grown_cap(1024, 1000, 64 * 1024 * 1024) == 1024
+    assert compute_grown_cap(2 * 1024 * 1024, 2 * 1024 * 1024 + 1, 2 * 1024 * 1024 + 4096) == 2 * 1024 * 1024 + 4096
+}
+
 test "large output over 2MiB encodes with stepped BitWriter growth" {
     // 1024x1024 incompressible noise forces a > 2 MiB scan at q100.
     let noise = Vec.with_capacity<u8>(1024 * 1024 * 3)

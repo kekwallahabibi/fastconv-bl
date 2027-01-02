@@ -148,11 +148,10 @@ priv fn bw_ensure_space(mut bw: BitWriter, count: u64, dst_len: u64) -> Option<u
                 // which doubles above 1 MiB and could overshoot `max_memory`.
                 // Old `bw.owned` (`current_cap`) and `grown` (`target_cap`) coexist
                 // during the copy, so require `current_cap + target_cap <= mem_room`.
-                // In the >= 1 MiB region (where growth changed from linear steps
-                // to doubling), a doubled cap that overshoots the pairing check
-                // is clamped to `mem_room - current_cap` when that still fits
-                // `need`, instead of latching; below 1 MiB the previous
-                // doubling+latch semantics are preserved exactly.
+                // At or above 1 MiB, if the stepped target overshoots the
+                // pairing check, clamp it to `mem_room - current_cap` when
+                // that still fits `need`, instead of latching; below 1 MiB
+                // the doubling+latch semantics are preserved exactly.
                 if current_cap > mem_room {
                     bw_latch(mut bw, .MemoryLimitExceeded)
                     return .None
