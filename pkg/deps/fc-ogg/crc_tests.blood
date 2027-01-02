@@ -1,0 +1,76 @@
+namespace fc.ogg
+
+/// Independent oracle: classic polynomial long division of `message * x^32`
+/// by the generator, most-significant bit first. Different loop structure
+/// from the byte-wise implementation under test.
+priv fn test_long_division(data: [u8]) -> u32 {
+    let remainder: u32 = 0
+    let bit_at: u64 = 0
+    let total_bits = data.len() * 8 + 32
+    while (bit_at < total_bits) {
+        let bit: u32 = if bit_at < data.len() * 8 {
+            let byte = data[bit_at / 8]
+            ((byte >> (7 - (bit_at % 8).to_u8())).to_u32() & 1)
+        } else {
+            0
+        }
+        let carry = remainder >> 31
+        remainder = (remainder << 1) | bit
+        if carry == 1 {
+            remainder ^= OGG_CRC_POLYNOMIAL
+        }
+        bit_at += 1
+    }
+    remainder
+}
+
+test "ogg crc matches polynomial long division oracle" {
+    let ff = test_filled(64, 0xFF)
+    let zeros = test_filled(64, 0x00)
+    let inputs: Vec<Vec<u8>> = [[], test_concat([], [49, 50, 51, 52, 53, 54, 55, 56, 57]), test_concat([], [79, 103, 103, 83]), ff, zeros]
+    assert inputs.len() == 5
+    let i: u64 = 0
+    while (i < inputs.len()) {
+        assert checksum(inputs[i].view_of()) == test_long_division(inputs[i].view_of())
+        i += 1
+    }
+}
+
+test "ogg crc known answers" {
+    assert checksum([]) == 0u32
+    assert checksum([49, 50, 51, 52, 53, 54, 55, 56, 57]) == 0x89A1_897Fu32
+    assert checksum([79, 103, 103, 83]) == 0x5FB0_A94Fu32
+    let ff = test_filled(64, 0xFF)
+    assert checksum(ff.view_of()) == 0x3127_375Eu32
+}
+
+test "ogg generator polynomial is divisible by itself" {
+    // The generator including its x^32 term, followed by the 32 zero bits the
+    // CRC appends, is an exact multiple of the generator: remainder zero.
+    assert checksum([0x01, 0x04, 0xC1, 0x1D, 0xB7]) == 0u32
+}
+
+test "ogg incremental crc matches one shot at every split" {
+    let data = test_concat([79, 103, 103, 83, 0, 2], std.bytes.of_str("see the incremental CRC agree"))
+    let whole = checksum(data.view_of())
+    let split: u64 = 0
+    let mismatches: u64 = 0
+    let checked: u64 = 0
+    while (split <= data.len()) {
+        let left = data.view_of()[0..split]
+        let right = data.view_of()[split..data.len()]
+        if crc_update(crc_update(0, left), right) != whole {
+            mismatches += 1
+        }
+        checked += 1
+        split += 1
+    }
+    assert checked == data.len() + 1
+    assert mismatches == 0
+}
+
+test "ogg pending cap counts before growth" {
+    assert checked_pending_total(MAX_PACKET_BYTES - 1, 1)? == MAX_PACKET_BYTES
+    assert try { checked_pending_total(MAX_PACKET_BYTES, 1)? } is .Err(.PacketTooLarge)
+    assert try { checked_pending_total(0xFFFF_FFFF_FFFF_FFFF, 1)? } is .Err(.PacketTooLarge)
+}

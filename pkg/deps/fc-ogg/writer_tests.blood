@@ -1,0 +1,306 @@
+namespace fc.ogg
+
+test "empty packet is one zero segment page" {
+    let bytes = test_encode_one([], 9, .EndPage, 0)?
+    let expected: [u8] = [79, 103, 103, 83, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 79, 155, 124, 23, 1, 0]
+    assert_bytes_eq(bytes.view_of(), expected)
+}
+
+test "laces 255 and 510 byte packets with exact wire bytes" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let p255 = test_filled(255, 0x01)
+    let p510 = test_filled(510, 0x02)
+    w.write_packet(p255.view_of(), 1, .NormalPacket, 10)?
+    w.write_packet(p510.view_of(), 1, .EndPage, 20)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    assert bytes.len() == 797
+    assert bytes[26] == 5
+    assert_bytes_eq(bytes.view_of()[27..32], [255, 0, 255, 255, 0])
+    assert bytes[5] == FLAG_BOS
+    assert read_u64_le(bytes.view_of(), 6) == 20
+    assert read_u32_le(bytes.view_of(), 14) == 1
+    assert read_u32_le(bytes.view_of(), 18) == 0
+    // Stored CRC matches the page with the CRC field zeroed.
+    let zeroed = bytes.clone()
+    zeroed[22] = 0
+    zeroed[23] = 0
+    zeroed[24] = 0
+    zeroed[25] = 0
+    assert read_u32_le(bytes.view_of(), 22) == checksum(zeroed.view_of())
+}
+
+test "packet spans pages with continuation and minus one granule" {
+    let data = test_filled(70_000, 0xAB)
+    let bytes = test_encode_one(data.view_of(), 3, .EndStream, 4242)?
+    let body1: u64 = 255 * 255
+    let page2 = 27 + 255 + body1
+    assert bytes[26] == 255
+    assert bytes[5] == FLAG_BOS
+    assert read_u64_le(bytes.view_of(), 6) == GRANULE_NONE
+    let lace_ok: bool = true
+    let i: u64 = 0
+    while (i < 255) {
+        if bytes[27 + i] != 255 {
+            lace_ok = false
+        }
+        i += 1
+    }
+    assert lace_ok
+    assert bytes[page2 + 5] == (FLAG_CONTINUED | FLAG_EOS)
+    assert read_u64_le(bytes.view_of(), page2 + 6) == 4242
+    assert bytes.len() == page2 + 27 + 20 + (70_000 - body1)
+    assert bytes[bytes.len() - 1] == 0xAB
+}
+
+test "new page after 255 segments at packet boundary" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let packet = [7u8]
+    let i: u64 = 0
+    while (i < 300) {
+        w.write_packet(packet, 1, .NormalPacket, i)?
+        i += 1
+    }
+    w.write_packet(packet, 1, .EndPage, 300)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    assert bytes[26] == 255
+    assert read_u64_le(bytes.view_of(), 6) == 254
+    let page2: u64 = 27 + 255 + 255
+    assert bytes[page2 + 26] == 46
+    assert (bytes[page2 + 5] & FLAG_CONTINUED) == 0
+    assert read_u64_le(bytes.view_of(), page2 + 6) == 300
+}
+
+test "bos and eos flags once per stream with per stream sequences" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let p: u32 = 0
+    while (p < 3) {
+        w.write_packet([1, 2, 3], 5, .EndPage, p.to_u64())?
+        p += 1
+    }
+    w.write_packet([4], 6, .EndStream, 0)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    // Four one-packet pages; page sizes are 27 + segments + body.
+    let page_len: u64 = 27 + 1 + 3
+    assert bytes.len() == page_len * 3 + 27 + 1 + 1
+    assert bytes[5] == FLAG_BOS
+    assert bytes[page_len + 5] == 0
+    assert bytes[2 * page_len + 5] == 0
+    assert bytes[3 * page_len + 5] == (FLAG_BOS | FLAG_EOS)
+    assert read_u32_le(bytes.view_of(), 18) == 0
+    assert read_u32_le(bytes.view_of(), page_len + 18) == 1
+    assert read_u32_le(bytes.view_of(), 2 * page_len + 18) == 2
+    assert read_u32_le(bytes.view_of(), 3 * page_len + 18) == 0
+    assert read_u32_le(bytes.view_of(), 3 * page_len + 14) == 6
+}
+
+test "rejects writes after end of stream" {
+    let w = PacketWriter.new()
+    match try { w.write_packet([1], 1, .EndStream, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
+    assert try { w.write_packet([2], 1, .EndPage, 0)? } is .Err(.StreamEnded)
+    let bytes = w.finish()?
+    assert bytes.len() == 29
+}
+
+test "rejects serial switch of a different stream only at page start" {
+    // Switching serial at a packet boundary flushes the open page first.
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    w.write_packet([1], 1, .NormalPacket, 0)?
+    assert w.pending_body_bytes() == 1
+    assert w.pending_segments() == 1
+    w.write_packet([2, 3], 2, .EndStream, 0)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    assert bytes.len() == (27 + 1 + 1) + (27 + 1 + 2)
+    let packets = expect_read_ok(bytes.view_of())
+    assert packets.len() == 2
+    assert_bytes_eq(packets[0].data.view_of(), [1])
+    assert packets[1].stream_serial() == 2
+    assert_bytes_eq(packets[1].data.view_of(), [2, 3])
+}
+
+test "flush_page on empty writer is a no-op and pending stays zero" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    w.flush_page(true)
+    assert w.output_len() == 0
+    assert w.pending_body_bytes() == 0
+    assert w.pending_segments() == 0
+    w.abort()
+}
+
+test "exact 255 byte boundary packet ends with zero lace" {
+    let bytes = test_encode_one(test_filled(255, 9).view_of(), 1, .EndPage, 7)?
+    assert bytes[26] == 2
+    assert_bytes_eq(bytes.view_of()[27..29], [255, 0])
+    let packets = expect_read_ok(bytes.view_of())
+    assert packets.len() == 1
+    assert packets[0].data.len() == 255
+}
+
+test "flush_page eos on an open stream closes the serial" {
+    let w = PacketWriter.new()
+    match try { w.write_packet([1], 1, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
+    w.flush_page(true)
+    assert try { w.write_packet([2], 1, .EndPage, 0)? } is .Err(.StreamEnded)
+    assert w.output_len() == 29
+    let bytes = w.finish()?
+    assert bytes.len() == 29
+}
+
+test "flush_page eos after end_page emits a zero segment eos page" {
+    let w = PacketWriter.new()
+    match try { w.write_packet([1], 1, .EndPage, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
+    w.flush_page(true)
+    // One normal page plus a 27-byte zero-segment EOS page (sequence 1).
+    assert w.output_len() == 29 + 27
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    assert bytes[29 + 5] == FLAG_EOS
+    assert bytes[29 + 26] == 0
+    assert read_u32_le(bytes.view_of(), 29 + 18) == 1
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(1)? {
+        .Packet(p) => assert_bytes_eq(p.data.view_of(), [1]),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(1)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+}
+
+test "drain_output releases framed bytes and writing continues" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    w.write_packet([1], 1, .EndPage, 0)?
+    let first = w.drain_output()
+    assert first.len() == 29
+    assert w.output_len() == 0
+    w.write_packet([2], 1, .EndStream, 1)?
+    w.flush_page(false)
+    let second = w.drain_output()
+    w.abort()
+    let both = test_concat(first.view_of(), second.view_of())
+    let packets = expect_read_ok(both.view_of())
+    assert packets.len() == 2
+    assert_bytes_eq(packets[1].data.view_of(), [2])
+    assert packets[1].last_in_stream()
+}
+
+test "writer caps distinct serials at MAX_WRITER_STREAMS" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let failures: u64 = 0
+    let serial: u32 = 0
+    while (serial <= 1030) {
+        match try { w.write_packet([1], serial, .EndStream, 0)? } {
+            .Err(.TooManyStreams) => failures += 1,
+            _ => (),
+        }
+        serial += 1
+    }
+    assert failures == 7
+    w.abort()
+}
+
+test "finish rejects a stream without eos and abort consumes" {
+    let w = PacketWriter.new()
+    match try { w.write_packet([1], 1, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w)
+            fail err
+        },
+    }
+    assert try { w.finish()? } is .Err(.UnfinishedStream)
+    let w2 = PacketWriter.new()
+    match try { w2.write_packet([1], 1, .EndStream, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w2)
+            fail err
+        },
+    }
+    let bytes = w2.finish()?
+    assert bytes.len() == 29
+    let w3 = PacketWriter.new()
+    match try { w3.write_packet([9], 9, .NormalPacket, 0)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            PacketWriter.abort(move w3)
+            fail err
+        },
+    }
+    w3.abort()
+}
+
+test "writer rejects the 65th concurrently open serial" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let serial: u32 = 0
+    while (serial < 64) {
+        w.write_packet([1], serial, .NormalPacket, 0)?
+        serial += 1
+    }
+    assert try { w.write_packet([1], 64, .NormalPacket, 0)? } is .Err(.TooManyStreams)
+    w.abort()
+}
+
+test "a pending serial counts against the writer stream cap" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let serial: u32 = 0
+    while (serial < 1023) {
+        w.write_packet([1], serial, .EndStream, 0)?
+        serial += 1
+    }
+    // 1023 registered; a NormalPacket for serial A is accepted as the 1024th
+    // even though its page has not flushed yet.
+    w.write_packet([1], 2000, .NormalPacket, 0)?
+    // Serial B would be the 1025th and fails before any flush registers A.
+    assert try { w.write_packet([1], 2001, .NormalPacket, 0)? } is .Err(.TooManyStreams)
+    w.abort()
+}
+
+test "flush then drain captures an open page without discarding it" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    w.write_packet([1, 2, 3], 1, .NormalPacket, 5)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    let packets = expect_read_ok(bytes.view_of())
+    assert packets.len() == 1
+    assert_bytes_eq(packets[0].data.view_of(), [1, 2, 3])
+    assert packets[0].absgp_page() == 5
+}

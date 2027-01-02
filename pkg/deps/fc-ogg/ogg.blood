@@ -1,0 +1,235 @@
+namespace fc.ogg
+
+/// Upper bound on one assembled packet, enforced per logical stream. A page
+/// body is at most 65 025 bytes, so a larger packet spans many pages; the
+/// reader rejects one that grows past this limit instead of trusting the
+/// segment sums of an untrusted stream. Concurrent streams are each bounded
+/// by this cap and at most `MAX_STREAMS` streams are open at once.
+pub const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024
+
+/// Shared upper bound on reader-retained payload bytes: bytes pending in
+/// partially assembled packets across *all* streams plus completed packets
+/// queued while a caller demultiplexes. Charged at peak (before a page is
+/// committed) and transferred pending-to-queued on packet completion, so
+/// many concurrent partial packets cannot bypass the cap individually.
+pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024
+
+/// Upper bound on queued packet entries (including empty packets and EOS
+/// markers), so zero-length packets cannot bypass `MAX_QUEUED_BYTES` and
+/// grow queue metadata without limit. Also bounds `read_all_packets`.
+pub const MAX_QUEUED_PACKETS: u64 = 65536
+
+/// Upper bound on framed bytes retained by a `PacketWriter` that is never
+/// drained. Callers streaming longer outputs drain with `drain_output`.
+pub const MAX_WRITER_OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+
+/// Upper bound on distinct serials ever registered by one `PacketWriter`
+/// (ended serials stay registered so writes to them keep failing).
+pub const MAX_WRITER_STREAMS: u64 = 1024
+
+/// Fixed header bytes before the lacing table: capture pattern `OggS`, version,
+/// header-type flags, granule position, stream serial, page sequence, CRC and
+/// segment count (RFC 3533).
+pub const HEADER_BYTES: u64 = 27
+
+/// Maximum number of lacing segments on one page; the segment count is a `u8`.
+pub const MAX_SEGMENTS: u64 = 255
+
+/// Maximum page body size in bytes: 255 segments of 255 bytes.
+pub const MAX_PAGE_BODY_BYTES: u64 = 65025
+
+/// Header-type flag: the first packet on the page continues one started on the
+/// previous page of the same logical stream.
+pub const FLAG_CONTINUED: u8 = 0x01
+
+/// Header-type flag: first page of a logical bitstream.
+pub const FLAG_BOS: u8 = 0x02
+
+/// Header-type flag: last page of a logical bitstream.
+pub const FLAG_EOS: u8 = 0x04
+
+/// Granule position meaning "no packet completes on this page" (`-1` in the
+/// RFC 3533 signed interpretation).
+pub const GRANULE_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Upper bound on logical streams open at once in the reader. Interleaved
+/// streams are demultiplexed, but an untrusted input must not grow one state
+/// entry per claimed serial without limit.
+pub const MAX_STREAMS: u64 = 64
+
+/// Failure while parsing or writing an Ogg page or packet.
+@derive(Copy, Eq)
+pub enum Error {
+    /// The input ended inside the capture pattern at a page boundary, page
+    /// header, segment table or page body.
+    Truncated,
+    /// The page version is not the single defined Ogg version 0.
+    UnsupportedVersion,
+    /// The page CRC-32 does not match the page bytes with the CRC field zeroed.
+    CrcMismatch,
+    /// A page arrived for a stream that has not started with a BOS page.
+    MissingBos,
+    /// A second BOS page arrived for an already open stream.
+    DuplicateBos,
+    /// Page sequence numbers for a stream are not consecutive.
+    SequenceGap,
+    /// The continuation flag disagrees with whether a packet is pending.
+    ContinuationMismatch,
+    /// An EOS page (or the end of input) leaves a packet unfinished.
+    EndsMidPacket,
+    /// More than `MAX_STREAMS` logical streams are open at once (reader
+    /// concurrency, or writer concurrently-open serials), or more than
+    /// `MAX_WRITER_STREAMS` distinct serials were registered over a writer's
+    /// lifetime.
+    TooManyStreams,
+    /// An assembled packet would grow past `MAX_PACKET_BYTES`.
+    PacketTooLarge,
+    /// Completed packets retained by the reader would grow past
+    /// `MAX_QUEUED_BYTES` (payload) or `MAX_QUEUED_PACKETS` (entries,
+    /// including empty packets and EOS markers).
+    QueueTooLarge,
+    /// A writer was finished while a registered stream had no EOS page.
+    UnfinishedStream,
+    /// Framed output retained by a writer would grow past
+    /// `MAX_WRITER_OUTPUT_BYTES`.
+    OutputTooLarge,
+    /// A packet was written to a stream already closed by an EOS page.
+    StreamEnded,
+    /// A packet for a different serial started while the open page ends in the
+    /// middle of a packet.
+    InterleavedMidPacket,
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        let msg = match x {
+            .Truncated => "truncated Ogg page",
+            .UnsupportedVersion => "unsupported Ogg version",
+            .CrcMismatch => "Ogg page CRC mismatch",
+            .MissingBos => "Ogg stream does not start with a BOS page",
+            .DuplicateBos => "duplicate Ogg BOS page",
+            .SequenceGap => "Ogg page sequence number gap",
+            .ContinuationMismatch => "Ogg continuation flag mismatch",
+            .EndsMidPacket => "Ogg stream ends in the middle of a packet",
+            .TooManyStreams => "too many concurrent or registered Ogg logical streams",
+            .PacketTooLarge => "Ogg packet exceeds MAX_PACKET_BYTES",
+            .QueueTooLarge => "Ogg queued packets exceed queue byte/entry limits",
+            .UnfinishedStream => "Ogg writer finished with a stream lacking EOS",
+            .OutputTooLarge => "Ogg writer output exceeds MAX_WRITER_OUTPUT_BYTES",
+            .StreamEnded => "cannot write to an ended Ogg stream",
+            .InterleavedMidPacket => "cannot interleave Ogg streams in the middle of a packet",
+        }
+        s.push(msg)
+    }
+}
+
+/// How the packet passed to `PacketWriter.write_packet` terminates.
+@derive(Copy, Eq)
+pub enum PacketWriteEndInfo {
+    /// The packet ends normally; the page stays open for more packets.
+    NormalPacket,
+    /// Emit the page after this packet.
+    EndPage,
+    /// Emit the page after this packet and flag the stream end (EOS).
+    EndStream,
+}
+
+/// One Ogg packet, assembled from one or more pages.
+pub struct Packet {
+    /// Packet payload bytes.
+    pub data: Vec<u8>
+    priv first_in_stream: bool
+    priv last_in_page: bool
+    priv last_in_stream: bool
+    priv absgp_page: u64
+    priv stream_serial: u32
+    /// Internal: slot already extracted from the reader queue (tombstone).
+    priv consumed: bool
+}
+
+/// Empty packet used as the placeholder when moving packets out of the queue.
+priv fn packet_placeholder() -> Packet {
+    Packet {
+        data: [],
+        first_in_stream: false,
+        last_in_page: false,
+        last_in_stream: false,
+        absgp_page: 0,
+        stream_serial: 0,
+        consumed: true,
+    }
+}
+
+/// Whether this is the first packet of the stream's first page.
+pub fn Packet.first_in_stream(p: Packet) -> bool {
+    p.first_in_stream
+}
+
+/// Whether this packet ends exactly at the end of its page.
+pub fn Packet.last_in_page(p: Packet) -> bool {
+    p.last_in_page
+}
+
+/// Whether this packet ends the logical bitstream (EOS page, last packet).
+pub fn Packet.last_in_stream(p: Packet) -> bool {
+    p.last_in_stream
+}
+
+/// Granule position of the page on which this packet completed.
+pub fn Packet.absgp_page(p: Packet) -> u64 {
+    p.absgp_page
+}
+
+/// Serial of the logical bitstream this packet belongs to.
+pub fn Packet.stream_serial(p: Packet) -> u32 {
+    p.stream_serial
+}
+
+/// Read a little-endian `u32` at `at`; callers bound-check `at + 4` first.
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() |
+    (bytes[at + 1].to_u32() << 8) |
+    (bytes[at + 2].to_u32() << 16) |
+    (bytes[at + 3].to_u32() << 24)
+}
+
+/// Read a little-endian `u64` at `at`; callers bound-check `at + 8` first.
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() |
+    (bytes[at + 1].to_u64() << 8) |
+    (bytes[at + 2].to_u64() << 16) |
+    (bytes[at + 3].to_u64() << 24) |
+    (bytes[at + 4].to_u64() << 32) |
+    (bytes[at + 5].to_u64() << 40) |
+    (bytes[at + 6].to_u64() << 48) |
+    (bytes[at + 7].to_u64() << 56)
+}
+
+/// Write `value` little-endian at `at` in the 27-byte header buffer.
+priv fn put_u32_le(mut dst: [u8], at: u64, value: u32) {
+    dst[at] = value.to_u8()
+    dst[at + 1] = (value >> 8).to_u8()
+    dst[at + 2] = (value >> 16).to_u8()
+    dst[at + 3] = (value >> 24).to_u8()
+}
+
+/// Write `value` little-endian at `at` in the 27-byte header buffer.
+priv fn put_u64_le(mut dst: [u8], at: u64, value: u64) {
+    dst[at] = value.to_u8()
+    dst[at + 1] = (value >> 8).to_u8()
+    dst[at + 2] = (value >> 16).to_u8()
+    dst[at + 3] = (value >> 24).to_u8()
+    dst[at + 4] = (value >> 32).to_u8()
+    dst[at + 5] = (value >> 40).to_u8()
+    dst[at + 6] = (value >> 48).to_u8()
+    dst[at + 7] = (value >> 56).to_u8()
+}
+
+/// Next sequence number, wrapping to 0 after `u32.MAX`.
+priv fn next_sequence(sequence: u32) -> u32 {
+    if sequence == std.u32.MAX {
+        0
+    } else {
+        sequence + 1
+    }
+}

@@ -1,0 +1,93 @@
+namespace fc.ogg
+
+/// Builds one complete Ogg page with a correct CRC from raw parts.
+priv fn test_page(
+    flags: u8,
+    granule: u64,
+    serial: u32,
+    sequence: u32,
+    segments: [u8],
+    body: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(27 + segments.len() + body.len())
+    out.push_bytes([79, 103, 103, 83])
+    out.push_byte(0)
+    out.push_byte(flags)
+    out.push_u64_le(granule)
+    out.push_u32_le(serial)
+    out.push_u32_le(sequence)
+    out.push_u32_le(0)
+    out.push_byte(segments.len().to_u8())
+    out.push_bytes(segments)
+    out.push_bytes(body)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let crc = checksum(bytes.view_of())
+    bytes[22] = crc.to_u8()
+    bytes[23] = (crc >> 8).to_u8()
+    bytes[24] = (crc >> 16).to_u8()
+    bytes[25] = (crc >> 24).to_u8()
+    bytes
+}
+
+/// Append `more` onto `base` and return the concatenation.
+priv fn test_concat(base: [u8], more: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(base.len() + more.len())
+    out.push_bytes(base)
+    out.push_bytes(more)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Byte-for-byte equality with a first-mismatch diagnostic position.
+priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0
+    while (i < actual.len()) {
+        assert actual[i] == expected[i]
+        i += 1
+    }
+}
+
+/// `n` copies of `byte`.
+priv fn test_filled(n: u64, byte: u8) -> Vec<u8> {
+    Vec.filled(n, byte)
+}
+
+/// Reads all packets, where the terminal result must be `None`.
+priv fn expect_read_ok(bytes: [u8]) -> Vec<Packet> {
+    let packets = read_all_packets(bytes) catch {
+        err => {
+            assert false
+            return []
+        },
+    }
+    packets
+}
+
+/// Drains a reader expecting a terminal `Error`; returns it.
+priv fn expect_read_err(bytes: [u8]) -> Error {
+    let reader = PacketReader.new(bytes)
+    loop {
+        let next = reader.read_packet() catch {
+            err => return err,
+        }
+        match next {
+            .Some(_) => (),
+            .None => {
+                assert false
+                return .Truncated
+            },
+        }
+    }
+}
+
+/// Encodes packets through a fresh writer; `write` is staged by callers via
+/// the individual writer tests instead.
+priv fn test_encode_one(data: [u8], serial: u32, end: PacketWriteEndInfo, granule: u64) -> Vec<u8> fails { Error } {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    w.write_packet(data, serial, end, granule)?
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    bytes
+}

@@ -1,0 +1,33 @@
+namespace fc.ogg
+
+/// The Ogg CRC-32 polynomial (RFC 3533, section 6), without its implicit
+/// `x^32` term. The Ogg CRC is non-reflected, starts at 0 and has no final XOR.
+pub const OGG_CRC_POLYNOMIAL: u32 = 0x04C1_1DB7
+
+/// Folds `data` into an in-progress Ogg CRC-32.
+///
+/// Pass 0 to start a new checksum, or the previous return value to continue over
+/// a discontiguous buffer (page writers feed header, lacing table and body
+/// separately).
+@overflow(wrap)
+pub fn crc_update(crc: u32, data: [u8]) -> u32 {
+    let c: u32 = crc
+    for byte in data {
+        c = c ^ (byte.to_u32() << 24)
+        let i: u64 = 0
+        while (i < 8) {
+            if (c & 0x8000_0000) == 0 {
+                c = c << 1
+            } else {
+                c = (c << 1) ^ OGG_CRC_POLYNOMIAL
+            }
+            i += 1
+        }
+    }
+    c
+}
+
+/// Ogg CRC-32 checksum of one contiguous buffer.
+pub fn checksum(data: [u8]) -> u32 {
+    crc_update(0, data)
+}
