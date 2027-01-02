@@ -55,6 +55,9 @@ pub struct PacketReader {
     /// Tombstone slots in `queue[queue_head..]` extracted out of order;
     /// compacted only once they are at least half the live span (amortized).
     priv queue_dead: u64
+    /// Payload bytes held in partially assembled packets across all streams
+    /// (charged together with `queued_bytes` against `MAX_QUEUED_BYTES`).
+    priv pending_total: u64
 }
 
 /// Create a reader over `data`. The slice is borrowed, not copied.
@@ -68,6 +71,7 @@ pub fn PacketReader.new(data: [u8]) -> PacketReader {
         queued_bytes: 0,
         queued_entries: 0,
         queue_dead: 0,
+        pending_total: 0,
     }
 }
 
@@ -296,6 +300,7 @@ priv fn append_segments(
             fail .Truncated
         }
         r.streams[stream].pending.push_bytes(body[offset..(offset + length)])
+        r.pending_total += length
         offset += length
 
         if segments[index] < 255 {
@@ -303,6 +308,8 @@ priv fn append_segments(
             let last_in_page = index + 1 == segments.len()
             let first = r.streams[stream].first_in_stream
             let data = std.bytes.Bytes.into_vec(move std.mem.take(mut r.streams[stream].pending))
+            // Transfer the shared-budget charge from pending to queued.
+            r.pending_total -= data.len()
             r.queued_bytes = checked_queued_total(r.queued_bytes, data.len())?
             r.queued_entries = checked_queue_entries(r.queued_entries, 1)?
             r.queue.push(Packet {
@@ -480,6 +487,9 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
     let sim_assembling: bool = assembling_now
     let sim_queued: u64 = 0
     let sim_entries: u64 = 0
+    // Aggregate pending bytes across all streams, charged together with
+    // queued bytes against the shared cap at the per-segment peak.
+    let sim_agg_pending: u64 = r.pending_total
     let s2: u64 = 0
     while (s2 < segments.len()) {
         if !sim_assembling {
@@ -488,6 +498,19 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
         }
         let seg_len = segments[s2].to_u64()
         sim_pending = checked_pending_total(sim_pending, seg_len)?
+        sim_agg_pending += seg_len
+        let queued_now = std.u64.checked_add(r.queued_bytes, sim_queued) catch {
+            err => {
+                r.pos = page_start
+                fail .QueueTooLarge
+            },
+        }
+        checked_queued_total(sim_agg_pending, queued_now) catch {
+            err => {
+                r.pos = page_start
+                fail err
+            },
+        }
         if segments[s2] < 255 {
             sim_queued = checked_queued_total(sim_queued, sim_pending) catch {
                 err => {
@@ -495,6 +518,7 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
                     fail err
                 },
             }
+            sim_agg_pending -= sim_pending
             sim_entries += 1
             sim_pending = 0
             sim_assembling = false

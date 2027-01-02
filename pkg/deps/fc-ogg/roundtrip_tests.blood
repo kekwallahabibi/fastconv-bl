@@ -8,7 +8,9 @@ test "roundtrips packets through the reader" {
     w.write_packet([], 11, .NormalPacket, 0)?
     w.write_packet(test_filled(300, 0xFF).view_of(), 11, .NormalPacket, 7)?
     w.write_packet(long.view_of(), 11, .EndStream, 9000)?
-    let bytes = w.into_bytes()
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
     let packets = expect_read_ok(bytes.view_of())
     assert packets.len() == 4
     assert_bytes_eq(packets[0].data.view_of(), std.bytes.of_str("identification"))
@@ -26,7 +28,9 @@ test "page granule reaches every packet completed on it" {
     errdefer { PacketWriter.abort(move w) }
     w.write_packet([1], 1, .NormalPacket, 100)?
     w.write_packet([2], 1, .EndPage, 200)?
-    let bytes = w.into_bytes()
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
     let packets = expect_read_ok(bytes.view_of())
     assert packets.len() == 2
     assert packets[0].absgp_page() == 200
@@ -57,7 +61,9 @@ test "roundtrips many small packets across a full page" {
         i += 1
     }
     w.write_packet([7], 1, .EndStream, 300)?
-    let bytes = w.into_bytes()
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
     let packets = expect_read_ok(bytes.view_of())
     assert packets.len() == 301
     assert packets[300].last_in_stream()
@@ -76,7 +82,10 @@ test "roundtrips a chained stream reusing the serial after eos" {
     // writer rejects it (StreamEnded), so build the second link with a raw
     // page and concatenate.
     let link2 = test_page(FLAG_BOS, 0, 4, 0, [3], std.bytes.of_str("two"))
-    let bytes = test_concat(w.into_bytes().view_of(), link2.view_of())
+    w.flush_page(false)
+    let link1 = w.drain_output()
+    w.abort()
+    let bytes = test_concat(link1.view_of(), link2.view_of())
     let packets = expect_read_ok(bytes.view_of())
     assert packets.len() == 2
     assert_bytes_eq(packets[0].data.view_of(), std.bytes.of_str("one"))

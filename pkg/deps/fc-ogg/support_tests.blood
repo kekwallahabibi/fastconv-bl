@@ -86,5 +86,8 @@ priv fn test_encode_one(data: [u8], serial: u32, end: PacketWriteEndInfo, granul
     let w = PacketWriter.new()
     errdefer { PacketWriter.abort(move w) }
     w.write_packet(data, serial, end, granule)?
-    w.into_bytes()
+    w.flush_page(false)
+    let bytes = w.drain_output()
+    w.abort()
+    bytes
 }

@@ -7,9 +7,11 @@ namespace fc.ogg
 /// by this cap and at most `MAX_STREAMS` streams are open at once.
 pub const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024
 
-/// Upper bound on payload bytes of packets completed and queued by the
-/// reader while a caller demultiplexes streams. `read_stream_packet` retains
-/// other streams' packets, so the queue is charged before it grows.
+/// Shared upper bound on reader-retained payload bytes: bytes pending in
+/// partially assembled packets across *all* streams plus completed packets
+/// queued while a caller demultiplexes. Charged at peak (before a page is
+/// committed) and transferred pending-to-queued on packet completion, so
+/// many concurrent partial packets cannot bypass the cap individually.
 pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024
 
 /// Upper bound on queued packet entries (including empty packets and EOS

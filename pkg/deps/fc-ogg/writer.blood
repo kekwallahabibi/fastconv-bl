@@ -18,14 +18,15 @@ priv struct WriterStream {
 /// Stream records are indexed by serial in a hash map (no per-packet linear
 /// scans); ended serials stay registered so later writes to them fail.
 /// Callers take framed bytes out incrementally with `drain_output` (retained
-/// output is capped at `MAX_WRITER_OUTPUT_BYTES`) or finally with
-/// `into_bytes`, and finish a stream with `PacketWriteEndInfo.EndStream`.
+/// output is capped at `MAX_WRITER_OUTPUT_BYTES`) and finish a stream with
+/// `PacketWriteEndInfo.EndStream`.
 ///
 /// The writer is `linear`: it must be consumed exactly once by `finish`
-/// (strict: every registered stream must have its EOS page),
-/// `into_bytes` (lenient: flushes the open page), or `abort` (discards).
-/// Dropping it unconsumed is a compile error, so a pending page can never
-/// be silently lost.
+/// (flushes any open page and verifies every registered stream emitted its
+/// EOS page) or `abort` (discards). Dropping it unconsumed is a compile
+/// error, so a pending page can never be silently lost. Callers that
+/// deliberately want unterminated output flush the open page, drain, and
+/// abort — there is intentionally no lenient terminal accessor.
 pub linear struct PacketWriter {
     priv out: std.bytes.Bytes
     priv streams: std.Map<u32, WriterStream>
@@ -280,18 +281,7 @@ pub fn PacketWriter.drain_output(mut w: PacketWriter) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move std.mem.take(mut w.out))
 }
 
-/// Takes the framed output out of the writer. An open page, if any, is
-/// flushed first (without EOS) so written packets are never silently lost.
-pub fn PacketWriter.into_bytes(move w: PacketWriter) -> Vec<u8> {
-    if !w.segments.is_empty() {
-        flush_page(mut w, false)
-    }
-    match w {
-        PacketWriter { out, .. } => std.bytes.Bytes.into_vec(move out),
-    }
-}
-
-/// Strict finalization: flushes any open page, then verifies every
+/// Finalizes the writer: flushes any open page, then verifies every
 /// registered stream emitted its EOS page. Fails with
 /// `Error.UnfinishedStream` when a stream is still open (the writer is
 /// consumed either way; call `abort` instead when discarding is intended).
