@@ -1,0 +1,153 @@
+namespace fc.gif
+
+// Frame and FrameInfo containers shared by the decoder, encoder, and quantizer.
+
+/// Metadata of one GIF image frame.
+@derive(Copy, Eq)
+pub struct FrameInfo {
+    /// Frame offset from the left canvas edge.
+    pub left: u16
+    /// Frame offset from the top canvas edge.
+    pub top: u16
+    /// Frame width in pixels.
+    pub width: u16
+    /// Frame height in pixels.
+    pub height: u16
+    /// Delay in hundredths of a second.
+    pub delay: u16
+    /// Disposal method applied before the next frame is drawn.
+    pub dispose: DisposalMethod
+    /// Palette index treated as transparent.
+    pub transparent: Option<u8>
+}
+
+/// Construct a zero-initialized `FrameInfo`.
+pub fn FrameInfo.default() -> FrameInfo {
+    FrameInfo {
+        left: 0u16,
+        top: 0u16,
+        width: 0u16,
+        height: 0u16,
+        delay: 0u16,
+        dispose: .Any,
+        transparent: .None,
+    }
+}
+
+/// One GIF image frame.
+pub struct Frame {
+    /// Frame offset from the left canvas edge.
+    pub left: u16
+    /// Frame offset from the top canvas edge.
+    pub top: u16
+    /// Frame width in pixels.
+    pub width: u16
+    /// Frame height in pixels.
+    pub height: u16
+    /// Delay in hundredths of a second.
+    pub delay: u16
+    /// Disposal method applied before the next frame is drawn.
+    pub dispose: DisposalMethod
+    /// Palette index treated as transparent.
+    pub transparent: Option<u8>
+    /// Pixel data: palette indices for encoding; RGBA or indices after decoding.
+    pub buffer: Vec<u8>
+    /// Optional local color table as RGB triples.
+    pub palette: Option<Vec<u8>>
+}
+
+/// Construct an empty zero-sized `Frame`.
+pub fn Frame.empty() -> Frame {
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width: 0u16,
+        height: 0u16,
+        delay: 0u16,
+        dispose: .Any,
+        transparent: .None,
+        buffer: Vec.new<u8>(),
+        palette: .None,
+    }
+}
+
+/// Build a frame from indexed pixels that use the encoder's global palette.
+///
+/// Fails `.MemoryLimitExceeded` if `width * height` exceeds `DEFAULT_MEMORY_LIMIT`
+/// before allocating. Otherwise the buffer is truncated or zero-padded to exactly
+/// `width * height` bytes.
+pub fn Frame.from_indexed_pixels(
+    width: u16,
+    height: u16,
+    move buffer: Vec<u8>,
+    transparent: Option<u8>,
+) -> Frame fails { Error } {
+    let expected = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, expected)?
+    let normalized = normalize_indices(move buffer, expected)
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width,
+        height,
+        delay: 0u16,
+        dispose: .Any,
+        transparent,
+        buffer: move normalized,
+        palette: .None,
+    }
+}
+
+/// Build a frame from indexed pixels with a local palette.
+///
+/// Fails `.MemoryLimitExceeded` if `width * height + palette.len()` exceeds
+/// `DEFAULT_MEMORY_LIMIT` before allocating. Otherwise the buffer is truncated or
+/// zero-padded to exactly `width * height` bytes; the palette is stored as given
+/// and validated by the encoder.
+pub fn Frame.from_palette_pixels(
+    width: u16,
+    height: u16,
+    move buffer: Vec<u8>,
+    move palette: Vec<u8>,
+    transparent: Option<u8>,
+) -> Frame fails { Error } {
+    let expected = frame_pixel_count(width, height)
+    let .Some(total) = checked_add_u64(expected, palette.len()) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
+    let normalized = normalize_indices(move buffer, expected)
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width,
+        height,
+        delay: 0u16,
+        dispose: .Any,
+        transparent,
+        buffer: move normalized,
+        palette: .Some(move palette),
+    }
+}
+
+/// Exact pixel count `width * height` in `u64` (cannot overflow for `u16` operands).
+priv fn frame_pixel_count(width: u16, height: u16) -> u64 {
+    width.to_u64() * height.to_u64()
+}
+
+priv fn normalize_indices(move buffer: Vec<u8>, expected: u64) -> Vec<u8> {
+    let len = buffer.len()
+    if len == expected {
+        return buffer
+    }
+    if len > expected {
+        buffer.truncate(expected)
+        return buffer
+    }
+    let out = std.bytes.Bytes.with_capacity(expected)
+    if len > 0 {
+        out.push_bytes(buffer.view_of())
+    }
+    out.resize(expected, 0u8)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,404 @@
+namespace fc.gif
+
+// Linear streaming GIF89a encoder built on `fc.lzw`.
+//
+// `Encoder` is a `linear struct` so callers must explicitly consume it via
+// `Encoder.finish(move e)` (which emits the `0x3B` trailer and returns the
+// encoded bytes) or `Encoder.abort(move e)`. Any failure latches permanently
+// (`is_poisoned`) so subsequent writes or `finish` never emit a corrupt trailer.
+
+/// Linear streaming `GIF89a` encoder.
+pub linear struct Encoder {
+    priv out: std.bytes.Bytes
+    priv width: u16
+    priv height: u16
+    priv global_palette: Vec<u8>
+    priv global_table_len: u64
+    priv max_output_bytes: Option<u64>
+    priv frames_written: u64
+    priv repeat_set: bool
+    priv finished: bool
+    priv failure: Option<Error>
+}
+
+/// Create an encoder with an optional global color table (empty means none).
+pub fn Encoder.new(width: u16, height: u16, global_palette: [u8]) -> Encoder fails { Error } {
+    build_encoder(width, height, global_palette, .None)?
+}
+
+/// Create an encoder enforcing a strict output byte ceiling on every write.
+pub fn Encoder.with_max_output_bytes(
+    width: u16,
+    height: u16,
+    global_palette: [u8],
+    max_bytes: u64,
+) -> Encoder fails { Error } {
+    build_encoder(width, height, global_palette, .Some(max_bytes))?
+}
+
+priv fn build_encoder(
+    width: u16,
+    height: u16,
+    global_palette: [u8],
+    max_output_bytes: Option<u64>,
+) -> Encoder fails { Error } {
+    if width == 0u16 || height == 0u16 {
+        fail .InvalidFrame
+    }
+    let global_table_len = palette_table_len(global_palette)?
+    let header_len = 13u64 + global_table_len * 3u64
+    check_output_cap(max_output_bytes, 0u64, header_len)?
+    let out = std.bytes.Bytes.with_capacity(header_len)
+    out.push_str("GIF89a")
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    if global_table_len == 0 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    } else {
+        out.push_byte(0x80u8 | table_size_bits(global_table_len))
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        write_padded_palette(mut out, global_palette, global_table_len, max_output_bytes)?
+    }
+    let saved = std.bytes.Bytes.with_capacity(global_palette.len())
+    if global_palette.len() > 0 {
+        saved.push_bytes(global_palette)
+    }
+    Encoder {
+        out: move out,
+        width,
+        height,
+        global_palette: std.bytes.Bytes.into_vec(move saved),
+        global_table_len,
+        max_output_bytes,
+        frames_written: 0u64,
+        repeat_set: false,
+        finished: false,
+        failure: .None,
+    }
+}
+
+/// Consume and discard an encoder without emitting the `0x3B` trailer.
+pub fn Encoder.abort(move e: Encoder) {
+    match e {
+        Encoder { .. } => (),
+    }
+}
+
+/// Return true if a prior write failed and permanently poisoned the encoder.
+pub fn Encoder.is_poisoned(e: Encoder) -> bool {
+    e.failure.is_some()
+}
+
+/// Return the number of encoded bytes emitted so far.
+pub fn Encoder.bytes_written(e: Encoder) -> u64 {
+    e.out.len()
+}
+
+/// Write the `NETSCAPE2.0` loop extension before the first frame.
+///
+/// May be called at most once before any frame is written; a second call fails
+/// `.InvalidFrame` so an earlier `.Infinite` extension is never silently left in
+/// place when `.Finite(0)` is requested. `Repeat.Infinite` writes wire count 0;
+/// `Repeat.Finite(0)` (play once) writes no extension because count 0 on the
+/// wire means infinite looping.
+pub fn Encoder.set_repeat(mut e: Encoder, repeat: Repeat) -> () fails { Error } {
+    if e.failure is .Some(err) {
+        fail err.clone()
+    }
+    if e.finished || e.frames_written > 0u64 || e.repeat_set {
+        fail .InvalidFrame
+    }
+    let count: u16 = match repeat {
+        .Infinite => 0u16,
+        .Finite(0u16) => {
+            e.repeat_set = true
+            return
+        },
+        .Finite(n) => n,
+    }
+    let ext_len: u64 = 19u64
+    match try { check_output_cap(e.max_output_bytes, e.out.len(), ext_len)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            e.failure = .Some(err.clone())
+            fail err
+        },
+    }
+    e.out.push_byte(0x21u8)
+    e.out.push_byte(0xFFu8)
+    e.out.push_byte(0x0Bu8)
+    e.out.push_str("NETSCAPE2.0")
+    e.out.push_byte(0x03u8)
+    e.out.push_byte(0x01u8)
+    e.out.push_u16_le(count)
+    e.out.push_byte(0x00u8)
+    e.repeat_set = true
+}
+
+/// Write one frame with an optional graphic control extension.
+///
+/// Validates dimensions, canvas bounds, buffer length, palette layout, and every
+/// pixel index before emitting any bytes. On mid-frame write failure, the
+/// encoder is permanently poisoned.
+pub fn Encoder.write_frame(mut e: Encoder, frame: Frame) -> () fails { Error } {
+    if e.failure is .Some(err) {
+        fail err.clone()
+    }
+    if e.finished {
+        fail .InvalidFrame
+    }
+    if frame.width == 0u16 || frame.height == 0u16 {
+        fail .InvalidFrame
+    }
+    let pixels = frame_pixel_count(frame.width, frame.height)
+    if frame.buffer.len() != pixels {
+        fail .InvalidFrame
+    }
+    let right = frame.left.to_u64() + frame.width.to_u64()
+    let bottom = frame.top.to_u64() + frame.height.to_u64()
+    if right > e.width.to_u64() || bottom > e.height.to_u64() {
+        fail .InvalidFrame
+    }
+    let use_local = frame.palette.is_some()
+    let table_len = match frame.palette {
+        .Some(local_pal) => {
+            let len = palette_table_len(local_pal.view_of())?
+            if len == 0 {
+                fail .InvalidPalette
+            }
+            len
+        },
+        .None => {
+            if e.global_table_len == 0 {
+                fail .InvalidPalette
+            }
+            e.global_table_len
+        },
+    }
+    let active_entries = match frame.palette {
+        .Some(local_pal) => local_pal.len() / 3u64,
+        .None => e.global_palette.len() / 3u64,
+    }
+    let max_symbol: u64 = 0
+    for idx in frame.buffer {
+        let is_transp = match frame.transparent {
+            .Some(t) => t == idx,
+            .None => false,
+        }
+        // Transparent pixels are never looked up in the color table, matching
+        // the decoder; only visible indices must stay within `active_entries`.
+        if !is_transp && idx.to_u64() >= active_entries {
+            fail .InvalidPalette
+        }
+        if idx.to_u64() > max_symbol {
+            max_symbol = idx.to_u64()
+        }
+    }
+    if use_local && max_symbol >= table_len {
+        let needed_len = table_len
+        while (needed_len <= max_symbol && needed_len < MAX_PALETTE_ENTRIES) {
+            needed_len *= 2u64
+        }
+        table_len = needed_len
+    }
+
+    let res = try {
+        let has_gce = frame.delay > 0u16 || frame.dispose != .Any || frame.transparent.is_some()
+        if has_gce {
+            check_output_cap(e.max_output_bytes, e.out.len(), 8u64)?
+            let transp_flag: u8 = if frame.transparent.is_some() { 1u8 } else { 0u8 }
+            let packed = (frame.dispose.code() << 2u8) | transp_flag
+            let transp_byte: u8 = frame.transparent ?? 0u8
+            e.out.push_byte(0x21u8)
+            e.out.push_byte(0xF9u8)
+            e.out.push_byte(0x04u8)
+            e.out.push_byte(packed)
+            e.out.push_u16_le(frame.delay)
+            e.out.push_byte(transp_byte)
+            e.out.push_byte(0x00u8)
+        }
+        check_output_cap(e.max_output_bytes, e.out.len(), 10u64)?
+        e.out.push_byte(0x2Cu8)
+        e.out.push_u16_le(frame.left)
+        e.out.push_u16_le(frame.top)
+        e.out.push_u16_le(frame.width)
+        e.out.push_u16_le(frame.height)
+        let desc_packed: u8 = if use_local { 0x80u8 | table_size_bits(table_len) } else { 0u8 }
+        e.out.push_byte(desc_packed)
+        match frame.palette {
+            .Some(local_pal) => {
+                write_padded_palette(mut e.out, local_pal.view_of(), table_len, e.max_output_bytes)?
+            },
+            .None => (),
+        }
+        let code_size = max_u8(min_code_size(table_len), min_code_size_for_symbol(max_symbol))
+        push_byte_checked(mut e.out, code_size, e.max_output_bytes)?
+
+        let sub = new_sub_block_writer()
+        let lzw = fc.lzw.Encoder.new(code_size, .Gif) catch {
+            err => fail .Lzw(err),
+        }
+        let cap_hit = false
+        let write_res = try {
+            lzw.write_chunk_to(frame.buffer.view_of()) { chunk =>
+                match try { sub_block_write(mut sub, chunk, mut e.out, e.max_output_bytes)? } {
+                    .Ok(()) => .Ok(()),
+                    .Err(err) => {
+                        match err {
+                            .MemoryLimitExceeded => cap_hit = true,
+                            _ => (),
+                        }
+                        .Err(.Io(describe(err)))
+                    },
+                }
+            }?
+        }
+        match write_res {
+            .Ok(()) => {
+                fc.lzw.Encoder.finish_to(move lzw) { chunk =>
+                    match try { sub_block_write(mut sub, chunk, mut e.out, e.max_output_bytes)? } {
+                        .Ok(()) => .Ok(()),
+                        .Err(err) => {
+                            match err {
+                                .MemoryLimitExceeded => cap_hit = true,
+                                _ => (),
+                            }
+                            .Err(.Io(describe(err)))
+                        },
+                    }
+                } catch {
+                    err => {
+                        if cap_hit {
+                            fail .MemoryLimitExceeded
+                        }
+                        fail .Lzw(err)
+                    },
+                }
+            },
+            .Err(err) => {
+                fc.lzw.Encoder.abort(move lzw)
+                if cap_hit {
+                    fail .MemoryLimitExceeded
+                }
+                fail .Lzw(err)
+            },
+        }
+        sub_block_finish(mut sub, mut e.out, e.max_output_bytes)?
+    }
+    match res {
+        .Ok(()) => {
+            e.frames_written += 1u64
+        },
+        .Err(err) => {
+            e.failure = .Some(err.clone())
+            fail err
+        },
+    }
+}
+
+/// Emit the `0x3B` GIF trailer and return the complete encoded byte vector.
+///
+/// Consumes `e`; if a prior failure was latched, returns it instead of emitting
+/// a bogus trailer.
+pub fn Encoder.finish(move e: Encoder) -> Vec<u8> fails { Error } {
+    if e.failure is .Some(err) {
+        let out_err = err.clone()
+        Encoder.abort(move e)
+        fail out_err
+    }
+    if !e.finished {
+        match try { push_byte_checked(mut e.out, 0x3Bu8, e.max_output_bytes)? } {
+            .Ok(()) => {
+                e.finished = true
+            },
+            .Err(err) => {
+                Encoder.abort(move e)
+                fail err
+            },
+        }
+    }
+    match e {
+        Encoder { out, .. } => std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn write_padded_palette(
+    mut out: std.bytes.Bytes,
+    palette: [u8],
+    table_len: u64,
+    max_bytes: Option<u64>,
+) -> () fails { Error } {
+    let needed = table_len * 3u64
+    check_output_cap(max_bytes, out.len(), needed)?
+    let entry: u64 = 0
+    while (entry < table_len) {
+        let base = entry * 3u64
+        if base + 3u64 <= palette.len() {
+            out.push_byte(palette[base])
+            out.push_byte(palette[base + 1u64])
+            out.push_byte(palette[base + 2u64])
+        } else {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        }
+        entry += 1u64
+    }
+}
+
+/// Number of entries in the encoded color table: next power of two >= 2, or 0 if empty.
+priv fn palette_table_len(palette: [u8]) -> u64 fails { Error } {
+    if palette.len() == 0 {
+        return 0u64
+    }
+    if palette.len() % 3u64 != 0u64 {
+        fail .InvalidPalette
+    }
+    let entries = palette.len() / 3u64
+    if entries > MAX_PALETTE_ENTRIES {
+        fail .InvalidPalette
+    }
+    let size: u64 = 2
+    while (size < entries) {
+        size *= 2u64
+    }
+    size
+}
+
+/// Return the 3-bit GIF color table size field `log2(table_len) - 1`.
+priv fn table_size_bits(table_len: u64) -> u8 {
+    let bits: u8 = 0
+    let v = table_len
+    while (v > 2u64) {
+        v >>= 1u64
+        bits += 1u8
+    }
+    bits
+}
+
+/// Return the initial LZW code size `max(log2(table_len), 2)`.
+priv fn min_code_size(table_len: u64) -> u8 {
+    let bits: u8 = 0
+    let v = table_len
+    while (v > 1u64) {
+        v >>= 1u64
+        bits += 1u8
+    }
+    if bits < 2u8 { 2u8 } else { bits }
+}
+
+/// Return the smallest GIF LZW `min_code_size` in `2..=8` that can encode `symbol`.
+priv fn min_code_size_for_symbol(symbol: u64) -> u8 {
+    let bits: u8 = 2
+    while (bits < 8u8 && (1u64 << bits.to_u64()) <= symbol) {
+        bits += 1u8
+    }
+    bits
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}

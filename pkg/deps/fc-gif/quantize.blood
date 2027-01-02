@@ -1,0 +1,745 @@
+namespace fc.gif
+
+// Palette construction and color quantization.
+//
+// Quantization uses median cut over a 15-bit RGB histogram: bins are the
+// `(r >> 3, g >> 3, b >> 3)` cells, represented by their center color and
+// weighted by pixel count. Speed scales only the histogram sampling stride;
+// the exactness shortcut and nearest-color mapping always visit every pixel.
+//
+// Uses a fixed 1024-slot open-addressed hash table (max 256 unique entries,
+// load factor <= 0.25, zero heap allocations, zero `needs`) for exact-color
+// deduplication and worst-case `O(N log N)` in-place heapsort for
+// deterministic median-cut partitioning.
+
+priv const HISTOGRAM_BINS: u64 = 32768
+priv const NO_CACHE_ENTRY: u16 = 0xFFFFu16
+priv const EXACT_TABLE_SLOTS: u64 = 1024
+priv const EXACT_TABLE_MASK: u64 = 1023
+priv const EMPTY_COLOR_KEY: u32 = 0xFFFFFFFFu32
+
+priv struct ExactTable {
+    priv keys: [u32; 1024]
+    priv values: [u16; 1024]
+    priv seed: u64
+}
+
+@overflow(wrap)
+priv fn hash_rgb_slot(color: u32, seed: u64) -> u64 {
+    let x = color.to_u64() ^ seed
+    let z = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let w = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    (w ^ (w >> 31u64)) & EXACT_TABLE_MASK
+}
+
+priv fn new_exact_table(seed: u64) -> ExactTable {
+    ExactTable {
+        keys: [EMPTY_COLOR_KEY; 1024],
+        values: [0u16; 1024],
+        seed,
+    }
+}
+
+priv fn ExactTable.lookup(t: ExactTable, color: u32) -> Option<u16> {
+    let slot = hash_rgb_slot(color, t.seed)
+    let probes: u64 = 0
+    while (probes < EXACT_TABLE_SLOTS) {
+        let k = t.keys[slot]
+        if k == EMPTY_COLOR_KEY {
+            return .None
+        }
+        if k == color {
+            return .Some(t.values[slot])
+        }
+        slot = (slot + 1u64) & EXACT_TABLE_MASK
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn ExactTable.insert(mut t: ExactTable, color: u32, value: u16) {
+    let slot = hash_rgb_slot(color, t.seed)
+    let probes: u64 = 0
+    while (probes < EXACT_TABLE_SLOTS) {
+        let k = t.keys[slot]
+        if k == EMPTY_COLOR_KEY || k == color {
+            t.keys[slot] = color
+            t.values[slot] = value
+            return
+        }
+        slot = (slot + 1u64) & EXACT_TABLE_MASK
+        probes += 1u64
+    }
+}
+
+/// Speed at or above which the histogram samples every second pixel.
+priv const STRIDE_TWO_SPEED: i32 = 20
+/// Speed at or above which the histogram samples every fourth pixel.
+priv const STRIDE_FOUR_SPEED: i32 = 25
+
+@derive(Copy, Eq)
+priv enum PixelLayout {
+    Rgb,
+    Rgba,
+}
+
+priv fn PixelLayout.channels(layout: PixelLayout) -> u64 {
+    match layout {
+        .Rgb => 3u64,
+        .Rgba => 4u64,
+    }
+}
+
+priv fn PixelLayout.has_alpha(layout: PixelLayout) -> bool {
+    match layout {
+        .Rgb => false,
+        .Rgba => true,
+    }
+}
+
+/// Build a frame from 8-bit grayscale + alpha pairs.
+///
+/// `pixels` holds `(luma, alpha)` pairs: zero alpha is transparent, any other
+/// alpha is opaque. The palette is built from sorted unique opaque grays
+/// actually present (never a fixed `0..=255` ramp, which would collide with
+/// the reserved transparent slot). When more grays exist than slots, evenly
+/// spaced grays are kept and other grays map to their nearest kept value.
+/// Missing input pairs read as zero bytes; excess pairs are ignored.
+/// Fails `.MemoryLimitExceeded` if the frame palette and pixel buffer would
+/// exceed `DEFAULT_MEMORY_LIMIT` before allocating.
+pub fn Frame.from_grayscale_with_alpha(width: u16, height: u16, pixels: [u8]) -> Frame fails { Error } {
+    let total = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
+    let counts: [u32; 256] = [0u32; 256]
+    let transparent = false
+    let idx: u64 = 0
+    while (idx < total) {
+        let luma = pixel_channel(pixels, idx, 2u64, 0u64)
+        let alpha = pixel_channel(pixels, idx, 2u64, 1u64)
+        if alpha == 0u8 {
+            transparent = true
+        } else {
+            let li = luma.to_u64()
+            if counts[li] < std.u32.MAX {
+                counts[li] = counts[li] + 1u32
+            }
+        }
+        idx += 1u64
+    }
+    let offset: u64 = if transparent { 1u64 } else { 0u64 }
+    let unique = Vec.with_capacity<u8>(256u64)
+    let g: u64 = 0
+    while (g < 256u64) {
+        if counts[g] > 0u32 {
+            unique.push(g.to_u8())
+        }
+        g += 1u64
+    }
+    let available = MAX_PALETTE_ENTRIES - offset
+    let kept = if unique.len() <= available {
+        unique
+    } else {
+        let sub = Vec.with_capacity<u8>(available)
+        let slot: u64 = 0
+        while (slot < available) {
+            let pick = (slot * unique.len()) / available
+            sub.push(unique[pick])
+            slot += 1u64
+        }
+        sub
+    }
+    let mapping: [u8; 256] = [0u8; 256]
+    let v: u64 = 0
+    while (v < 256u64) {
+        let nearest = nearest_gray(kept.view_of(), v.to_u8())
+        mapping[v] = (offset + nearest).to_u8()
+        v += 1u64
+    }
+    let pal_bytes = (offset + kept.len()) * 3u64
+    let .Some(peak_bytes) = checked_add_u64(pal_bytes, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
+    let palette = std.bytes.Bytes.with_capacity(pal_bytes)
+    if transparent {
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+    }
+    for gray in kept {
+        palette.push_byte(gray)
+        palette.push_byte(gray)
+        palette.push_byte(gray)
+    }
+    let buffer = std.bytes.Bytes.with_capacity(total)
+    let p: u64 = 0
+    while (p < total) {
+        let luma = pixel_channel(pixels, p, 2u64, 0u64)
+        let alpha = pixel_channel(pixels, p, 2u64, 1u64)
+        if alpha == 0u8 {
+            buffer.push_byte(0u8)
+        } else {
+            buffer.push_byte(mapping[luma.to_u64()])
+        }
+        p += 1u64
+    }
+    let transp: Option<u8> = if transparent { .Some(0u8) } else { .None }
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width,
+        height,
+        delay: 0u16,
+        dispose: .Any,
+        transparent: transp,
+        buffer: std.bytes.Bytes.into_vec(move buffer),
+        palette: .Some(std.bytes.Bytes.into_vec(move palette)),
+    }
+}
+
+/// Quantize packed RGB8 pixels into a local-palette `Frame`.
+///
+/// `speed` is clamped to `1..=30` and scales only the palette-generation
+/// sampling stride. Images with at most 256 unique colors are encoded losslessly
+/// in first-occurrence order; otherwise median cut over a 15-bit histogram
+/// picks the palette and a 15-bit bin cache resolves nearest colors. Missing
+/// input bytes read as zero; excess bytes are ignored. Fails
+/// `.MemoryLimitExceeded` if the required buffers would exceed
+/// `DEFAULT_MEMORY_LIMIT` before allocating.
+pub fn Frame.from_rgb_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame fails { Error } {
+    color_speed(width, height, pixels, speed, .Rgb)?
+}
+
+/// Quantize packed RGBA8 pixels into a local-palette `Frame`; zero alpha is transparent.
+///
+/// `speed` behaves as in `Frame.from_rgb_speed`. Missing input bytes read as
+/// zero (so a missing pixel is transparent); excess bytes are ignored.
+pub fn Frame.from_rgba_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame fails { Error } {
+    color_speed(width, height, pixels, speed, .Rgba)?
+}
+
+priv fn pixel_channel(pixels: [u8], index: u64, channels: u64, offset: u64) -> u8 {
+    let base = match checked_mul_u64(index, channels) {
+        .Some(b) => b,
+        .None => return 0u8,
+    }
+    let pos = match checked_add_u64(base, offset) {
+        .Some(p) => p,
+        .None => return 0u8,
+    }
+    if pos < pixels.len() {
+        pixels[pos]
+    } else {
+        0u8
+    }
+}
+
+priv fn color_at_packed(pixels: [u8], index: u64, channels: u64) -> u32 {
+    let r = pixel_channel(pixels, index, channels, 0u64).to_u32()
+    let g = pixel_channel(pixels, index, channels, 1u64).to_u32()
+    let b = pixel_channel(pixels, index, channels, 2u64).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn is_alpha_zero(pixels: [u8], index: u64, layout: PixelLayout) -> bool {
+    if !layout.has_alpha() {
+        return false
+    }
+    pixel_channel(pixels, index, 4u64, 3u64) == 0u8
+}
+
+priv fn packed_r(c: u32) -> u8 {
+    ((c >> 16u32) & 0xFFu32).to_u8()
+}
+
+priv fn packed_g(c: u32) -> u8 {
+    ((c >> 8u32) & 0xFFu32).to_u8()
+}
+
+priv fn packed_b(c: u32) -> u8 {
+    (c & 0xFFu32).to_u8()
+}
+
+priv fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+priv fn push_packed_rgb(mut out: std.bytes.Bytes, c: u32) {
+    out.push_byte(packed_r(c))
+    out.push_byte(packed_g(c))
+    out.push_byte(packed_b(c))
+}
+
+priv fn color_speed(
+    width: u16,
+    height: u16,
+    pixels: [u8],
+    speed: i32,
+    layout: PixelLayout,
+) -> Frame fails { Error } {
+    let clamped_speed = clamp_i32(speed, 1i32, 30i32)
+    let total = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
+    let channels = layout.channels()
+    let colors = Vec.with_capacity<u32>(MAX_PALETTE_ENTRIES)
+    let first_pixel = if total > 0u64 { color_at_packed(pixels, 0u64, channels).to_u64() } else { 0u64 }
+    let seed = (width.to_u64() << 32u64) ^ (height.to_u64() << 16u64) ^ first_pixel ^ total
+    let lookup = new_exact_table(seed)
+    let overflow = false
+    let transparent = false
+    let i: u64 = 0
+    while (i < total) {
+        if is_alpha_zero(pixels, i, layout) {
+            transparent = true
+        } else if !overflow {
+            let color = color_at_packed(pixels, i, channels)
+            if lookup.lookup(color).is_none() {
+                if colors.len() >= MAX_PALETTE_ENTRIES {
+                    overflow = true
+                } else {
+                    let entry_idx = colors.len().to_u16()
+                    colors.push(color)
+                    lookup.insert(color, entry_idx)
+                }
+            }
+        }
+        i += 1u64
+    }
+    let offset: u64 = if transparent { 1u64 } else { 0u64 }
+    let exact = !overflow && (colors.len() + offset <= MAX_PALETTE_ENTRIES)
+    if exact {
+        build_exact(width, height, pixels, layout, colors.view_of(), lookup, transparent, total)?
+    } else {
+        build_quantized(width, height, pixels, layout, clamped_speed, transparent, total)?
+    }
+}
+
+priv fn build_exact(
+    width: u16,
+    height: u16,
+    pixels: [u8],
+    layout: PixelLayout,
+    colors: [u32],
+    lookup: ExactTable,
+    transparent: bool,
+    total: u64,
+) -> Frame fails { Error } {
+    let offset: u64 = if transparent { 1u64 } else { 0u64 }
+    let channels = layout.channels()
+    let pal_bytes = (offset + colors.len()) * 3u64
+    let .Some(peak_bytes) = checked_add_u64(pal_bytes, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
+    let palette = std.bytes.Bytes.with_capacity(pal_bytes)
+    if transparent {
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+    }
+    for color in colors {
+        push_packed_rgb(mut palette, color)
+    }
+    let buffer = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0
+    while (i < total) {
+        if is_alpha_zero(pixels, i, layout) {
+            buffer.push_byte(0u8)
+        } else {
+            let color = color_at_packed(pixels, i, channels)
+            let entry: u16 = lookup.lookup(color) ?? 0u16
+            buffer.push_byte((offset + entry.to_u64()).to_u8())
+        }
+        i += 1u64
+    }
+    let transp: Option<u8> = if transparent { .Some(0u8) } else { .None }
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width,
+        height,
+        delay: 0u16,
+        dispose: .Any,
+        transparent: transp,
+        buffer: std.bytes.Bytes.into_vec(move buffer),
+        palette: .Some(std.bytes.Bytes.into_vec(move palette)),
+    }
+}
+
+priv fn build_quantized(
+    width: u16,
+    height: u16,
+    pixels: [u8],
+    layout: PixelLayout,
+    speed: i32,
+    transparent: bool,
+    total: u64,
+) -> Frame fails { Error } {
+    let channels = layout.channels()
+    let stride = sample_stride(speed)
+    let hist_bytes = HISTOGRAM_BINS * 4u64
+    let cache_bytes = HISTOGRAM_BINS * 2u64
+    let .Some(scratch_bytes) = checked_add_u64(hist_bytes, cache_bytes) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, hist_bytes)?
+    let histogram = Vec.filled<u32>(HISTOGRAM_BINS, 0u32)
+    let s: u64 = 0
+    while (s < total) {
+        if !is_alpha_zero(pixels, s, layout) {
+            let c = color_at_packed(pixels, s, channels)
+            let bin = bin_index(c)
+            let prev = histogram[bin]
+            if prev < std.u32.MAX {
+                histogram[bin] = prev + 1u32
+            }
+        }
+        s += stride
+    }
+    let offset: u64 = if transparent { 1u64 } else { 0u64 }
+    let target = MAX_PALETTE_ENTRIES - offset
+    let colors = median_cut(histogram.view_of(), target)
+    if colors.len() == 0 {
+        // Stride sampling can miss every opaque pixel on sparse images; recover
+        // one real opaque color so it never collapses onto the transparent slot.
+        let r: u64 = 0
+        while (r < total) {
+            if !is_alpha_zero(pixels, r, layout) {
+                colors.push(color_at_packed(pixels, r, channels))
+                break
+            }
+            r += 1u64
+        }
+    }
+    let pal_bytes = (offset + colors.len()) * 3u64
+    let .Some(peak_with_pal) = checked_add_u64(scratch_bytes, pal_bytes) else {
+        fail .MemoryLimitExceeded
+    }
+    let .Some(peak_bytes) = checked_add_u64(peak_with_pal, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
+    let palette = std.bytes.Bytes.with_capacity(pal_bytes)
+    if transparent {
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+        palette.push_byte(0u8)
+    }
+    for color in colors {
+        push_packed_rgb(mut palette, color)
+    }
+    let pal_view = palette.view_of()
+    let cache = Vec.filled<u16>(HISTOGRAM_BINS, NO_CACHE_ENTRY)
+    let buffer = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0
+    while (i < total) {
+        if is_alpha_zero(pixels, i, layout) {
+            buffer.push_byte(0u8)
+        } else {
+            let color = color_at_packed(pixels, i, channels)
+            let bin = bin_index(color)
+            let cached = cache[bin]
+            let entry = if cached == NO_CACHE_ENTRY {
+                let nearest = nearest_palette_entry(pal_view, offset, color)
+                cache[bin] = nearest
+                nearest
+            } else {
+                cached
+            }
+            buffer.push_byte(entry.to_u8())
+        }
+        i += 1u64
+    }
+    let transp: Option<u8> = if transparent { .Some(0u8) } else { .None }
+    Frame {
+        left: 0u16,
+        top: 0u16,
+        width,
+        height,
+        delay: 0u16,
+        dispose: .Any,
+        transparent: transp,
+        buffer: std.bytes.Bytes.into_vec(move buffer),
+        palette: .Some(std.bytes.Bytes.into_vec(move palette)),
+    }
+}
+
+priv fn nearest_gray(kept: [u8], value: u8) -> u64 {
+    let best: u64 = 0
+    let best_dist: u16 = 0xFFFFu16
+    let i: u64 = 0
+    while (i < kept.len()) {
+        let cand = kept[i]
+        let diff = if cand >= value { cand - value } else { value - cand }
+        let d = diff.to_u16()
+        if d < best_dist {
+            best_dist = d
+            best = i
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn sample_stride(speed: i32) -> u64 {
+    if speed >= STRIDE_FOUR_SPEED {
+        4u64
+    } else if speed >= STRIDE_TWO_SPEED {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+priv fn bin_index(color: u32) -> u64 {
+    let r = (packed_r(color) >> 3u8).to_u64()
+    let g = (packed_g(color) >> 3u8).to_u64()
+    let b = (packed_b(color) >> 3u8).to_u64()
+    (r << 10u64) | (g << 5u64) | b
+}
+
+priv fn nearest_palette_entry(palette: [u8], offset: u64, color: u32) -> u16 {
+    let entries = palette.len() / 3u64
+    let cr = packed_r(color).to_i32()
+    let cg = packed_g(color).to_i32()
+    let cb = packed_b(color).to_i32()
+    let best: u64 = offset
+    let best_dist: u64 = std.u64.MAX
+    let entry: u64 = offset
+    while (entry < entries) {
+        let base = entry * 3u64
+        if base + 3u64 <= palette.len() {
+            let dr = palette[base].to_i32() - cr
+            let dg = palette[base + 1u64].to_i32() - cg
+            let db = palette[base + 2u64].to_i32() - cb
+            let dist = (dr * dr + dg * dg + db * db).to_u64()
+            if dist < best_dist {
+                best_dist = dist
+                best = entry
+            }
+        }
+        entry += 1u64
+    }
+    best.to_u16()
+}
+
+@derive(Copy, Eq)
+priv struct Bin {
+    priv color: u32
+    priv count: u32
+}
+
+@derive(Copy, Eq)
+priv struct ColorBox {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn sort_key(color: u32, channel: u64) -> u32 {
+    let primary: u32 = match channel {
+        0u64 => packed_r(color).to_u32(),
+        1u64 => packed_g(color).to_u32(),
+        _ => packed_b(color).to_u32(),
+    }
+    (primary << 24u32) | color
+}
+
+/// Deterministic in-place heapsort over `bins[start..end]` keyed by `(channel, r, g, b)`.
+priv fn sort_bins(mut bins: Vec<Bin>, start: u64, end: u64, channel: u64) {
+    if end <= start + 1u64 {
+        return
+    }
+    let n = end - start
+    // Build max-heap.
+    let i = n / 2u64
+    while (i > 0u64) {
+        i -= 1u64
+        sift_down(mut bins, start, i, n, channel)
+    }
+    // Extract elements from the heap in descending order.
+    let heap_end = n
+    while (heap_end > 1u64) {
+        heap_end -= 1u64
+        let a = start
+        let b = start + heap_end
+        let tmp = bins[a]
+        bins[a] = bins[b]
+        bins[b] = tmp
+        sift_down(mut bins, start, 0u64, heap_end, channel)
+    }
+}
+
+priv fn sift_down(mut bins: Vec<Bin>, base: u64, root: u64, len: u64, channel: u64) {
+    let cur = root
+    loop {
+        let left = cur * 2u64 + 1u64
+        if left >= len {
+            return
+        }
+        let best = left
+        let right = left + 1u64
+        if right < len {
+            let l_key = sort_key(bins[base + left].color, channel)
+            let r_key = sort_key(bins[base + right].color, channel)
+            if r_key > l_key {
+                best = right
+            }
+        }
+        let c_key = sort_key(bins[base + cur].color, channel)
+        let b_key = sort_key(bins[base + best].color, channel)
+        if b_key <= c_key {
+            return
+        }
+        let tmp = bins[base + cur]
+        bins[base + cur] = bins[base + best]
+        bins[base + best] = tmp
+        cur = best
+    }
+}
+
+priv fn median_cut(histogram: [u32], target: u64) -> Vec<u32> {
+    if target == 0 {
+        return Vec.new<u32>()
+    }
+    let bins = Vec.new<Bin>()
+    let key: u64 = 0
+    while (key < histogram.len()) {
+        let count = histogram[key]
+        if count > 0u32 {
+            let r = ((((key >> 10u64) & 0x1Fu64) << 3u64) | 0x04u64).to_u8()
+            let g = ((((key >> 5u64) & 0x1Fu64) << 3u64) | 0x04u64).to_u8()
+            let b = (((key & 0x1Fu64) << 3u64) | 0x04u64).to_u8()
+            bins.push(Bin { color: pack_rgb(r, g, b), count })
+        }
+        key += 1u64
+    }
+    if bins.len() == 0 {
+        return Vec.new<u32>()
+    }
+    let boxes = Vec.with_capacity<ColorBox>(target)
+    boxes.push(ColorBox { start: 0u64, end: bins.len() })
+    while (boxes.len() < target) {
+        let .Some(split_box) = select_box(bins.view_of(), boxes.view_of()) else {
+            break
+        }
+        let range = boxes[split_box]
+        let channel = widest_channel(bins.view_of(), range.start, range.end)
+        sort_bins(mut bins, range.start, range.end, channel)
+        let split = range.start + split_point(bins.view_of(), range.start, range.end)
+        boxes[split_box] = ColorBox { start: range.start, end: split }
+        boxes.push(ColorBox { start: split, end: range.end })
+    }
+    let out = Vec.with_capacity<u32>(boxes.len())
+    let bv = bins.view_of()
+    for range in boxes {
+        out.push(average_color(bv, range.start, range.end))
+    }
+    out
+}
+
+/// Pick the splittable box holding the most pixels; the first box wins ties.
+priv fn select_box(bins: [Bin], boxes: [ColorBox]) -> Option<u64> {
+    let found = false
+    let best_idx: u64 = 0
+    let best_count: u64 = 0
+    let idx: u64 = 0
+    while (idx < boxes.len()) {
+        let range = boxes[idx]
+        if range.end > range.start + 1u64 {
+            let count: u64 = 0
+            let j = range.start
+            while (j < range.end) {
+                count += bins[j].count.to_u64()
+                j += 1u64
+            }
+            if !found || count > best_count {
+                found = true
+                best_idx = idx
+                best_count = count
+            }
+        }
+        idx += 1u64
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+priv fn widest_channel(bins: [Bin], start: u64, end: u64) -> u64 {
+    let min_r: u8 = 255u8
+    let min_g: u8 = 255u8
+    let min_b: u8 = 255u8
+    let max_r: u8 = 0u8
+    let max_g: u8 = 0u8
+    let max_b: u8 = 0u8
+    let i = start
+    while (i < end) {
+        let c = bins[i].color
+        let r = packed_r(c)
+        let g = packed_g(c)
+        let b = packed_b(c)
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+        if b < min_b { min_b = b }
+        if b > max_b { max_b = b }
+        i += 1u64
+    }
+    let rr = max_r - min_r
+    let rg = max_g - min_g
+    let rb = max_b - min_b
+    if rg > rr && rg >= rb {
+        1u64
+    } else if rb > rr && rb > rg {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+/// Weighted median split point, always in `1..(end - start)`.
+priv fn split_point(bins: [Bin], start: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    let i = start
+    while (i < end) {
+        total += bins[i].count.to_u64()
+        i += 1u64
+    }
+    let running: u64 = 0
+    let split: u64 = 1
+    let last = end - 1u64
+    let j = start
+    while (j < last) {
+        running += bins[j].count.to_u64()
+        split = (j - start) + 1u64
+        if running * 2u64 >= total {
+            break
+        }
+        j += 1u64
+    }
+    split
+}
+
+priv fn average_color(bins: [Bin], start: u64, end: u64) -> u32 {
+    let sum_r: u64 = 0
+    let sum_g: u64 = 0
+    let sum_b: u64 = 0
+    let total: u64 = 0
+    let i = start
+    while (i < end) {
+        let bin = bins[i]
+        let cnt = bin.count.to_u64()
+        sum_r += packed_r(bin.color).to_u64() * cnt
+        sum_g += packed_g(bin.color).to_u64() * cnt
+        sum_b += packed_b(bin.color).to_u64() * cnt
+        total += cnt
+        i += 1u64
+    }
+    if total == 0 {
+        return 0u32
+    }
+    let half = total / 2u64
+    let r = min_u64((sum_r + half) / total, 255u64).to_u8()
+    let g = min_u64((sum_g + half) / total, 255u64).to_u8()
+    let b = min_u64((sum_b + half) / total, 255u64).to_u8()
+    pack_rgb(r, g, b)
+}

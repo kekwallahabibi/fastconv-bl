@@ -1,0 +1,165 @@
+namespace fc.gif
+
+// GIF data sub-block framing shared by the decoder and the encoder.
+//
+// Each sub-block carries a 1-byte unsigned length prefix (1..=255) followed by
+// that many payload bytes; a 0x00 length byte terminates the sub-block sequence.
+
+/// Tracks progress within one GIF data sub-block sequence.
+@derive(Copy, Eq)
+priv struct SubBlockState {
+    priv remaining: u64
+    priv terminated: bool
+}
+
+priv fn new_sub_block_state() -> SubBlockState {
+    SubBlockState {
+        remaining: 0u64,
+        terminated: false,
+    }
+}
+
+/// Pull continuous payload bytes from a GIF sub-block sequence in `src` starting at `pos`.
+///
+/// Updates `pos` and `state` in place. Returns `.Ok(0)` at the zero-length terminator
+/// or when `dst` is empty. On premature EOF inside a length prefix or sub-block payload,
+/// sets `truncated = true` and returns `.Err(.Io("truncated GIF data sub-block"))`.
+priv fn sub_block_read(
+    src: [u8],
+    mut pos: u64,
+    mut state: SubBlockState,
+    mut dst: [u8],
+    mut truncated: bool,
+) -> Result<u64, fc.lzw.Error> {
+    if dst.len() == 0 || state.terminated {
+        return .Ok(0u64)
+    }
+    if state.remaining == 0 {
+        if pos >= src.len() {
+            truncated = true
+            return .Err(.Io("truncated GIF data sub-block"))
+        }
+        let block_len = src[pos].to_u64()
+        pos += 1u64
+        if block_len == 0 {
+            state.terminated = true
+            return .Ok(0u64)
+        }
+        state.remaining = block_len
+    }
+    if pos >= src.len() {
+        truncated = true
+        return .Err(.Io("truncated GIF data sub-block"))
+    }
+    let avail = src.len() - pos
+    let take = min_u64(min_u64(dst.len(), state.remaining), avail)
+    let i: u64 = 0
+    while (i < take) {
+        dst[i] = src[pos + i]
+        i += 1u64
+    }
+    pos += take
+    state.remaining -= take
+    .Ok(take)
+}
+
+/// Advance `pos` past all remaining sub-blocks until the zero-length terminator.
+priv fn discard_to_terminator(
+    src: [u8],
+    mut pos: u64,
+    mut state: SubBlockState,
+) -> () fails { Error } {
+    if state.terminated {
+        return
+    }
+    if state.remaining > 0 {
+        if pos > src.len() || src.len() - pos < state.remaining {
+            fail .Truncated
+        }
+        pos += state.remaining
+        state.remaining = 0u64
+    }
+    loop {
+        if pos >= src.len() {
+            fail .Truncated
+        }
+        let block_len = src[pos].to_u64()
+        pos += 1u64
+        if block_len == 0 {
+            state.terminated = true
+            return
+        }
+        if pos > src.len() || src.len() - pos < block_len {
+            fail .Truncated
+        }
+        pos += block_len
+    }
+}
+
+/// Skip a fresh sub-block sequence starting at `pos` (used for extensions and unused frames).
+priv fn skip_sub_blocks(src: [u8], mut pos: u64) -> () fails { Error } {
+    let state = new_sub_block_state()
+    discard_to_terminator(src, mut pos, mut state)?
+}
+
+/// Buffers compressed bytes into GIF sub-blocks of at most 255 bytes each.
+priv struct SubBlockWriter {
+    priv block: [u8; 255]
+    priv len: u64
+}
+
+priv fn new_sub_block_writer() -> SubBlockWriter {
+    SubBlockWriter {
+        block: [0u8; 255],
+        len: 0u64,
+    }
+}
+
+priv fn sub_block_flush_block(
+    mut w: SubBlockWriter,
+    mut out: std.bytes.Bytes,
+    max_bytes: Option<u64>,
+) -> () fails { Error } {
+    if w.len == 0 {
+        return
+    }
+    let needed = w.len + 1u64
+    check_output_cap(max_bytes, out.len(), needed)?
+    out.push_byte(w.len.to_u8())
+    out.push_bytes(w.block[0..w.len])
+    w.len = 0u64
+}
+
+/// Append `data`, emitting full 255-byte sub-blocks directly into `out`.
+priv fn sub_block_write(
+    mut w: SubBlockWriter,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    max_bytes: Option<u64>,
+) -> () fails { Error } {
+    let offset: u64 = 0
+    while (offset < data.len()) {
+        let space = 255u64 - w.len
+        let take = min_u64(space, data.len() - offset)
+        let i: u64 = 0
+        while (i < take) {
+            w.block[w.len + i] = data[offset + i]
+            i += 1u64
+        }
+        w.len += take
+        offset += take
+        if w.len == 255u64 {
+            sub_block_flush_block(mut w, mut out, max_bytes)?
+        }
+    }
+}
+
+/// Flush any trailing partial sub-block and emit the zero-length block terminator.
+priv fn sub_block_finish(
+    mut w: SubBlockWriter,
+    mut out: std.bytes.Bytes,
+    max_bytes: Option<u64>,
+) -> () fails { Error } {
+    sub_block_flush_block(mut w, mut out, max_bytes)?
+    push_byte_checked(mut out, 0x00u8, max_bytes)?
+}
