@@ -105,8 +105,11 @@ priv fn PixelLayout.has_alpha(layout: PixelLayout) -> bool {
 /// the reserved transparent slot). When more grays exist than slots, evenly
 /// spaced grays are kept and other grays map to their nearest kept value.
 /// Missing input pairs read as zero bytes; excess pairs are ignored.
-pub fn Frame.from_grayscale_with_alpha(width: u16, height: u16, pixels: [u8]) -> Frame {
+/// Fails `.MemoryLimitExceeded` if the frame palette and pixel buffer would
+/// exceed `DEFAULT_MEMORY_LIMIT` before allocating.
+pub fn Frame.from_grayscale_with_alpha(width: u16, height: u16, pixels: [u8]) -> Frame fails { Error } {
     let total = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
     let counts: [u32; 256] = [0u32; 256]
     let transparent = false
     let idx: u64 = 0
@@ -153,6 +156,10 @@ pub fn Frame.from_grayscale_with_alpha(width: u16, height: u16, pixels: [u8]) ->
         v += 1u64
     }
     let pal_bytes = (offset + kept.len()) * 3u64
+    let .Some(peak_bytes) = checked_add_u64(pal_bytes, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
     let palette = std.bytes.Bytes.with_capacity(pal_bytes)
     if transparent {
         palette.push_byte(0u8)
@@ -196,17 +203,19 @@ pub fn Frame.from_grayscale_with_alpha(width: u16, height: u16, pixels: [u8]) ->
 /// sampling stride. Images with at most 256 unique colors are encoded losslessly
 /// in first-occurrence order; otherwise median cut over a 15-bit histogram
 /// picks the palette and a 15-bit bin cache resolves nearest colors. Missing
-/// input bytes read as zero; excess bytes are ignored.
-pub fn Frame.from_rgb_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame {
-    color_speed(width, height, pixels, speed, .Rgb)
+/// input bytes read as zero; excess bytes are ignored. Fails
+/// `.MemoryLimitExceeded` if the required buffers would exceed
+/// `DEFAULT_MEMORY_LIMIT` before allocating.
+pub fn Frame.from_rgb_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame fails { Error } {
+    color_speed(width, height, pixels, speed, .Rgb)?
 }
 
 /// Quantize packed RGBA8 pixels into a local-palette `Frame`; zero alpha is transparent.
 ///
 /// `speed` behaves as in `Frame.from_rgb_speed`. Missing input bytes read as
 /// zero (so a missing pixel is transparent); excess bytes are ignored.
-pub fn Frame.from_rgba_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame {
-    color_speed(width, height, pixels, speed, .Rgba)
+pub fn Frame.from_rgba_speed(width: u16, height: u16, pixels: [u8], speed: i32) -> Frame fails { Error } {
+    color_speed(width, height, pixels, speed, .Rgba)?
 }
 
 priv fn pixel_channel(pixels: [u8], index: u64, channels: u64, offset: u64) -> u8 {
@@ -267,9 +276,10 @@ priv fn color_speed(
     pixels: [u8],
     speed: i32,
     layout: PixelLayout,
-) -> Frame {
+) -> Frame fails { Error } {
     let clamped_speed = clamp_i32(speed, 1i32, 30i32)
     let total = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
     let channels = layout.channels()
     let colors = Vec.with_capacity<u32>(MAX_PALETTE_ENTRIES)
     let first_pixel = if total > 0u64 { color_at_packed(pixels, 0u64, channels).to_u64() } else { 0u64 }
@@ -298,9 +308,9 @@ priv fn color_speed(
     let offset: u64 = if transparent { 1u64 } else { 0u64 }
     let exact = !overflow && (colors.len() + offset <= MAX_PALETTE_ENTRIES)
     if exact {
-        build_exact(width, height, pixels, layout, colors.view_of(), lookup, transparent, total)
+        build_exact(width, height, pixels, layout, colors.view_of(), lookup, transparent, total)?
     } else {
-        build_quantized(width, height, pixels, layout, clamped_speed, transparent, total)
+        build_quantized(width, height, pixels, layout, clamped_speed, transparent, total)?
     }
 }
 
@@ -313,10 +323,15 @@ priv fn build_exact(
     lookup: ExactTable,
     transparent: bool,
     total: u64,
-) -> Frame {
+) -> Frame fails { Error } {
     let offset: u64 = if transparent { 1u64 } else { 0u64 }
     let channels = layout.channels()
-    let palette = std.bytes.Bytes.with_capacity((offset + colors.len()) * 3u64)
+    let pal_bytes = (offset + colors.len()) * 3u64
+    let .Some(peak_bytes) = checked_add_u64(pal_bytes, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
+    let palette = std.bytes.Bytes.with_capacity(pal_bytes)
     if transparent {
         palette.push_byte(0u8)
         palette.push_byte(0u8)
@@ -359,9 +374,15 @@ priv fn build_quantized(
     speed: i32,
     transparent: bool,
     total: u64,
-) -> Frame {
+) -> Frame fails { Error } {
     let channels = layout.channels()
     let stride = sample_stride(speed)
+    let hist_bytes = HISTOGRAM_BINS * 4u64
+    let cache_bytes = HISTOGRAM_BINS * 2u64
+    let .Some(scratch_bytes) = checked_add_u64(hist_bytes, cache_bytes) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, hist_bytes)?
     let histogram = Vec.filled<u32>(HISTOGRAM_BINS, 0u32)
     let s: u64 = 0
     while (s < total) {
@@ -390,7 +411,15 @@ priv fn build_quantized(
             r += 1u64
         }
     }
-    let palette = std.bytes.Bytes.with_capacity((offset + colors.len()) * 3u64)
+    let pal_bytes = (offset + colors.len()) * 3u64
+    let .Some(peak_with_pal) = checked_add_u64(scratch_bytes, pal_bytes) else {
+        fail .MemoryLimitExceeded
+    }
+    let .Some(peak_bytes) = checked_add_u64(peak_with_pal, total) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, peak_bytes)?
+    let palette = std.bytes.Bytes.with_capacity(pal_bytes)
     if transparent {
         palette.push_byte(0u8)
         palette.push_byte(0u8)

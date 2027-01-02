@@ -87,6 +87,7 @@ pub fn DecodeOptions.read_info(options: DecodeOptions, source: [u8]) -> Decoder 
         gce: GraphicControl.default(),
         pending: .None,
         finished: false,
+        failure: .None,
     }
 }
 
@@ -126,6 +127,7 @@ pub struct Decoder {
     priv gce: GraphicControl
     priv pending: Option<PendingFrame>
     priv finished: bool
+    priv failure: Option<Error>
 }
 
 /// Logical screen width.
@@ -150,6 +152,20 @@ pub fn Decoder.repeat(d: Decoder) -> Repeat {
 /// When `skip_frame_decoding` is enabled, the returned frame's image data is
 /// skipped immediately so metadata scans never run LZW.
 pub fn Decoder.next_frame_info(mut d: Decoder) -> Option<FrameInfo> fails { Error } {
+    if d.failure is .Some(err) {
+        fail err.clone()
+    }
+    match try { d.next_frame_info_inner()? } {
+        .Ok(info) => info,
+        .Err(err) => {
+            d.failure = .Some(err.clone())
+            d.finished = true
+            fail err
+        },
+    }
+}
+
+priv fn Decoder.next_frame_info_inner(mut d: Decoder) -> Option<FrameInfo> fails { Error } {
     if d.pending.is_some() {
         let _discarded = std.mem.take(mut d.pending)
         skip_sub_blocks(d.src, mut d.pos)?
@@ -188,6 +204,9 @@ pub fn Decoder.next_frame_info(mut d: Decoder) -> Option<FrameInfo> fails { Erro
 /// `buf` must be exactly `width * height * 4` bytes for `ColorOutput.RGBA` or
 /// `width * height` bytes for `ColorOutput.Indexed` (frame dimensions, not canvas).
 pub fn Decoder.read_into_buffer(mut d: Decoder, mut buf: [u8]) -> () fails { Error } {
+    if d.failure is .Some(err) {
+        fail err.clone()
+    }
     let pixels = match d.pending {
         .Some(p) => frame_pixel_count(p.info.width, p.info.height),
         .None => fail .InvalidFrame,
@@ -211,6 +230,9 @@ pub fn Decoder.read_into_buffer_with_scratch(
     mut buf: [u8],
     mut scratch: [u8],
 ) -> () fails { Error } {
+    if d.failure is .Some(err) {
+        fail err.clone()
+    }
     let pixels: u64 = match d.pending {
         .Some(p) => frame_pixel_count(p.info.width, p.info.height),
         .None => fail .InvalidFrame,
@@ -225,13 +247,24 @@ pub fn Decoder.read_into_buffer_with_scratch(
         fail .InvalidFrame
     }
     d.decode_indices(pending.min_code_size, mut scratch, pixels)?
-    expand_into(pending, scratch[0..pixels], mut buf, d.color_output)?
+    match try { expand_into(pending, scratch[0..pixels], mut buf, d.color_output)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            d.failure = .Some(err.clone())
+            d.finished = true
+            fail err
+        },
+    }
 }
 
 /// Allocate and return the next fully decoded frame.
 ///
-/// Checks palette + index + output memory against `memory_limit` before allocating.
+/// Checks retained global palette + frame palette + index + output memory
+/// against `memory_limit` before allocating.
 pub fn Decoder.read_next_frame(mut d: Decoder) -> Option<Frame> fails { Error } {
+    if d.failure is .Some(err) {
+        fail err.clone()
+    }
     if d.pending.is_none() {
         let .Some(_info) = d.next_frame_info()? else {
             return .None
@@ -241,26 +274,54 @@ pub fn Decoder.read_next_frame(mut d: Decoder) -> Option<Frame> fails { Error } 
         .Some(p) => {
             let px = frame_pixel_count(p.info.width, p.info.height)
             let .Some(out_len) = output_byte_len(px, d.color_output) else {
+                d.failure = .Some(.InvalidFrame)
+                d.finished = true
                 fail .InvalidFrame
             }
             (px, out_len, p.palette.len())
         },
         .None => fail .InvalidFrame,
     }
-    let .Some(pal_plus_out) = checked_add_u64(pal_len, output) else {
+    let global_len = d.global_palette.len()
+    let .Some(pals) = checked_add_u64(global_len, pal_len) else {
+        d.failure = .Some(.InvalidFrame)
+        d.finished = true
+        fail .InvalidFrame
+    }
+    let .Some(pal_plus_out) = checked_add_u64(pals, output) else {
+        d.failure = .Some(.InvalidFrame)
+        d.finished = true
         fail .InvalidFrame
     }
     let .Some(total) = checked_add_u64(pal_plus_out, pixels) else {
+        d.failure = .Some(.InvalidFrame)
+        d.finished = true
         fail .InvalidFrame
     }
-    check_memory_limit(d.memory_limit, total)?
+    match try { check_memory_limit(d.memory_limit, total)? } {
+        .Ok(()) => (),
+        .Err(err) => {
+            d.failure = .Some(err.clone())
+            d.finished = true
+            fail err
+        },
+    }
     let .Some(pending) = std.mem.take(mut d.pending) else {
         fail .InvalidFrame
     }
     let indices = Vec.filled<u8>(pixels, 0u8)
     d.decode_indices(pending.min_code_size, mut indices.items.slice_mut(0u64, pixels), pixels)?
     let buffer = Vec.filled<u8>(output, 0u8)
-    expand_into(pending, indices.view_of(), mut buffer.items.slice_mut(0u64, output), d.color_output)?
+    match try {
+        expand_into(pending, indices.view_of(), mut buffer.items.slice_mut(0u64, output), d.color_output)?
+    } {
+        .Ok(()) => (),
+        .Err(err) => {
+            d.failure = .Some(err.clone())
+            d.finished = true
+            fail err
+        },
+    }
     let info = pending.info
     .Some(Frame {
         left: info.left,
@@ -348,16 +409,22 @@ priv fn Decoder.read_image_descriptor(mut d: Decoder) -> FrameInfo fails { Error
     let packed = d.src[d.pos + 8u64]
     d.pos += 9u64
     let interlaced = (packed & 0x40u8) != 0u8
+    let global_len = d.global_palette.len()
     let palette = if (packed & 0x80u8) != 0u8 {
         let entries: u64 = 1u64 << ((packed & 0x07u8).to_u64() + 1u64)
         let .Some(bytes) = checked_mul_u64(entries, 3u64) else {
             fail .InvalidPalette
         }
-        check_memory_limit(d.memory_limit, bytes)?
+        let .Some(pals) = checked_add_u64(global_len, bytes) else {
+            fail .InvalidPalette
+        }
+        check_memory_limit(d.memory_limit, pals)?
         read_slice_vec(d.src, mut d.pos, bytes)?
     } else {
-        let pal_len = d.global_palette.len()
-        check_memory_limit(d.memory_limit, pal_len)?
+        let .Some(pals) = checked_add_u64(global_len, global_len) else {
+            fail .InvalidPalette
+        }
+        check_memory_limit(d.memory_limit, pals)?
         d.global_palette.clone()
     }
     if palette.len() == 0 {
@@ -383,13 +450,16 @@ priv fn Decoder.read_image_descriptor(mut d: Decoder) -> FrameInfo fails { Error
     }
     d.gce = GraphicControl.default()
     let pixels = frame_pixel_count(width, height)
+    let .Some(pals_total) = checked_add_u64(global_len, palette.len()) else {
+        fail .InvalidFrame
+    }
     let total = if d.skip_frame_decoding {
-        palette.len()
+        pals_total
     } else {
         let .Some(out_len) = output_byte_len(pixels, d.color_output) else {
             fail .InvalidFrame
         }
-        let .Some(pal_out) = checked_add_u64(palette.len(), out_len) else {
+        let .Some(pal_out) = checked_add_u64(pals_total, out_len) else {
             fail .InvalidFrame
         }
         let .Some(sum) = checked_add_u64(pal_out, pixels) else {
@@ -430,15 +500,15 @@ priv fn Decoder.decode_indices(
             err => {
                 d.pos = pos
                 d.finished = true
-                if sub_truncated {
-                    fail .Truncated
-                }
-                fail .Lzw(err)
+                let latched: Error = if sub_truncated { .Truncated } else { .Lzw(err) }
+                d.failure = .Some(latched.clone())
+                fail latched
             },
         }
         if n == 0 {
             d.pos = pos
             d.finished = true
+            d.failure = .Some(.InvalidCode)
             fail .InvalidCode
         }
         let cv = chunk.view_of()
@@ -457,15 +527,15 @@ priv fn Decoder.decode_indices(
         err => {
             d.pos = pos
             d.finished = true
-            if sub_truncated {
-                fail .Truncated
-            }
-            fail .Lzw(err)
+            let latched: Error = if sub_truncated { .Truncated } else { .Lzw(err) }
+            d.failure = .Some(latched.clone())
+            fail latched
         },
     }
     if extra > 0 {
         d.pos = pos
         d.finished = true
+        d.failure = .Some(.InvalidCode)
         fail .InvalidCode
     }
     let res = try { discard_to_terminator(src, mut pos, mut state)? }
@@ -473,6 +543,7 @@ priv fn Decoder.decode_indices(
     match res {
         .Ok(()) => (),
         .Err(err) => {
+            d.failure = .Some(err.clone())
             d.finished = true
             fail err
         },

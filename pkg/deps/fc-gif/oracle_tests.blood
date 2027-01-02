@@ -124,7 +124,7 @@ test "encoder_emits_exact_gif89a_wire_bytes" {
     let enc = Encoder.new(1u16, 1u16, bw)?
     let setup = try {
         enc.set_repeat(.Infinite)?
-        let f = Frame.from_indexed_pixels(1u16, 1u16, [1u8].to_vec(), .None)
+        let f = Frame.from_indexed_pixels(1u16, 1u16, [1u8].to_vec(), .None)?
         f.delay = 5u16
         f.dispose = .Background
         enc.write_frame(f)?

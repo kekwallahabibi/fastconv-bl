@@ -96,8 +96,8 @@ priv fn bw_palette() -> [u8; 6] {
 
 priv fn make_simple_gif(width: u16, height: u16, move indices: Vec<u8>) -> Vec<u8> fails { Error } {
     let bw = bw_palette()
+    let frame = Frame.from_indexed_pixels(width, height, move indices, .None)?
     let enc = Encoder.new(width, height, bw)?
-    let frame = Frame.from_indexed_pixels(width, height, move indices, .None)
     match try { enc.write_frame(frame)? } {
         .Ok(()) => Encoder.finish(move enc)?,
         .Err(err) => {
@@ -266,7 +266,7 @@ test "skip_frame_decoding_counts_frames_without_decoding" {
         let idx: u8 = 0
         while (idx < 3u8) {
             let v = idx % 2u8
-            enc.write_frame(Frame.from_indexed_pixels(2u16, 2u16, [v, v, v, v].to_vec(), .None))?
+            enc.write_frame(Frame.from_indexed_pixels(2u16, 2u16, [v, v, v, v].to_vec(), .None)?)?
             idx += 1u8
         }
     }
@@ -439,8 +439,8 @@ test "plain_text_extension_resets_pending_gce" {
     push_header(mut buf, 1u16, 1u16, bw)
     // GCE sets delay=42, dispose=Previous, transparent=1.
     buf.push_bytes([0x21u8, 0xF9u8, 0x04u8, 0x0Du8, 42u8, 0u8, 1u8, 0u8])
-    // Plain Text extension (0x01) consumes and resets the GCE.
-    buf.push_bytes([0x21u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8])
+    // Plain Text extension (0x01) with conforming 12-byte parameter block consumes and resets the GCE.
+    buf.push_bytes([0x21u8, 0x01u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x08u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8])
     push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
     push_image_data(mut buf, 2u8, [(4u16, 3u8), (0u16, 3u8), (5u16, 3u8)])
     buf.push_byte(0x3Bu8)
@@ -485,4 +485,49 @@ test "bad_gce_size_and_unknown_block_error" {
     let dec2 = DecodeOptions.new().read_info(b2.view_of())?
     let r2 = try { dec2.next_frame_info()? }
     assert r2.err() == .Some(.InvalidData("unknown top-level GIF block"))
+}
+
+test "permanent_stream_errors_persist_across_calls" {
+    let bw = bw_palette()
+    // Malformed GCE (size 3) followed by trailer: second call must keep failing.
+    let buf1 = std.bytes.Bytes.new()
+    push_header(mut buf1, 1u16, 1u16, bw)
+    buf1.push_bytes([0x21u8, 0xF9u8, 0x03u8, 0x3Bu8])
+    let b1 = std.bytes.Bytes.into_vec(move buf1)
+    let dec1 = DecodeOptions.new().read_info(b1.view_of())?
+    let first = try { dec1.next_frame_info()? }
+    let second = try { dec1.next_frame_info()? }
+    assert first.err() == .Some(.InvalidData("graphic control extension block size is not 4"))
+    assert second.err() == .Some(.InvalidData("graphic control extension block size is not 4"))
+
+    // LZW overflow (two decoded bytes for a 1x1 frame): second call must keep failing.
+    let buf2 = std.bytes.Bytes.new()
+    push_header(mut buf2, 1u16, 1u16, bw)
+    push_descriptor(mut buf2, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf2, 2u8, [(4u16, 3u8), (0u16, 3u8), (1u16, 3u8), (5u16, 3u8)])
+    buf2.push_byte(0x3Bu8)
+    let b2 = std.bytes.Bytes.into_vec(move buf2)
+    let dec2 = DecodeOptions.new().read_info(b2.view_of())?
+    let lzw1 = try { dec2.read_next_frame()? }
+    let lzw2 = try { dec2.read_next_frame()? }
+    assert lzw1.err() == .Some(.Lzw(.OutputTooLarge))
+    assert lzw2.err() == .Some(.Lzw(.OutputTooLarge))
+}
+
+test "global_palette_charged_in_metadata_scan_limit" {
+    let buf = std.bytes.Bytes.new()
+    let bw = bw_palette()
+    push_header(mut buf, 1u16, 1u16, bw)
+    push_descriptor(mut buf, 0u16, 0u16, 1u16, 1u16, 0u8)
+    push_image_data(mut buf, 2u8, [(4u16, 3u8), (0u16, 3u8), (5u16, 3u8)])
+    buf.push_byte(0x3Bu8)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+
+    let opts = DecodeOptions.new()
+    opts.skip_frame_decoding(true)
+    opts.set_memory_limit(MemoryLimit.new(6u64)?)
+    let dec = opts.read_info(bytes.view_of())?
+    // Retained 6-byte global palette + 6-byte cloned frame palette = 12 > 6.
+    let res = try { dec.next_frame_info()? }
+    assert res.err() == .Some(.MemoryLimitExceeded)
 }

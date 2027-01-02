@@ -16,6 +16,7 @@ pub linear struct Encoder {
     priv global_table_len: u64
     priv max_output_bytes: Option<u64>
     priv frames_written: u64
+    priv repeat_set: bool
     priv finished: bool
     priv failure: Option<Error>
 }
@@ -73,6 +74,7 @@ priv fn build_encoder(
         global_table_len,
         max_output_bytes,
         frames_written: 0u64,
+        repeat_set: false,
         finished: false,
         failure: .None,
     }
@@ -97,18 +99,24 @@ pub fn Encoder.bytes_written(e: Encoder) -> u64 {
 
 /// Write the `NETSCAPE2.0` loop extension before the first frame.
 ///
-/// `Repeat.Infinite` writes wire count 0. `Repeat.Finite(0)` (play once) writes
-/// no extension because count 0 on the wire means infinite looping.
+/// May be called at most once before any frame is written; a second call fails
+/// `.InvalidFrame` so an earlier `.Infinite` extension is never silently left in
+/// place when `.Finite(0)` is requested. `Repeat.Infinite` writes wire count 0;
+/// `Repeat.Finite(0)` (play once) writes no extension because count 0 on the
+/// wire means infinite looping.
 pub fn Encoder.set_repeat(mut e: Encoder, repeat: Repeat) -> () fails { Error } {
     if e.failure is .Some(err) {
         fail err.clone()
     }
-    if e.finished || e.frames_written > 0u64 {
+    if e.finished || e.frames_written > 0u64 || e.repeat_set {
         fail .InvalidFrame
     }
     let count: u16 = match repeat {
         .Infinite => 0u16,
-        .Finite(0u16) => return,
+        .Finite(0u16) => {
+            e.repeat_set = true
+            return
+        },
         .Finite(n) => n,
     }
     let ext_len: u64 = 19u64
@@ -127,6 +135,7 @@ pub fn Encoder.set_repeat(mut e: Encoder, repeat: Repeat) -> () fails { Error } 
     e.out.push_byte(0x01u8)
     e.out.push_u16_le(count)
     e.out.push_byte(0x00u8)
+    e.repeat_set = true
 }
 
 /// Write one frame with an optional graphic control extension.
@@ -173,10 +182,27 @@ pub fn Encoder.write_frame(mut e: Encoder, frame: Frame) -> () fails { Error } {
         .Some(local_pal) => local_pal.len() / 3u64,
         .None => e.global_palette.len() / 3u64,
     }
+    let max_symbol: u64 = 0
     for idx in frame.buffer {
-        if idx.to_u64() >= active_entries {
+        let is_transp = match frame.transparent {
+            .Some(t) => t == idx,
+            .None => false,
+        }
+        // Transparent pixels are never looked up in the color table, matching
+        // the decoder; only visible indices must stay within `active_entries`.
+        if !is_transp && idx.to_u64() >= active_entries {
             fail .InvalidPalette
         }
+        if idx.to_u64() > max_symbol {
+            max_symbol = idx.to_u64()
+        }
+    }
+    if use_local && max_symbol >= table_len {
+        let needed_len = table_len
+        while (needed_len <= max_symbol && needed_len < MAX_PALETTE_ENTRIES) {
+            needed_len *= 2u64
+        }
+        table_len = needed_len
     }
 
     let res = try {
@@ -208,7 +234,7 @@ pub fn Encoder.write_frame(mut e: Encoder, frame: Frame) -> () fails { Error } {
             },
             .None => (),
         }
-        let code_size = min_code_size(table_len)
+        let code_size = max_u8(min_code_size(table_len), min_code_size_for_symbol(max_symbol))
         push_byte_checked(mut e.out, code_size, e.max_output_bytes)?
 
         let sub = new_sub_block_writer()
@@ -362,4 +388,17 @@ priv fn min_code_size(table_len: u64) -> u8 {
         bits += 1u8
     }
     if bits < 2u8 { 2u8 } else { bits }
+}
+
+/// Return the smallest GIF LZW `min_code_size` in `2..=8` that can encode `symbol`.
+priv fn min_code_size_for_symbol(symbol: u64) -> u8 {
+    let bits: u8 = 2
+    while (bits < 8u8 && (1u64 << bits.to_u64()) <= symbol) {
+        bits += 1u8
+    }
+    bits
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
 }

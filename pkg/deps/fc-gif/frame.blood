@@ -73,15 +73,18 @@ pub fn Frame.empty() -> Frame {
 
 /// Build a frame from indexed pixels that use the encoder's global palette.
 ///
-/// The buffer is truncated or zero-padded to exactly `width * height` bytes so
-/// the constructor never traps on a length mismatch.
+/// Fails `.MemoryLimitExceeded` if `width * height` exceeds `DEFAULT_MEMORY_LIMIT`
+/// before allocating. Otherwise the buffer is truncated or zero-padded to exactly
+/// `width * height` bytes.
 pub fn Frame.from_indexed_pixels(
     width: u16,
     height: u16,
     move buffer: Vec<u8>,
     transparent: Option<u8>,
-) -> Frame {
-    let normalized = normalize_indices(move buffer, width, height)
+) -> Frame fails { Error } {
+    let expected = frame_pixel_count(width, height)
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, expected)?
+    let normalized = normalize_indices(move buffer, expected)
     Frame {
         left: 0u16,
         top: 0u16,
@@ -97,16 +100,23 @@ pub fn Frame.from_indexed_pixels(
 
 /// Build a frame from indexed pixels with a local palette.
 ///
-/// The buffer is truncated or zero-padded to exactly `width * height` bytes;
-/// the palette is stored as given and validated by the encoder.
+/// Fails `.MemoryLimitExceeded` if `width * height + palette.len()` exceeds
+/// `DEFAULT_MEMORY_LIMIT` before allocating. Otherwise the buffer is truncated or
+/// zero-padded to exactly `width * height` bytes; the palette is stored as given
+/// and validated by the encoder.
 pub fn Frame.from_palette_pixels(
     width: u16,
     height: u16,
     move buffer: Vec<u8>,
     move palette: Vec<u8>,
     transparent: Option<u8>,
-) -> Frame {
-    let normalized = normalize_indices(move buffer, width, height)
+) -> Frame fails { Error } {
+    let expected = frame_pixel_count(width, height)
+    let .Some(total) = checked_add_u64(expected, palette.len()) else {
+        fail .MemoryLimitExceeded
+    }
+    check_memory_limit(DEFAULT_MEMORY_LIMIT, total)?
+    let normalized = normalize_indices(move buffer, expected)
     Frame {
         left: 0u16,
         top: 0u16,
@@ -125,8 +135,7 @@ priv fn frame_pixel_count(width: u16, height: u16) -> u64 {
     width.to_u64() * height.to_u64()
 }
 
-priv fn normalize_indices(move buffer: Vec<u8>, width: u16, height: u16) -> Vec<u8> {
-    let expected = frame_pixel_count(width, height)
+priv fn normalize_indices(move buffer: Vec<u8>, expected: u64) -> Vec<u8> {
     let len = buffer.len()
     if len == expected {
         return buffer
