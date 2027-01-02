@@ -106,7 +106,10 @@ pub fn PacketWriter.write_packet(
             }
         },
         .None => {
-            if w.streams.len() >= MAX_WRITER_STREAMS {
+            // Lifetime cap, plus the reader's concurrency cap: never accept
+            // a serial that would make concurrently-open streams exceed
+            // MAX_STREAMS, so emitted output stays readable.
+            if w.streams.len() >= MAX_WRITER_STREAMS || w.open_streams >= MAX_STREAMS {
                 fail .TooManyStreams
             }
             // Register at acceptance, not at first flush: a serial whose

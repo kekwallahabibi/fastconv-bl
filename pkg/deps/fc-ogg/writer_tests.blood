@@ -264,6 +264,18 @@ test "finish rejects a stream without eos and abort consumes" {
     w3.abort()
 }
 
+test "writer rejects the 65th concurrently open serial" {
+    let w = PacketWriter.new()
+    errdefer { PacketWriter.abort(move w) }
+    let serial: u32 = 0
+    while (serial < 64) {
+        w.write_packet([1], serial, .NormalPacket, 0)?
+        serial += 1
+    }
+    assert try { w.write_packet([1], 64, .NormalPacket, 0)? } is .Err(.TooManyStreams)
+    w.abort()
+}
+
 test "a pending serial counts against the writer stream cap" {
     let w = PacketWriter.new()
     errdefer { PacketWriter.abort(move w) }

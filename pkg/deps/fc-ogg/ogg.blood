@@ -77,9 +77,10 @@ pub enum Error {
     ContinuationMismatch,
     /// An EOS page (or the end of input) leaves a packet unfinished.
     EndsMidPacket,
-    /// More than `MAX_STREAMS` logical streams are open at once in the
-    /// reader, or more than `MAX_WRITER_STREAMS` distinct serials were
-    /// registered over a writer's lifetime.
+    /// More than `MAX_STREAMS` logical streams are open at once (reader
+    /// concurrency, or writer concurrently-open serials), or more than
+    /// `MAX_WRITER_STREAMS` distinct serials were registered over a writer's
+    /// lifetime.
     TooManyStreams,
     /// An assembled packet would grow past `MAX_PACKET_BYTES`.
     PacketTooLarge,
