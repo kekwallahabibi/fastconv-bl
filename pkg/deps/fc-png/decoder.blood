@@ -1454,17 +1454,29 @@ priv fn render_sequential_streaming(
             }
         }
     }
-    // Drain the stream to `Done`: when the final strip filled `dst` exactly,
-    // the end-of-block symbol is still pending, so one extra 1-byte fill (into
-    // `curr_row` staging slack) drives `zlib_stream_next` to consume it and
-    // set `finished` (and `consumed`) before trailer verification.
-    if failed.is_none() && !fc.deflate.zlib_stream_finished(stream) {
-        // `curr_row` always holds at least the filter byte plus one payload
-        // byte (`stride_in >= 2`), so its first byte is reusable drain space.
-        let drain_mut = scratch.curr_row.view_of_mut()
-        match try { fc.deflate.zlib_stream_next(mut stream, compressed, mut drain_mut[0..1])? } {
-            .Ok(_) => (),
-            .Err(err) => failed = .Some(.Deflate(err)),
+    // Drain the stream to `Done` before surfacing any row error: when the
+    // final strip filled `dst` exactly, the end-of-block symbol is still
+    // pending, and on a row error the remaining inflate must still run so
+    // trailer/deflate errors keep one-shot `zlib_decompress` precedence
+    // (inflate fully precedes rendering there). The stream is capped at
+    // `raw_len`, so draining is bounded; a drain error replaces the row
+    // error. The already-allocated strip buffer is the drain sink.
+    if !fc.deflate.zlib_stream_finished(stream) {
+        let drain_mut = scratch.strip_buf.view_of_mut()
+        let draining = true
+        while (draining && !fc.deflate.zlib_stream_finished(stream)) {
+            match try { fc.deflate.zlib_stream_next(mut stream, compressed, mut drain_mut)? } {
+                .Ok(n) => {
+                    if n == 0 && !fc.deflate.zlib_stream_finished(stream) {
+                        failed = .Some(.Deflate(.Truncated))
+                        draining = false
+                    }
+                },
+                .Err(err) => {
+                    failed = .Some(.Deflate(err))
+                    draining = false
+                },
+            }
         }
     }
     let fin_res: Result<(), fc.deflate.Error> = try {

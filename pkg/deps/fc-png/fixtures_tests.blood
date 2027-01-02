@@ -277,6 +277,24 @@ test "invalid filter type is rejected" {
     assert r_over is .Err(.Deflate(.OutputTooLarge))
 }
 
+test "trailer checksum error precedes invalid filter row error" {
+    // 1x1 RGB8 with invalid filter byte 7 AND a corrupted Adler-32 trailer:
+    // one-shot ordering inflates and verifies the trailer first, so the
+    // checksum mismatch wins over the row-format error.
+    let raw: [u8; 4] = [7, 1, 2, 3]
+    let comp = fc.deflate.zlib_compress(raw, .Default)
+    let last = comp.len() - 1
+    comp[last] = comp[last] ^ 0xFF
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+    out.push_bytes(test_ihdr(1, 1, 8, 2, 0).view_of())
+    out.push_bytes(test_chunk(KIND_IDAT, comp.view_of()).view_of())
+    out.push_bytes(test_chunk(KIND_IEND, b"").view_of())
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = try { test_decode_first_frame(bytes.view_of(), Transformations.default())? }
+    assert r is .Err(.Deflate(.ChecksumMismatch))
+}
+
 test "limits bound decompressed size, plte, trns, and default is unset" {
     assert Limits.default().bytes == std.u64.MAX
 
