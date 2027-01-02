@@ -252,7 +252,7 @@ pub fn parse_pnm_subtype(raw: str) -> fastconv.domain.PnmSubtype {
 }
 
 /// Parse `convert` arguments (after the leading `"convert"` token).
-pub fn parse_convert_args(args: [str]) -> ConvertArgs fails { Error } {
+priv fn parse_convert_args(args: [str]) -> ConvertArgs fails { Error } {
     match parse_convert_action(args)? {
         .Help => fail cli_err("unexpected help flag"),
         .Args(cargs) => cargs,
