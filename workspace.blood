@@ -15,6 +15,7 @@ Workspace {
         "pkg/deps/fc-ico",
         "pkg/deps/fc-gif",
         "pkg/deps/fc-resample",
+        "pkg/deps/fc-ogg",
         "tools/verify",
         "tools/fixtures",
         "tools/bench",

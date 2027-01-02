@@ -1,0 +1,254 @@
+namespace fc.ogg
+
+/// Per-stream bookkeeping: page numbering and whether the BOS/EOS pages were
+/// sent.
+@derive(Copy, Eq)
+priv struct WriterStream {
+    serial: u32
+    next_sequence: u32
+    bos_written: bool
+    eos_written: bool
+}
+
+/// Laces packets into Ogg pages and accumulates the framed bytes in memory.
+///
+/// The writer owns the current page: its lacing table, body and the granule of
+/// the last packet completed on it. Pages are flushed when full, when the
+/// caller requests it, or before a packet of a different stream serial.
+/// Callers finish a stream with `PacketWriteEndInfo.EndStream` and take the
+/// framed bytes out with `into_bytes`.
+pub struct PacketWriter {
+    priv out: std.bytes.Bytes
+    priv streams: Vec<WriterStream>
+    /// Serial of the page being accumulated.
+    priv serial: u32
+    priv segments: Vec<u8>
+    priv body: std.bytes.Bytes
+    /// Granule of the last packet completed on the open page, if any.
+    priv granule: Option<u64>
+    /// Whether the open page starts with a continued packet.
+    priv continued: bool
+}
+
+/// Create a writer with no open page and no framed output yet.
+pub fn PacketWriter.new() -> PacketWriter {
+    PacketWriter {
+        out: std.bytes.Bytes.new(),
+        streams: [],
+        serial: 0,
+        segments: [],
+        body: std.bytes.Bytes.new(),
+        granule: .None,
+        continued: false,
+    }
+}
+
+/// Index of `serial` in the stream table, or `None` if never written to.
+priv fn writer_stream_index(w: PacketWriter, serial: u32) -> Option<u64> {
+    let i: u64 = 0
+    while (i < w.streams.len()) {
+        if w.streams[i].serial == serial {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Stream entry for `serial`, creating it with sequence 0 when absent.
+priv fn writer_stream_entry(w: PacketWriter, serial: u32) -> WriterStream {
+    match writer_stream_index(w, serial) {
+        .Some(index) => w.streams[index],
+        .None => WriterStream {
+            serial: serial,
+            next_sequence: 0,
+            bos_written: false,
+            eos_written: false,
+        },
+    }
+}
+
+/// Laces `data` into the current page as one packet of `stream_serial`.
+///
+/// `granule` is the stream position after this packet, stored as the page
+/// granule once the packet completes. `end` decides whether the page is
+/// emitted now and whether it carries the end-of-stream flag. A page holds at
+/// most 255 segments; a packet that does not fit is split across continuation
+/// pages, whose predecessors carry `GRANULE_NONE` when no packet completed on
+/// them.
+pub fn PacketWriter.write_packet(
+    mut w: PacketWriter,
+    data: [u8],
+    stream_serial: u32,
+    end: PacketWriteEndInfo,
+    granule: u64,
+) -> () fails { Error } {
+    match writer_stream_index(w, stream_serial) {
+        .Some(index) => {
+            if w.streams[index].eos_written {
+                fail .StreamEnded
+            }
+        },
+        .None => (),
+    }
+    // Pages belong to one stream; a packet for another serial closes the open
+    // page at its packet boundary first. Switching serials while a packet is
+    // split across pages would abandon its tail, so reject it.
+    if w.serial != stream_serial {
+        let last = w.segments.len()
+        if last > 0 && w.segments[last - 1] == 255 {
+            fail .InterleavedMidPacket
+        }
+        if last > 0 {
+            flush_page(mut w, false)
+        }
+        w.serial = stream_serial
+    }
+
+    // Lacing: `len / 255` full segments then `len % 255`, so a length that is
+    // a multiple of 255 still ends with a zero segment marking the end.
+    let full_segments = data.len() / 255
+    let tail = data.len() % 255
+    let total_segments = full_segments + 1
+    let laced: u64 = 0
+    let body_offset: u64 = 0
+    while (laced < total_segments) {
+        let free = MAX_SEGMENTS - w.segments.len()
+        let remaining = total_segments - laced
+        let take = if remaining < free { remaining } else { free }
+        let chunk_start = body_offset
+        let k: u64 = 0
+        while (k < take) {
+            let lace = if laced < full_segments { 255 } else { tail }
+            w.segments.push(lace.to_u8())
+            body_offset += if laced < full_segments { 255 } else { tail }
+            laced += 1
+            k += 1
+        }
+        w.body.push_bytes(data[chunk_start..body_offset])
+        if laced < total_segments {
+            // The page is full in the middle of this packet: emit it with the
+            // continuation flag carried to the next page.
+            flush_page(mut w, false)
+        }
+    }
+    w.granule = .Some(granule)
+
+    match end {
+        .NormalPacket => (),
+        .EndPage => flush_page(mut w, false),
+        .EndStream => flush_page(mut w, true),
+    }
+}
+
+/// Emits the open page, if any, and resets its page state; the next page
+/// starts a continued packet iff the emitted page ended mid-packet.
+///
+/// `eos` flags end-of-stream and closes the serial: later packets for it fail
+/// with `Error.StreamEnded`.
+pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
+    if w.segments.is_empty() {
+        if eos {
+            // Closing an already-open stream with no page pending still
+            // ends the serial; a never-written writer stays untouched.
+            match writer_stream_index(w, w.serial) {
+                .Some(index) => {
+                    let entry = w.streams[index]
+                    entry.eos_written = true
+                    w.streams[index] = entry
+                },
+                .None => (),
+            }
+        }
+        return
+    }
+    let entry = writer_stream_entry(w, w.serial)
+    let index = match writer_stream_index(w, w.serial) {
+        .Some(i) => i,
+        .None => {
+            w.streams.push(entry)
+            w.streams.len() - 1
+        },
+    }
+    let bos = !entry.bos_written
+    let flags: u8 = 0
+    if w.continued {
+        flags |= FLAG_CONTINUED
+    }
+    if bos {
+        flags |= FLAG_BOS
+    }
+    if eos {
+        flags |= FLAG_EOS
+    }
+    let sequence = entry.next_sequence
+    let granule = match w.granule {
+        .Some(g) => g,
+        .None => GRANULE_NONE,
+    }
+
+    let header: [u8; 27] = [0; 27]
+    header[0] = 79
+    header[1] = 103
+    header[2] = 103
+    header[3] = 83
+    header[4] = 0
+    header[5] = flags
+    put_u64_le(mut header, 6, granule)
+    put_u32_le(mut header, 14, w.serial)
+    put_u32_le(mut header, 18, sequence)
+    header[26] = w.segments.len().to_u8()
+
+    // The CRC field stays zero while the checksum covers header, lacing table
+    // and body; it is patched into the header copy before anything is emitted.
+    let checksum = crc_update(0, header[0..27])
+    checksum = crc_update(checksum, w.segments.view_of())
+    checksum = crc_update(checksum, w.body.view_of())
+    put_u32_le(mut header, 22, checksum)
+
+    w.out.push_bytes(header[0..27])
+    w.out.push_bytes(w.segments.view_of())
+    w.out.push_bytes(w.body.view_of())
+
+    // Commit the stream state only once the page is in the output, so the
+    // sequence and BOS flag cannot be skipped.
+    let updated = w.streams[index]
+    updated.bos_written = updated.bos_written || bos
+    updated.next_sequence = next_sequence(sequence)
+    updated.eos_written = updated.eos_written || eos
+    w.streams[index] = updated
+
+    // A page whose last segment is 255 ends inside a packet, so the next page
+    // for this stream must carry the continuation flag.
+    let last = w.segments.len()
+    w.continued = last > 0 && w.segments[last - 1] == 255
+    w.segments.clear()
+    w.body.clear()
+    w.granule = .None
+}
+
+/// Body bytes laced into the open page but not yet framed (0 when no page is
+/// open). Lets a caller keep its own paging heuristics in sync with the
+/// automatic flushes `write_packet` performs when a page fills up.
+pub fn PacketWriter.pending_body_bytes(w: PacketWriter) -> u64 {
+    w.body.len()
+}
+
+/// Segments laced into the open page (0 when no page is open). Unlike
+/// `pending_body_bytes` this is non-zero for an open page that only holds a
+/// zero-length tail segment.
+pub fn PacketWriter.pending_segments(w: PacketWriter) -> u64 {
+    w.segments.len()
+}
+
+/// Framed bytes emitted so far (completed pages only). Pages still open are
+/// not included; finish them with `write_packet`/`flush_page` first.
+pub fn PacketWriter.output_len(w: PacketWriter) -> u64 {
+    w.out.len()
+}
+
+/// Takes the framed output out of the writer. The open page, if any, has not
+/// been framed yet and is discarded with the writer.
+pub fn PacketWriter.into_bytes(move w: PacketWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.out)
+}

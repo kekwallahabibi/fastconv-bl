@@ -1,0 +1,107 @@
+namespace fc.ogg
+
+test "rejects a partial capture at eof only at a page boundary" {
+    assert test_read_err(std.bytes.of_str("Ogg")) == .Truncated
+    assert test_read_err(std.bytes.of_str("Og")) == .Truncated
+    assert test_read_err(std.bytes.of_str("O")) == .Truncated
+    assert test_read_ok(std.bytes.of_str("garbage Og")).len() == 0
+    assert test_read_ok(std.bytes.of_str("tag bytes O")).len() == 0
+}
+
+test "rejects a corrupt page crc" {
+    let bytes = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    bytes[28] = bytes[28] ^ 0xFF
+    assert test_read_err(bytes.view_of()) == .CrcMismatch
+}
+
+test "rejects truncated page body and header" {
+    let bytes = test_page(FLAG_BOS, 0, 1, 0, [4], std.bytes.of_str("abcd"))
+    let short_body = bytes.view_of()[0..(bytes.len() - 1)]
+    assert test_read_err(short_body) == .Truncated
+    assert test_read_err(std.bytes.of_str("OggS\x00\x00")) == .Truncated
+    // Truncated segment table.
+    let page = test_page(FLAG_BOS, 0, 1, 0, [1, 1], std.bytes.of_str("ab"))
+    assert test_read_err(page.view_of()[0..28]) == .Truncated
+}
+
+test "rejects a nonzero version" {
+    let bytes = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    bytes[4] = 1
+    assert test_read_err(bytes.view_of()) == .UnsupportedVersion
+}
+
+test "rejects a continuation for an unopened stream" {
+    let first = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0).view_of())
+    let second = test_page(FLAG_CONTINUED, 0, 2, 1, [1], std.bytes.of_str("x"))
+    let bytes = test_concat(first.view_of(), second.view_of())
+    assert test_read_err(bytes.view_of()) == .MissingBos
+}
+
+test "rejects continuation flag mismatches" {
+    // Continuation flag without a pending packet.
+    let lone = test_page(FLAG_CONTINUED, 0, 1, 0, [1], std.bytes.of_str("x"))
+    assert test_read_err(lone.view_of()) == .MissingBos
+    let with_bos = test_page(FLAG_BOS | FLAG_CONTINUED, 0, 1, 0, [1], std.bytes.of_str("x"))
+    assert test_read_err(with_bos.view_of()) == .ContinuationMismatch
+    // Pending packet without the continuation flag.
+    let first = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0).view_of())
+    let second = test_page(0, 0, 1, 1, [1], std.bytes.of_str("x"))
+    let bytes = test_concat(first.view_of(), second.view_of())
+    assert test_read_err(bytes.view_of()) == .ContinuationMismatch
+}
+
+test "rejects a page sequence gap" {
+    let first = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("a"))
+    let second = test_page(0, 0, 1, 2, [1], std.bytes.of_str("b"))
+    let bytes = test_concat(first.view_of(), second.view_of())
+    assert test_read_err(bytes.view_of()) == .SequenceGap
+}
+
+test "rejects structural flag violations" {
+    // The first page of a stream must carry BOS.
+    let no_bos = test_page(0, 0, 1, 0, [1], std.bytes.of_str("x"))
+    assert test_read_err(no_bos.view_of()) == .MissingBos
+    // A second BOS page on an open stream is a duplicate.
+    let first = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    let dup = test_page(FLAG_BOS, 0, 1, 1, [1], std.bytes.of_str("y"))
+    assert test_read_err(test_concat(first.view_of(), dup.view_of()).view_of()) == .DuplicateBos
+    // A page after EOS without a fresh BOS is not part of any stream.
+    let eos_page = test_page(FLAG_BOS | FLAG_EOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    let after = test_page(0, 0, 1, 1, [1], std.bytes.of_str("y"))
+    assert test_read_err(test_concat(eos_page.view_of(), after.view_of()).view_of()) == .MissingBos
+    // EOS may not land in the middle of a packet.
+    let open = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0).view_of())
+    let bad_eos = test_page(FLAG_CONTINUED | FLAG_EOS, 0, 1, 1, [255], test_filled(255, 0).view_of())
+    assert test_read_err(test_concat(open.view_of(), bad_eos.view_of()).view_of()) == .EndsMidPacket
+    // A zero-segment page must still agree with the pending packet.
+    let plain = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    let zero_cont = test_page(FLAG_CONTINUED, 0, 1, 1, [], [])
+    assert test_read_err(test_concat(plain.view_of(), zero_cont.view_of()).view_of()) == .ContinuationMismatch
+}
+
+test "rejects input ending in the middle of a packet" {
+    let bytes = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0).view_of())
+    assert test_read_err(bytes.view_of()) == .EndsMidPacket
+}
+
+test "rejects too many concurrent streams" {
+    let bytes: Vec<u8> = []
+    let serial: u32 = 0
+    while (serial <= 64) {
+        let page = test_page(FLAG_BOS, 0, serial, 0, [1], std.bytes.of_str("x"))
+        bytes = test_concat(bytes.view_of(), page.view_of())
+        serial += 1
+    }
+    assert test_read_err(bytes.view_of()) == .TooManyStreams
+}
+
+test "rejects an oversized assembled packet" {
+    // 260 continuation pages of 255 bytes each exceed the 16 MiB cap only
+    // after ~64k pages; instead drive the checked cap directly (covered in
+    // crc_tests) and verify a >16 MiB packet built by the writer is rejected
+    // on read... the writer has no cap, the reader enforces it page by page.
+    // Build a 16 MiB + 255 packet through the writer and expect rejection.
+    let big = test_filled(16 * 1024 * 1024 + 255, 0x5A)
+    let bytes = test_encode_one(big.view_of(), 1, .EndStream, 0)?
+    assert test_read_err(bytes.view_of()) == .PacketTooLarge
+}

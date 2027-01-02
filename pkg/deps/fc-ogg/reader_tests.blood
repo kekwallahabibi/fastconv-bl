@@ -1,0 +1,209 @@
+namespace fc.ogg
+
+test "reads packets with page metadata" {
+    let bytes = test_page(FLAG_BOS, 0, 7, 0, [3, 2], std.bytes.of_str("abcde"))
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 2
+    test_bytes_eq(packets[0].data.view_of(), std.bytes.of_str("abc"))
+    assert packets[0].first_in_stream()
+    assert !packets[0].last_in_page()
+    assert packets[0].stream_serial() == 7
+    assert packets[0].absgp_page() == 0
+    test_bytes_eq(packets[1].data.view_of(), std.bytes.of_str("de"))
+    assert !packets[1].first_in_stream()
+    assert packets[1].last_in_page()
+}
+
+test "reads an empty packet" {
+    let packets = test_read_ok(test_page(FLAG_BOS, 0, 1, 0, [0], []).view_of())
+    assert packets.len() == 1
+    assert packets[0].data.len() == 0
+    assert packets[0].last_in_page()
+}
+
+test "assembles a packet across continuation pages" {
+    let first = test_page(FLAG_BOS, 0, 5, 0, [255], test_filled(255, 0xAA).view_of())
+    let second_body = test_concat([0xBB, 0xCC, 0xDD], [0xEE])
+    let bytes = test_concat(first.view_of(), test_page(FLAG_CONTINUED | FLAG_EOS, 999, 5, 1, [3, 1], second_body.view_of()).view_of())
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 2
+    assert packets[0].data.len() == 258
+    assert packets[0].data[0] == 0xAA
+    assert packets[0].data[255] == 0xBB
+    assert packets[0].first_in_stream()
+    assert !packets[0].last_in_page()
+    assert !packets[0].last_in_stream()
+    assert packets[0].absgp_page() == 999
+    test_bytes_eq(packets[1].data.view_of(), [0xEE])
+    assert !packets[1].first_in_stream()
+    assert packets[1].last_in_page()
+    assert packets[1].last_in_stream()
+}
+
+test "page granule propagates to every completed packet" {
+    let packets = test_read_ok(test_page(FLAG_BOS, 1234, 1, 0, [1, 1], std.bytes.of_str("ab")).view_of())
+    assert packets.len() == 2
+    assert packets[0].absgp_page() == 1234
+    assert packets[1].absgp_page() == 1234
+}
+
+test "resyncs after a garbage prefix" {
+    let page = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("x"))
+    let bytes = test_concat(std.bytes.of_str("not an ogg page Og"), page.view_of())
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 1
+    test_bytes_eq(packets[0].data.view_of(), std.bytes.of_str("x"))
+}
+
+test "clean eof yields no packets" {
+    assert test_read_ok([]).len() == 0
+    assert test_read_ok(std.bytes.of_str("garbage without any page")).len() == 0
+}
+
+test "demuxes interleaved streams" {
+    let a = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0xAA).view_of())
+    let b = test_page(FLAG_BOS, 0, 2, 0, [1], std.bytes.of_str("b"))
+    let c = test_page(FLAG_CONTINUED | FLAG_EOS, 42, 1, 1, [1], std.bytes.of_str("a"))
+    let bytes = test_concat(test_concat(a.view_of(), b.view_of()).view_of(), c.view_of())
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 2
+    test_bytes_eq(packets[0].data.view_of(), std.bytes.of_str("b"))
+    assert packets[0].stream_serial() == 2
+    assert packets[1].data.len() == 256
+    assert packets[1].data[255] == 0x61
+    assert packets[1].stream_serial() == 1
+    assert packets[1].absgp_page() == 42
+    assert packets[1].last_in_stream()
+}
+
+test "read_stream_packet demuxes and reports zero segment eos" {
+    let first = test_page(FLAG_BOS, 0, 9, 0, [1], std.bytes.of_str("x"))
+    let eos = test_page(FLAG_EOS, 480, 9, 1, [], [])
+    // A corrupt trailing page must never be scanned after serial 9 EOS.
+    let bytes = test_concat(test_concat(first.view_of(), eos.view_of()).view_of(), std.bytes.of_str("OggS\x00\x00bad-trailing-page"))
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => {
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("x"))
+            assert !p.last_in_stream()
+        },
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+}
+
+test "read_stream_packet reports unexpected eof without eos" {
+    let bytes = test_page(FLAG_BOS, 0, 9, 0, [1], std.bytes.of_str("x"))
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => test_bytes_eq(p.data.view_of(), std.bytes.of_str("x")),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .UnexpectedEof => (),
+        _ => assert false,
+    }
+}
+
+test "stream packet stays queued while other serial is read" {
+    let a = test_page(FLAG_BOS, 0, 1, 0, [1], std.bytes.of_str("a"))
+    let b = test_page(FLAG_BOS, 0, 2, 0, [1], std.bytes.of_str("b"))
+    let bytes = test_concat(a.view_of(), b.view_of())
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(2)? {
+        .Packet(p) => {
+            assert p.stream_serial() == 2
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("b"))
+        },
+        _ => assert false,
+    }
+    match reader.read_packet()? {
+        .Some(p) => {
+            assert p.stream_serial() == 1
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("a"))
+        },
+        .None => assert false,
+    }
+}
+
+test "read_stream_packet ends after an eos page that carried a packet" {
+    let bytes = test_page(FLAG_BOS | FLAG_EOS, 0, 9, 0, [1], std.bytes.of_str("x"))
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => {
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("x"))
+            assert p.last_in_stream()
+        },
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+}
+
+test "read_stream_packet stops at zero segment eos with other streams queued" {
+    let a = test_page(FLAG_BOS, 0, 10, 0, [1], std.bytes.of_str("a"))
+    let b = test_page(FLAG_BOS, 0, 9, 0, [], [])
+    let c = test_page(FLAG_EOS, 480, 9, 1, [], [])
+    let bytes = test_concat(test_concat(test_concat(a.view_of(), b.view_of()).view_of(), c.view_of()).view_of(), std.bytes.of_str("OggS\\x00\\x00bad-trailing-page"))
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(9)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+    // The other stream's queued packet is still delivered afterwards.
+    match reader.read_packet()? {
+        .Some(p) => {
+            assert p.stream_serial() == 10
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("a"))
+        },
+        .None => assert false,
+    }
+}
+
+test "chained bos link reopens a closed serial for stream reads" {
+    let first = test_page(FLAG_BOS | FLAG_EOS, 0, 9, 0, [1], std.bytes.of_str("x"))
+    let second = test_page(FLAG_BOS, 0, 9, 0, [1], std.bytes.of_str("y"))
+    let bytes = test_concat(first.view_of(), second.view_of())
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => test_bytes_eq(p.data.view_of(), std.bytes.of_str("x")),
+        _ => assert false,
+    }
+    // The first EOS page is reported once before the chained link is read.
+    match reader.read_stream_packet(9)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => {
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("y"))
+            assert p.first_in_stream()
+        },
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .UnexpectedEof => (),
+        _ => assert false,
+    }
+}
+
+test "eos page marks only its final packet last in stream" {
+    let bytes = test_page(FLAG_BOS | FLAG_EOS, 0, 9, 0, [1, 1], std.bytes.of_str("ab"))
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 2
+    assert !packets[0].last_in_stream()
+    assert packets[1].last_in_stream()
+}
+
+test "sequence numbers wrap after u32 max" {
+    let first = test_page(FLAG_BOS, 0, 9, 0xFFFF_FFFF, [1], std.bytes.of_str("a"))
+    let second = test_page(0, 0, 9, 0, [1], std.bytes.of_str("b"))
+    let bytes = test_concat(first.view_of(), second.view_of())
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 2
+}

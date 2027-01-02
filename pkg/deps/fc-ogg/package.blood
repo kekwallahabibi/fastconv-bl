@@ -1,0 +1,5 @@
+Package {
+    name: "fc.ogg"
+    version: "0.1.0"
+    caps: []
+}
