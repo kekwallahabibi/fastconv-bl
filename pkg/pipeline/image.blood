@@ -207,7 +207,7 @@ pub fn encode_png_into_with_options(
         .Rgba8 => .Rgba,
     }
 
-    // Parallel multi-strip Deflate when outer budget permits multiple workers (batch always passes 1)
+    // Parallel multi-strip Deflate when outer budget permits multiple workers
     // and the complete coexisting bound (worker scratch + strip outputs + PNG assembly) fits.
     if max_workers > 1u32 && expected >= PNG_PARALLEL_STRIP_MIN_BYTES && meta.height >= 4u32 {
         let h64 = meta.height.to_u64()
@@ -797,7 +797,7 @@ pub fn encode_jpeg_into_with_options(
     }
 
     // Parallel `DRI`/`RSTn` MCU-row strip encoding when outer budget permits multiple workers
-    // (batch mode always forces inner `max_workers = 1` per R-MEM-06).
+    // (batch derives its inner count from the outer budget per R-MEM-06).
     let w16 = meta.width.to_u16()
     let h16 = meta.height.to_u16()
     if max_workers > 1u32 && pixel_count >= JPEG_ENC_PARALLEL_MIN_PIXELS {
@@ -896,35 +896,132 @@ pub fn encode_jpeg_into_with_options(
         }
     }
 
-    enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, rem_mem)
     enc = fc.jpeg_enc.JpegEncoder.set_max_output_bytes(enc, max_out)
-    let encoded_vec = fc.jpeg_enc.JpegEncoder.encode(
-        enc,
-        encode_bytes_slice,
-        w16,
-        h16,
-        color,
-    ) catch {
-        err => {
-            if err == .MemoryLimitExceeded || err == .OutputLimitExceeded {
-                fail .BudgetExceeded {
-                    required_bytes: pb.live() + rem_mem,
-                    limit_bytes: pb.limit(),
-                    context: "jpeg encode",
+    // Serial encode straight into retained `out` (no fresh Vec + `Bytes.from_vec`
+    // copy). `encode_into` needs a pre-sized dst slice, so size `out` to a
+    // pb-charged estimate bound (never above `max_out`) and grow-and-retry on
+    // `.OutputTooSmall`; the encode is deterministic, so a retry is bit-identical.
+    // Accounting mirrors the old post-encode `enc_cap` reserve: dst capacity is
+    // pb-charged before the encode and the encoder's internal memory cap is the
+    // remainder after that charge (R-MEM-01: dst and encoder working set coexist
+    // under one cap, never both granted the full remainder). On success `out`
+    // truncates to the written length with capacity retained for the next image.
+    let live_before_dst = pb.live()
+    let seed_bound = encode_bytes_slice.len() / 2u64 + 65536u64
+    // Bound floor mirrors the encoder's own initial owned-cap estimate
+    // (`total_mcus * blocks_per_mcu * 4 + 1024`, capped at 1 MiB); the seed and
+    // every retry growth are clamped to `dst_cap` below, which leaves the exact
+    // strip workspace resident under `max_out`/remaining budget, so an
+    // overestimated dst can never starve the encoder working set in tight
+    // budgets (the old owned Vec grew only to the actual output size).
+    let w64 = meta.width.to_u64()
+    let h64 = meta.height.to_u64()
+    let is_420 = match chroma {
+        .Some(.Yuv420) => true,
+        .Some(.Yuv444) => false,
+        .None => quality < 90u8,
+    }
+    let (mcu_dim, blocks_per_mcu): (u64, u64) = if color == .Luma {
+        (8u64, 1u64)
+    } else if is_420 {
+        (16u64, 6u64)
+    } else {
+        (8u64, 3u64)
+    }
+    let total_mcus = ((w64 + mcu_dim - 1u64) / mcu_dim) * ((h64 + mcu_dim - 1u64) / mcu_dim)
+    let est_blocks = if total_mcus <= 1048576u64 { total_mcus * blocks_per_mcu } else { 4096u64 }
+    let enc_est_raw = est_blocks * 4u64 + 1024u64
+    let enc_est = if enc_est_raw < 1048576u64 { enc_est_raw } else { 1048576u64 }
+    // Encoder strip workspace (mirrors `fc.jpeg_enc.strip_workspace_bytes`:
+    // Luma needs only the standard Huffman tables; RGB/RGBA need `24 * width`
+    // of strip rows at most, plus the same tables). The tables allowance is
+    // 16 KiB: above the 5532-byte minimum, covering the encoder's actual
+    // `fixed_working` (inline tables plus retained symbol capacities).
+    // The dst bound is capped so reserving it always leaves at least this
+    // workspace resident in `enc_mem = pb.remaining()`; flooring or
+    // retry-growing past the cap would starve the encoder and spuriously fail
+    // tight budgets that the old owned-Vec path admitted whenever
+    // ws + actual_output fit.
+    let ws_exact: u64 = if color == .Luma {
+        16384u64
+    } else if is_420 {
+        let cw = (w64 + 1u64) / 2u64
+        let strip_ch = if (h64 + 1u64) / 2u64 < 8u64 { (h64 + 1u64) / 2u64 } else { 8u64 }
+        (w64 + cw) * strip_ch * 2u64 + 16384u64
+    } else {
+        let strip_rows = if h64 < 8u64 { h64 } else { 8u64 }
+        w64 * strip_rows * 3u64 + 16384u64
+    }
+    let dst_cap: u64 = if rem_mem > max_out && rem_mem - max_out > ws_exact {
+        max_out
+    } else if max_out > ws_exact {
+        max_out - ws_exact
+    } else {
+        0u64
+    }
+    let dst_bound = seed_bound
+    if dst_bound > dst_cap {
+        dst_bound = dst_cap
+    }
+    if dst_bound < enc_est && enc_est < dst_cap {
+        dst_bound = enc_est
+    }
+    // `out_charge` tracks the pb amount currently charged for `out`'s capacity
+    // (initially the entry capacity charged at admission). Growth drops the
+    // retained buffer and allocates the exact bound — mirroring the old
+    // release-old-cap / reserve-new-cap accounting — which avoids the
+    // old+new coexistence transient of in-place doubling growth that tight
+    // budgets cannot admit even when the final size fits. When the bound fits
+    // retained capacity nothing is allocated or re-charged (steady-state reuse).
+    let out_charge = out.cap()
+    while (true) {
+        if dst_bound > out.cap() {
+            // Drop the old allocation before releasing/re-reserving so old and
+            // new buffers never coexist uncharged during the allocation.
+            out = std.bytes.Bytes.new()
+            pb.release(out_charge)
+            let _ = pb.reserve(dst_bound, "jpeg encoded vector")?
+            out = std.bytes.Bytes.with_capacity(dst_bound)
+            out_charge = out.cap()
+        }
+        out.resize(dst_bound, 0u8)
+        let enc_mem = pb.remaining()
+        let attempt_enc = fc.jpeg_enc.JpegEncoder.set_max_memory_bytes(enc, enc_mem)
+        let res = try {
+            fc.jpeg_enc.JpegEncoder.encode_into(
+                attempt_enc,
+                encode_bytes_slice,
+                w16,
+                h16,
+                color,
+                mut out.slice_mut(0, dst_bound),
+            )?
+        }
+        match res {
+            .Ok(written) => {
+                out.truncate(written)
+                return
+            },
+            .Err(err) => {
+                if err == .OutputTooSmall && dst_bound < dst_cap {
+                    let doubled = dst_bound + dst_bound
+                    dst_bound = if doubled < dst_cap { doubled } else { dst_cap }
+                    if dst_bound == 0u64 {
+                        dst_bound = dst_cap
+                    }
+                    check_cancelled(cancel)?
+                } else if err == .MemoryLimitExceeded || err == .OutputLimitExceeded || err == .OutputTooSmall {
+                    fail .BudgetExceeded {
+                        required_bytes: live_before_dst + rem_mem,
+                        limit_bytes: pb.limit(),
+                        context: "jpeg encode",
+                    }
+                } else {
+                    fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
                 }
-            }
-            fail jpeg_encode_err(path, fc.jpeg_enc.error_message(err))
-        },
+            },
+        }
     }
-    let old_out_cap = out.cap()
-    let enc_cap = encoded_vec.cap()
-    let _ = pb.reserve(enc_cap, "jpeg encoded vector")?
-    out = std.bytes.Bytes.from_vec(move encoded_vec)
-    let new_out_cap = out.cap()
-    if new_out_cap < enc_cap {
-        pb.release(enc_cap - new_out_cap)
-    }
-    pb.release(old_out_cap)
 }
 
 /// Decode any supported Phase 1 image format (`PNG, JPEG, BMP, QOI, PNM, ICO`) into `out`.
@@ -1343,6 +1440,104 @@ pub fn convert_image_file_inner(
     )?
 }
 
+/// Decode an image directly from a bounded read-only mapping (zero-copy).
+///
+/// Owns `map` and closes it on every exit path. Admission is charged with
+/// `input_aliases_scratch = false` (mapping bytes live outside `scratch`). A
+/// retained `scratch.input` buffer (from a prior bounded-read job) that fits
+/// `other_retain_cap` stays allocated and charged through encode, exactly like
+/// the bounded branch: only the mapped `input_len` is released after decode and
+/// the retained capacity is returned for the caller to release post-encode. A
+/// retained buffer over the cap is dropped before admission. A close failure
+/// after a successful decode fails `.Io`; on admission / cancellation / decode
+/// failure the root-cause error wins (the map is still closed).
+priv fn decode_image_mapped(
+    move map: std.ReadMap,
+    source_format: fastconv.domain.ImageFormat,
+    source_path: str,
+    mut scratch: CodecScratch,
+    mut pb: PeakBudget,
+    workers: u32,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    other_retain_cap: u64,
+) -> (FrameMeta, u64) needs { std.tasks.Tasks } fails { Error } {
+    let retained_cap: u64 = if scratch.input.cap() <= other_retain_cap {
+        scratch.input.cap()
+    } else {
+        scratch.input = std.bytes.Bytes.new()
+        0u64
+    }
+    let input_len = map.view_of().len()
+    let input_charge = match checked_add_u64(scratch.input.cap(), input_len) {
+        .Some(v) => v,
+        .None => {
+            let root: Error = .BudgetExceeded {
+                required_bytes: MAX_SIGNED_LEN,
+                limit_bytes: pb.limit(),
+                context: "image conversion input",
+            }
+            let close_r = try { std.ReadMap.close(move map)? }
+            match close_r {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail root
+        },
+    }
+    let admit_res = try {
+        admit_conversion_scratch(mut pb, scratch, input_len, false, "image conversion")?
+    }
+    match admit_res {
+        .Ok(_) => (),
+        .Err(root) => {
+            let close_r = try { std.ReadMap.close(move map)? }
+            match close_r {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail root
+        },
+    }
+    let pre_dec_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+    match pre_dec_c {
+        .Ok(_) => (),
+        .Err(root) => {
+            let close_r = try { std.ReadMap.close(move map)? }
+            match close_r {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail root
+        },
+    }
+    let dec_res = try {
+        decode_image_into(
+            source_format,
+            source_path,
+            map.view_of(),
+            mut scratch.pixels,
+            mut pb,
+            workers,
+            cancel,
+        )?
+    }
+    let close_res = try { std.ReadMap.close(move map)? }
+    // Release only the mapping charge; `retained_cap` (still live in
+    // `scratch.input`) stays charged until the caller releases it post-encode.
+    pb.release(input_charge - retained_cap)
+    match dec_res {
+        .Ok(meta) => match close_res {
+            .Ok(_) => (meta, retained_cap),
+            .Err(err) => fail map_io_error(source_path, std.sys.io_of(err.code, source_path)),
+        },
+        .Err(root) => match close_res {
+            .Ok(_) => fail root,
+            .Err(_) => fail root,
+        },
+    }
+}
+
 /// Convert an image file atomically while honoring optional JPEG `JpegChroma` override
 /// and observing both an optional external `CancelToken` and batch fail-fast token.
 pub fn convert_image_file_inner_with_chroma(
@@ -1362,6 +1557,52 @@ pub fn convert_image_file_inner_with_chroma(
     staging_tag: u64,
     publish_policy: PublishPolicy,
     durability: fastconv.domain.DurabilityPolicy,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    convert_image_file_inner_with_chroma_impl(
+        source_format,
+        target_format,
+        pnm_subtype,
+        compression,
+        compression_level,
+        chroma,
+        source_path,
+        target_path,
+        budget,
+        cancel,
+        secondary_cancel,
+        progress,
+        mut scratch,
+        staging_tag,
+        publish_policy,
+        durability,
+        true,
+        DEFAULT_SCRATCH_RETAIN_BYTES,
+    )?
+}
+
+/// Implementation of `convert_image_file_inner_with_chroma` with batch threading:
+/// `ensure_parent_dir = false` skips parent creation at staging reserve (the batch
+/// caller already ensured the destination directory), and `other_retain_cap` bounds
+/// `scratch.input` retention after decode.
+priv fn convert_image_file_inner_with_chroma_impl(
+    source_format: fastconv.domain.ImageFormat,
+    target_format: fastconv.domain.ImageFormat,
+    pnm_subtype: fastconv.domain.PnmSubtype,
+    compression: fastconv.domain.ImageCompression,
+    compression_level: fastconv.domain.CompressionLevel,
+    chroma: Option<fastconv.domain.JpegChroma>,
+    source_path: str,
+    target_path: str,
+    budget: fastconv.domain.ResourceBudget,
+    cancel: Option<std.tasks.CancelToken>,
+    secondary_cancel: Option<std.tasks.CancelToken>,
+    progress: Option<view ProgressTracker>,
+    mut scratch: CodecScratch,
+    staging_tag: u64,
+    publish_policy: PublishPolicy,
+    durability: fastconv.domain.DurabilityPolicy,
+    ensure_parent_dir: bool,
+    other_retain_cap: u64,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Validate formats BEFORE creating parent directories or staging files (R-IO-04).
     if !is_supported_image_format(source_format) {
@@ -1412,51 +1653,101 @@ pub fn convert_image_file_inner_with_chroma(
             fail err
         },
     }
-    let read_res = try { read_file_bounded_any(source_path, read_cap, mut scratch.input, cancel, secondary_cancel)? }
-    match read_res {
-        .Ok(_) => (),
-        .Err(err) => {
-            finish_progress_for_error(progress, err)
-            fail err
-        },
-    }
     let pb = PeakBudget.from_budget(budget)
-    let input_len = scratch.input.len()
-    let input_cap = scratch.input.cap()
-    let input_charge = if input_cap > input_len { input_cap } else { input_len }
-    let admit_res = try {
-        admit_conversion_scratch(mut pb, scratch, input_len, true, "image conversion")?
-    }
-    match admit_res {
-        .Ok(_) => (),
+    // Zero-copy mmap decode attempt: bounded by the same `read_cap` admission
+    // pre-checks above. `.None` (missing/non-regular/oversized file, unsupported
+    // layer) falls through to the bounded-read flow, which reproduces the precise
+    // error. The mapping is point-in-time, matching bounded-read stat semantics.
+    let mmap_try = try { map_readonly_bounded(source_path, read_cap, cancel, secondary_cancel)? }
+    let map_opt = match mmap_try {
+        .Ok(m) => m,
         .Err(err) => {
             finish_progress_for_error(progress, err)
             fail err
         },
     }
-    let pre_dec_c = try { check_cancelled_any(cancel, secondary_cancel)? }
-    match pre_dec_c {
-        .Ok(_) => (),
-        .Err(err) => {
-            finish_progress_for_error(progress, err)
-            fail err
+    let retained_cap: u64 = 0
+    let dec_res = match map_opt {
+        .Some(map) => {
+            let r = try {
+                decode_image_mapped(
+                    move map,
+                    source_format,
+                    source_path,
+                    mut scratch,
+                    mut pb,
+                    budget.max_workers(),
+                    cancel,
+                    secondary_cancel,
+                    other_retain_cap,
+                )?
+            }
+            match r {
+                .Ok(pair) => {
+                    let (meta_r, ret_r) = pair
+                    retained_cap = ret_r
+                    std.Result<FrameMeta, Error>.Ok(meta_r)
+                },
+                .Err(e) => std.Result<FrameMeta, Error>.Err(e),
+            }
+        },
+        .None => {
+            let read_res = try { read_file_bounded_any(source_path, read_cap, mut scratch.input, cancel, secondary_cancel)? }
+            match read_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    finish_progress_for_error(progress, err)
+                    fail err
+                },
+            }
+            let input_len = scratch.input.len()
+            let input_cap = scratch.input.cap()
+            let input_charge = if input_cap > input_len { input_cap } else { input_len }
+            let admit_res = try {
+                admit_conversion_scratch(mut pb, scratch, input_len, true, "image conversion")?
+            }
+            match admit_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    finish_progress_for_error(progress, err)
+                    fail err
+                },
+            }
+            let pre_dec_c = try { check_cancelled_any(cancel, secondary_cancel)? }
+            match pre_dec_c {
+                .Ok(_) => (),
+                .Err(err) => {
+                    finish_progress_for_error(progress, err)
+                    fail err
+                },
+            }
+            let r = try {
+                decode_image_into(
+                    source_format,
+                    source_path,
+                    scratch.input.view_of(),
+                    mut scratch.pixels,
+                    mut pb,
+                    budget.max_workers(),
+                    cancel,
+                )?
+            }
+            // Retain the compressed input buffer for reuse when it fits the caller's
+            // other-buffer cap instead of freeing it outright: `clear()` keeps the
+            // allocation for the next conversion. Accounting: `input_charge` is
+            // `max(cap, len)` and `retained_cap` is either the full `cap` (when
+            // retained) or 0, so `input_charge >= retained_cap` always; release the
+            // unretained remainder now and the retained share after encode.
+            retained_cap = if scratch.input.cap() <= other_retain_cap { scratch.input.cap() } else { 0u64 }
+            if retained_cap > 0 {
+                scratch.input.clear()
+            } else {
+                scratch.input = std.bytes.Bytes.new()
+            }
+            pb.release(input_charge - retained_cap)
+            r
         },
     }
-    let dec_res = try {
-        decode_image_into(
-            source_format,
-            source_path,
-            scratch.input.view_of(),
-            mut scratch.pixels,
-            mut pb,
-            budget.max_workers(),
-            cancel,
-        )?
-    }
-    // Release compressed input immediately after decode (before encode) to avoid
-    // keeping 15-24 MiB of compressed bytes live alongside encode buffers.
-    scratch.input = std.bytes.Bytes.new()
-    pb.release(input_charge)
     let meta = match dec_res {
         .Ok(m) => m,
         .Err(err) => {
@@ -1497,6 +1788,9 @@ pub fn convert_image_file_inner_with_chroma(
             fail err
         },
     }
+    // Encode succeeded: release the retained input share (kept charged through
+    // encode on both the bounded and mmap paths) before staging writes.
+    pb.release(retained_cap)
     let pre_stage_c = try { check_cancelled_any(cancel, secondary_cancel)? }
     match pre_stage_c {
         .Ok(_) => (),
@@ -1506,7 +1800,7 @@ pub fn convert_image_file_inner_with_chroma(
         },
     }
     let out_len = scratch.encoded.len()
-    let staging_res = try { StagingTarget.reserve_with_options(target_path, staging_tag, true, publish_policy, durability)? }
+    let staging_res = try { StagingTarget.reserve_with_options(target_path, staging_tag, ensure_parent_dir, publish_policy, durability)? }
     let staging = match staging_res {
         .Ok(s) => s,
         .Err(err) => {

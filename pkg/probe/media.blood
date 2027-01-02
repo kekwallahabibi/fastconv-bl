@@ -2443,23 +2443,51 @@ pub fn prepare_image_batch(
 
     for name in names {
         let src_path = std.path.join(src_dir, name)
-        let st = std.sys.Fs.lstat(src_path) catch {
-            err => fail map_io_error(src_path, err),
+        // Open first and reuse its fstat for kind/hardlink checks, deduping the former
+        // per-entry lstat. open_source rejects directories with NotAFile{kind:.Dir}
+        // before returning a handle, so subdirectories continue on that arm; the stat
+        // match below stays as explicit defense-in-depth for any non-file handle.
+        let input_res = try { open_source(src_path)? }
+        if input_res is .Err(.NotAFile { kind: .Dir, .. }) {
+            let _gone = input_res.ok()
+            let .Some(g) = _gone else { continue }
+            g.close()
+            continue
         }
+        let input = input_res?
+        let st = input.stat()
         match st.kind {
-            .Dir => continue,
-            .Symlink => fail .SymlinkRejected { path: src_path },
-            .Other => fail .NotAFile { path: src_path, kind: .Other },
+            .Dir => {
+                input.close()
+                continue
+            },
+            .Symlink => {
+                input.close()
+                fail .SymlinkRejected { path: src_path }
+            },
+            .Other => {
+                input.close()
+                fail .NotAFile { path: src_path, kind: .Other }
+            },
             .File => {
                 if st.nlink > 1 {
+                    input.close()
                     fail .HardlinkRejected { path: src_path, nlink: st.nlink }
                 }
             },
         }
-        let stem = extract_output_stem(src_dir, name)?
+        let stem_res = try { extract_output_stem(src_dir, name)? }
+        let stem = match stem_res {
+            .Ok(s) => s.clone(),
+            .Err(err) => {
+                input.close()
+                fail err.clone()
+            },
+        }
         let target_name = "$stem.$out_ext"
         let target_path = std.path.join(dst_dir, target_name)
         if target_name.len() > fastconv.domain.MAX_TARGET_FILENAME_BYTES {
+            input.close()
             fail .InvalidPath {
                 path: target_path,
                 reason: "generated target filename exceeds ${fastconv.domain.MAX_TARGET_FILENAME_BYTES}-byte limit",
@@ -2468,15 +2496,43 @@ pub fn prepare_image_batch(
 
         // Charge every retained preflight copy of `src_path`/`target_path` before cloning (`R-MEM-02`).
         let dst_copies: u64 = if dst_dir_exists { 3u64 } else { 1u64 }
-        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
-        charge_batch_path_bytes(mut used_path_bytes, src_path.len())?
+        let ch1_res = try { charge_batch_path_bytes(mut used_path_bytes, src_path.len())? }
+        match ch1_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                input.close()
+                fail err
+            },
+        }
+        let ch2_res = try { charge_batch_path_bytes(mut used_path_bytes, src_path.len())? }
+        match ch2_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                input.close()
+                fail err
+            },
+        }
         for _ in 0u64..dst_copies {
-            charge_batch_path_bytes(mut used_path_bytes, target_path.len())?
+            let chd_res = try { charge_batch_path_bytes(mut used_path_bytes, target_path.len())? }
+            match chd_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    input.close()
+                    fail err
+                },
+            }
         }
 
         let dst_canonical = if dst_dir_exists {
             // Check alias, symlink, hardlink, and directory rules before TargetExists.
-            let dst_vp = validate_output_target(target_path, true)?
+            let dst_vp_res = try { validate_output_target(target_path, true)? }
+            let dst_vp = match dst_vp_res {
+                .Ok(vp) => vp.clone(),
+                .Err(err) => {
+                    input.close()
+                    fail err.clone()
+                },
+            }
             if dst_vp.file_id() is .Some(did) {
                 dst_ids.push(IndexedFileId { id: did, path: target_path.clone() })
             }
@@ -2488,9 +2544,8 @@ pub fn prepare_image_batch(
             std.path.join(dst_canonical_dir, target_name)
         }
 
-        let input = open_source(src_path)?
         let src_canonical = "${input.canonical()}"
-        let src_id_opt = input.stat().file_id()
+        let src_id_opt = st.file_id()
         let img_res = try { probe_image_fd(input)? }
         input.close()
         let img = img_res?

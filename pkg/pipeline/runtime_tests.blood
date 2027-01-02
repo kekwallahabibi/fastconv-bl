@@ -517,13 +517,27 @@ test "PoolTasks real multi-worker batch respects max_workers and produces exact 
     }
 }
 
-test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pixels retain, and input release" {
-    // R-MEM-06: per_worker_budget always forces inner max_workers == 1 even when workers <= 1.
+test "batch inner two-level max_workers, FailFast, ContinueOnError, NoReplace, 32 MiB pixels retain, and input release" {
+    // Two-level budget: memory/streaming divided by OUTER workers only (inner strips
+    // share the outer PeakBudget), inner max_workers is a passthrough clamped to >= 1.
     let big_b = fastconv.domain.ResourceBudget.desktop_default(8u32)?
-    assert per_worker_budget(big_b, 1u32)?.max_workers() == 1u32
-    assert per_worker_budget(big_b, 2u32)?.max_workers() == 1u32
-    assert per_worker_budget(big_b, 4u32)?.max_workers() == 1u32
-    assert per_worker_budget(big_b, 4u32)?.max_memory_bytes() == big_b.max_memory_bytes() / 4u64
+    assert per_worker_budget(big_b, 1u32, 1u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 2u32, 1u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 2u32, 3u32)?.max_workers() == 3u32
+    assert per_worker_budget(big_b, 4u32, 2u32)?.max_workers() == 2u32
+    assert per_worker_budget(big_b, 4u32, 0u32)?.max_workers() == 1u32
+    assert per_worker_budget(big_b, 4u32, 2u32)?.max_memory_bytes() == big_b.max_memory_bytes() / 4u64
+    assert per_worker_budget(big_b, 2u32, 4u32)?.max_memory_bytes() == big_b.max_memory_bytes() / 2u64
+    assert per_worker_budget(big_b, 1u32, 4u32)?.max_memory_bytes() == big_b.max_memory_bytes()
+
+    // Weighted batch retain caps: pixels = min(32 MiB, wb/2), other = min(16 MiB, wb/8).
+    let (px64, ot64) = batch_retain_caps(64 * 1024 * 1024)
+    assert px64 >= 24883200u64
+    assert px64 == 32 * 1024 * 1024
+    assert ot64 == 8 * 1024 * 1024
+    let (px128, ot128) = batch_retain_caps(128 * 1024 * 1024)
+    assert px128 == 32 * 1024 * 1024
+    assert ot128 == 16 * 1024 * 1024
 
     // VM-friendly check of split retain caps + exact 4K RGBA8 constant coverage.
     assert DEFAULT_PIXELS_RETAIN_BYTES == 32 * 1024 * 1024
@@ -553,14 +567,16 @@ test "batch inner max_workers=1, FailFast, ContinueOnError, NoReplace, 32 MiB pi
         let vp_ppm = fastconv.domain.plan_image(.Qoi, .Pnm, false, .None, .Cpu)?
         let budget = rt_budget(64 * 1024 * 1024, 4u32)?
 
-        // scratch.input is released immediately after decode_image_into finishes.
+        // scratch.input holds no decoded bytes after conversion: the bounded path
+        // retains a small buffer cleared for reuse (charged against the retain cap),
+        // while the zero-copy mmap path never writes into scratch.input at all.
         let s_rel = CodecScratch.new()
         let _w = convert_image_file_with_durability(
             .Qoi, .Bmp, .Auto, .Default,
             "/bp/in/ok1.qoi", "/bp/ce_out/rel.bmp",
             budget, .None, .None, mut s_rel, 99u64, .NoReplace, .Standard,
         )?
-        assert s_rel.input.cap() == 0
+        assert s_rel.input.len() == 0
         assert s_rel.pixels.cap() > 0
 
         // FailFast cancels remaining jobs after the first failure and preserves root cause.
