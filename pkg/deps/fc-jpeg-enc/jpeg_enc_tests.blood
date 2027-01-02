@@ -1240,6 +1240,40 @@ test "OwnedBytes realloc coexistence respects mem_room boundary" {
     assert out[cur_cap] == 0xAA
 }
 
+test "OwnedBytes realloc >=1MiB clamp fits mem_room exactly" {
+    let empty_dst: [u8; 0] = []
+    let empty_fb: Vec<u8> = []
+
+    // cur_cap >= 1 MiB: doubling target overshoots mem_room, but the clamped
+    // target (mem_room - cur_cap) still fits the 1-byte growth need.
+    let probe = bw_for_owned(1048576, 4 * 1024 * 1024, 2 * 1024 * 1024 + 4096, 0)
+    let cur_cap = probe.owned.cap()
+    assert cur_cap >= 1048576
+    let payload = Vec.zeroed_u8(cur_cap)
+
+    let bw_ok = bw_for_owned(cur_cap, 4 * 1024 * 1024, 2 * 1024 * 1024 + 4096, 0)
+    bw_write_raw_bytes(mut bw_ok, payload.view_of(), mut empty_dst)
+    bw_write_raw_byte(mut bw_ok, 0xAA, mut empty_dst)
+    let out = bw_finish_owned(move bw_ok)?
+    assert out.len() == cur_cap + 1
+    assert out[cur_cap] == 0xAA
+
+    // Past the clamped capacity the coexistence budget latches the error.
+    let bw_big = bw_for_owned(cur_cap, 4 * 1024 * 1024, 2 * 1024 * 1024 + 4096, 0)
+    bw_write_raw_bytes(mut bw_big, payload.view_of(), mut empty_dst)
+    let grown_room = 1024 * 1024 + 4096
+    let filler = Vec.zeroed_u8(grown_room)
+    bw_write_raw_bytes(mut bw_big, filler.view_of(), mut empty_dst)
+    bw_write_raw_byte(mut bw_big, 0xBB, mut empty_dst)
+    let got_err = false
+    let _ = bw_finish_owned(move bw_big) catch { e => {
+        assert_error_is(e, .MemoryLimitExceeded)
+        got_err = true
+        empty_fb
+    } }
+    assert got_err
+}
+
 // ---------------------------------------------------------------------------
 // 5. Byte-stuffing stress (0xFF 0x00) and deterministic property sweep.
 // ---------------------------------------------------------------------------
@@ -1450,6 +1484,32 @@ test "SIMD quantization reciprocal exactness, worst-case +/-128 block, and zigza
         assert ((4095u64 * r) >> 20) == (4095u64 / q)
     }
 
+    // Production AAN quantization tables (`build_quant_fast_t`): `q_recip_t`
+    // must equal `ceil(2^42 / (fold_prod * q))`, and scaling a reachable
+    // `shifted` magnitude by it (`>> 19`) must land within 1 of the exact
+    // rational `floor(shifted * 2^23 / (fold_prod * q))` (ceil bias only).
+    let quantv: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        quantv[i] = ((i % 255) + 1).to_u8()
+    }
+    let qh_v: [i32; 64] = [0; 64]
+    let qr_v: [i32; 64] = [0; 64]
+    build_quant_fast_t(quantv, mut qh_v, mut qr_v)
+    let two42: u64 = 1u64 << 42
+    for ti in 0..64 {
+        let u = ti / 8
+        let v = ti % 8
+        let q = quantv[v * 8 + u].to_u64()
+        let fold_prod = (AAN_FOLD_Q12[u] * AAN_FOLD_Q12[v]).to_u64()
+        assert qr_v[ti].to_u64() == div_ceil_u64(two42, fold_prod * q)
+        let recip = qr_v[ti].to_u64()
+        for n in [0u64, 1, 17, 255, 1024, 3407] {
+            let exact = (n << 23) / (fold_prod * q)
+            let got = (n * recip) >> 19
+            assert got == exact || got == exact + 1
+        }
+    }
+
     // Worst-case 0/255 alternating checkerboard block: must not trap under @overflow(trap)
     // and must match an independent single-frequency impulse scatter via INV_ZIGZAG.
     let checker: [u8; 64] = [0; 64]
@@ -1592,4 +1652,143 @@ test "strip and prepared paths produce identical Q100 colors for RGB (253,0,0)" 
     // Direct check on prepared plane: Cr for (253, 0, 0) equals libjpeg Q15 value 254.
     let (planes, _) = planes_from_interleaved(rgb.view_of(), 8, 8, .Rgb, MAX_MEMORY_BYTES)?
     assert planes.p2[0] == 254u8
+}
+
+/// Scalar reference quantization of one 8x8 plane block via the i64
+/// `fdct_1d` path. `fdct_1d` input/output carries one `PASS_SCALE` factor:
+/// pass 1 output is `F1 * PASS_SCALE`; pass 2 output is `F2 * PASS_SCALE`
+/// (not squared, since the second-pass rotations are scale-free). The JPEG
+/// coefficient is `lambda_llm[u]*lambda_llm[v]*F2/8/q` with
+/// `lambda_llm^2 = 2` per AC dimension, evaluated in i64 below.
+priv fn ref_quant_block_scalar(plane: [u8; 64], quant: [u8; 64]) -> [i16; 64] {
+    let centered: [i64; 64] = [0; 64]
+    for i in 0..64 {
+        centered[i] = (plane[i].to_i64() - 128) * PASS_SCALE
+    }
+    // Vertical pass over columns.
+    let mid: [i64; 64] = [0; 64]
+    for x in 0..8 {
+        let col_in: [i64; 8] = [centered[x], centered[8 + x], centered[16 + x], centered[24 + x], centered[32 + x], centered[40 + x], centered[48 + x], centered[56 + x]]
+        let col_out = fdct_1d(col_in)
+        for y in 0..8 {
+            mid[y * 8 + x] = col_out[y]
+        }
+    }
+    // Horizontal pass over rows, then quantize (raster order output).
+    let raster: [i16; 64] = [0; 64]
+    for y in 0..8 {
+        let row_in: [i64; 8] = [mid[y * 8], mid[y * 8 + 1], mid[y * 8 + 2], mid[y * 8 + 3], mid[y * 8 + 4], mid[y * 8 + 5], mid[y * 8 + 6], mid[y * 8 + 7]]
+        let row_out = fdct_1d(row_in)
+        for u in 0..8 {
+            let v = y
+            let q = quant[v * 8 + u].to_i64()
+            // coeff = lambda_llm[u]*lambda_llm[v] * row_out[u] / (8 * q * PASS_SCALE)
+            // with sign-symmetric rounding; lambda = sqrt(2) per AC dimension,
+            // evaluated in Q8 fixed point (256, 362, 512).
+            let mult: i64 = (if u == 0 && v == 0 { 4096 } else if u == 0 || v == 0 { 5793 } else { 8192 })
+            let den: i64 = 8 * q * PASS_SCALE * 4096
+            let num = row_out[u] * mult
+            let mag = if num >= 0 { (num + den / 2) / den } else { -((-num + den / 2) / den) }
+            raster[v * 8 + u] = clamp_coeff(mag, v * 8 + u)
+        }
+    }
+    // Scatter raster -> zigzag.
+    let zz: [i16; 64] = [0; 64]
+    for k in 0..64 {
+        zz[k] = raster[ZIGZAG[k]]
+    }
+    zz
+}
+
+test "AAN FDCT parity vs scalar fdct_1d reference (max delta <= 1)" {
+    let state: u64 = 0x9E3779B97F4A7C15
+    for quality in [1u8, 50u8, 80u8, 90u8, 95u8, 100u8] {
+        let quant = scaled_quant_table(QUANT_LUMA_BASE, quality)
+        let qh: [i32; 64] = [0; 64]
+        let qr: [i32; 64] = [0; 64]
+        build_quant_fast_t(quant, mut qh, mut qr)
+        for _trial in 0..24 {
+            let plane: [u8; 64] = [0; 64]
+            for i in 0..64 {
+                state = xorshift64(state)
+                plane[i] = ((state >> 32) & 0xFF).to_u8()
+            }
+            let zz_fast: [i16; 64] = [0; 64]
+            let _ = quantize_block_simd_zz(plane, 8, 8, 0, 0, qh, qr, mut zz_fast)
+            let zz_ref = ref_quant_block_scalar(plane, quant)
+            let worst: i64 = 0
+            for k in 0..64 {
+                let d = zz_fast[k].to_i64() - zz_ref[k].to_i64()
+                let ad = if d < 0 { -d } else { d }
+                if ad > worst {
+                    worst = ad
+                }
+            }
+            assert worst <= 1
+        }
+    }
+    // Solid-extreme blocks: DC must be exact (-1024 edge included).
+    let quant1: [u8; 64] = [1; 64]
+    let qh1: [i32; 64] = [0; 64]
+    let qr1: [i32; 64] = [0; 64]
+    build_quant_fast_t(quant1, mut qh1, mut qr1)
+    let black: [u8; 64] = [0; 64]
+    let zz_black: [i16; 64] = [0; 64]
+    let _ = quantize_block_simd_zz(black, 8, 8, 0, 0, qh1, qr1, mut zz_black)
+    assert zz_black[0] == -1024i16
+    let white: [u8; 64] = [255; 64]
+    let zz_white: [i16; 64] = [0; 64]
+    let _ = quantize_block_simd_zz(white, 8, 8, 0, 0, qh1, qr1, mut zz_white)
+    assert zz_white[0] == 1016i16
+    // Same extremes through the scalar reference must agree exactly on DC.
+    assert ref_quant_block_scalar(black, quant1)[0] == -1024i16
+    assert ref_quant_block_scalar(white, quant1)[0] == 1016i16
+}
+
+test "standard_tables const codes match build_table reference" {
+    let tables = standard_tables()
+    let refs = [
+        build_table(DC_LUMA_BITS, DC_LUMA_SYMBOLS),
+        build_table(DC_CHROMA_BITS, DC_CHROMA_SYMBOLS),
+        build_table(AC_LUMA_BITS, AC_LUMA_SYMBOLS),
+        build_table(AC_CHROMA_BITS, AC_CHROMA_SYMBOLS),
+    ]
+    let gots = [tables.dc0, tables.dc1, tables.ac0, tables.ac1]
+    for ti in 0..4 {
+        for s in 0..256 {
+            assert gots[ti].codes[s] == refs[ti].codes[s]
+            assert gots[ti].lens[s] == refs[ti].lens[s]
+        }
+        assert gots[ti].bits == refs[ti].bits
+        assert gots[ti].symbols.len() == refs[ti].symbols.len()
+        for si in 0..gots[ti].symbols.len() {
+            assert gots[ti].symbols[si] == refs[ti].symbols[si]
+        }
+    }
+}
+
+test "compute_grown_cap stepped policy: doubling below 1MiB, 1MiB steps above" {
+    // Below threshold: doubling.
+    assert compute_grown_cap(512 * 1024, 512 * 1024 + 1, 64 * 1024 * 1024) == 1024 * 1024
+    // At/above threshold: fixed 1 MiB step (2 MiB + 1 byte need -> 3 MiB, not 4 MiB).
+    assert compute_grown_cap(2 * 1024 * 1024, 2 * 1024 * 1024 + 1, 64 * 1024 * 1024) == 3 * 1024 * 1024
+    assert compute_grown_cap(8 * 1024 * 1024, 8 * 1024 * 1024 + 4096, 64 * 1024 * 1024) == 9 * 1024 * 1024
+    // No growth when need already fits; cap at max_allowed.
+    assert compute_grown_cap(1024, 1000, 64 * 1024 * 1024) == 1024
+    assert compute_grown_cap(2 * 1024 * 1024, 2 * 1024 * 1024 + 1, 2 * 1024 * 1024 + 4096) == 2 * 1024 * 1024 + 4096
+}
+
+test "large output over 2MiB encodes with stepped BitWriter growth" {
+    // 1024x1024 incompressible noise forces a > 2 MiB scan at q100.
+    let noise = Vec.with_capacity<u8>(1024 * 1024 * 3)
+    let nstate: u64 = 0x243F6A8885A308D3
+    for _i in 0..3145728u64 {
+        nstate = xorshift64(nstate)
+        noise.push(((nstate >> 32) & 0xFF).to_u8())
+    }
+    let jpg = JpegEncoder.new(100).encode(noise.view_of(), 1024, 1024, .Rgb)?
+    assert jpg.len() > 2 * 1024 * 1024
+    assert jpg[0] == 0xFF && jpg[1] == 0xD8
+    assert jpg[jpg.len() - 2] == 0xFF && jpg[jpg.len() - 1] == 0xD9
+    assert has_marker(jpg.view_of(), 0xDA)
 }

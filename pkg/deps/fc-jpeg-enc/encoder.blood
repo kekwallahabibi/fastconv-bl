@@ -404,15 +404,16 @@ priv fn write_dht_segment(
     table: HuffTable,
     mut dst: [u8],
 ) {
-    let payload = Vec.with_capacity<u8>(17 + table.symbols.len())
-    payload.push((class << 4) | id)
+    let payload: [u8; 273] = [0; 273]
+    let plen = 17 + table.symbols.len()
+    payload[0] = (class << 4) | id
     for i in 0..16 {
-        payload.push(table.bits[i])
+        payload[1 + i] = table.bits[i]
     }
     for i in 0..table.symbols.len() {
-        payload.push(table.symbols[i])
+        payload[17 + i] = table.symbols[i]
     }
-    bw_write_segment(mut bw, 0xC4, payload.view_of(), mut dst)
+    bw_write_segment(mut bw, 0xC4, payload[0..plen], mut dst)
 }
 
 priv fn write_headers(
@@ -468,19 +469,19 @@ priv fn write_headers(
     }
 
     // SOF0 (baseline DCT, 8-bit precision)
-    let sof = Vec.with_capacity<u8>(6 + 3 * layout.comp_count)
-    sof.push(8)
-    sof.push(((layout.height >> 8) & 0xFF).to_u8())
-    sof.push((layout.height & 0xFF).to_u8())
-    sof.push(((layout.width >> 8) & 0xFF).to_u8())
-    sof.push((layout.width & 0xFF).to_u8())
-    sof.push(layout.comp_count.to_u8())
+    let sof: [u8; 18] = [0; 18]
+    sof[0] = 8
+    sof[1] = ((layout.height >> 8) & 0xFF).to_u8()
+    sof[2] = (layout.height & 0xFF).to_u8()
+    sof[3] = ((layout.width >> 8) & 0xFF).to_u8()
+    sof[4] = (layout.width & 0xFF).to_u8()
+    sof[5] = layout.comp_count.to_u8()
     for i in 0..layout.comp_count {
-        sof.push(layout.comp_id[i])
-        sof.push((layout.comp_h[i] << 4) | layout.comp_v[i])
-        sof.push(layout.comp_q[i].to_u8())
+        sof[6 + 3 * i] = layout.comp_id[i]
+        sof[7 + 3 * i] = (layout.comp_h[i] << 4) | layout.comp_v[i]
+        sof[8 + 3 * i] = layout.comp_q[i].to_u8()
     }
-    bw_write_segment(mut bw, 0xC0, sof.view_of(), mut dst)
+    bw_write_segment(mut bw, 0xC0, sof[0..(6 + 3 * layout.comp_count)], mut dst)
 
     // DHT
     write_dht_segment(mut bw, 0, 0, tables.dc0, mut dst)
@@ -500,16 +501,16 @@ priv fn write_headers(
     }
 
     // SOS
-    let sos = Vec.with_capacity<u8>(4 + 2 * layout.comp_count)
-    sos.push(layout.comp_count.to_u8())
+    let sos: [u8; 12] = [0; 12]
+    sos[0] = layout.comp_count.to_u8()
     for i in 0..layout.comp_count {
-        sos.push(layout.comp_id[i])
-        sos.push(((layout.comp_dc[i] << 4) | layout.comp_ac[i]).to_u8())
+        sos[1 + 2 * i] = layout.comp_id[i]
+        sos[2 + 2 * i] = ((layout.comp_dc[i] << 4) | layout.comp_ac[i]).to_u8()
     }
-    sos.push(0)
-    sos.push(63)
-    sos.push(0)
-    bw_write_segment(mut bw, 0xDA, sos.view_of(), mut dst)
+    sos[1 + 2 * layout.comp_count] = 0
+    sos[2 + 2 * layout.comp_count] = 63
+    sos[3 + 2 * layout.comp_count] = 0
+    bw_write_segment(mut bw, 0xDA, sos[0..(4 + 2 * layout.comp_count)], mut dst)
 }
 
 priv fn restart_due(mcu_idx: u64, total_mcus: u64, restart: u16) -> bool {
@@ -949,6 +950,11 @@ priv fn encode_mcu_row_range(
     if is_420 {
         let cw = div_ceil_u64(w, 2)
         let strip_ch_max = min_u64(8, div_ceil_u64(h, 2))
+        // `zeroed_u8` kept deliberately: std has no uninitialized-length `Vec`
+        // API (`resize_u8` explicitly fills new regions), and the strip tails
+        // beyond `strip_h`/`strip_ch` are only ever read via edge replication
+        // inside `quantize_block_simd_zz`, so the saved memset would be small
+        // and is not safely obtainable today.
         let y_strip = Vec.zeroed_u8(w * strip_ch_max * 2)
         let cb_strip = Vec.zeroed_u8(cw * strip_ch_max)
         let cr_strip = Vec.zeroed_u8(cw * strip_ch_max)

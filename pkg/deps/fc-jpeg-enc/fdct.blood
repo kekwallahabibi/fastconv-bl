@@ -1,9 +1,11 @@
 namespace fc.jpeg_enc
 
-// Integer Loeffler-style 1D/2D forward DCT and fixed-point quantization.
+// Integer AAN-scaled 1D/2D forward DCT and fixed-point quantization.
 //
 // Zero floating point and zero heap allocations anywhere in this module; all
 // arithmetic runs under Blood's default `@overflow(trap)` with wide margin.
+// SIMD add/sub use pure stdlib `wrapping_add`/`wrapping_sub` (no wrapping
+// overflow annotations anywhere in this package).
 
 priv const FIX_SHIFT: i64 = 14
 priv const FIX_ROUND: i64 = 8192
@@ -139,45 +141,78 @@ priv fn quantize_block_with_recip(
 }
 
 // ---------------------------------------------------------------------------
-// SIMD `std.simd.i32x8` Loeffler/LLM FDCT (`libjpeg` `jfdctint.c` constants:
-// `CONST_BITS = 13`, `PASS1_BITS = 2`) with fused transposed quantization and
-// direct unrolled write into zigzag order + `last_nz` tracking.
+// SIMD `std.simd.i32x8` AAN-scaled FDCT (Arai-Agui-Nakajima scaled DCT,
+// `CONST_BITS = 13`, pass-1 scale `2^2`) with fused transposed quantization
+// and direct unrolled write into zigzag order + `last_nz` tracking.
 //
-// Overflow proof (`@overflow(trap)` default, zero `unsafe`, zero `@overflow(wrap)`):
-// - Input samples `p - 128` lie strictly in `-128..=127`.
-// - Pass 1 max intermediate magnitude is `<= 35,282,432 << i32.MAX (2,147,483,647)`,
-//   and pass 1 output magnitude is strictly `<= 4080 < 4096`.
-// - Pass 2 max intermediate magnitude for `|p1| <= 4096` is `<= 1,129,111,552 < i32.MAX`,
-//   and pass 2 output magnitude (scaled by `2^5 = 32`) is strictly `<= 32,768`.
-// - Quantize: `shifted = (|v| + 16*q) >> 5` is in `0..=1151`, and `q_recip = ceil(2^20 / q)`
-//   for `q in 1..=255` is in `4113..=1,048,576`, so `shifted * q_recip <= 1,206,910,976 < i32.MAX`,
-//   and `(shifted * q_recip) >> 20 == shifted / q` bit-exactly for all `shifted in 0..=4095`.
+// 1-D scaled pass (7 multiplies, vs 13 for the previous LLM/Chen-Hao core):
+// odd frequencies come from two cross-plane reflections in the
+// `(d0+d3, d0-d3)` / `(d1+d2, d1-d2)` basis (angles `3pi/16` and `-7pi/16`),
+// whose outputs combine as `F1 ~ r0+r3`, `F3 ~ r0+r1+r2-r3`,
+// `F5 ~ r0-r1-r2-r3`, `F7 ~ r1-r2` (note the `r2` sign flip); even frequencies `F2`/`F6` share the
+// single product `(a+b) * 0.707106781` plus one scaled term. Output `k` is
+// `lambda_aan[k] * F_k * 2^even_lshift` with
+// `lambda_aan = [1, 1.272757, 1.847759, 1.799952, 1.414214, 1.799952, 1.847759, 1.272757]`.
+// The previous LLM core output `lambda_llm[k] * F_k` with
+// `lambda_llm = [1, sqrt(2), sqrt(2), sqrt(2), sqrt(2), sqrt(2), sqrt(2), sqrt(2)]`
+// (i.e. the standard JPEG `(1/4) C(u) C(v)` convention after the uniform
+// `>>5` quantizer shift). The ratio `fold[k] = lambda_aan[k] / lambda_llm[k]`
+// (`[1, 0.899976, 1.306563, 1.272757, 1, 1.272757, 1.306563, 0.899976]`) is
+// folded into `q_half_t`/`q_recip_t` below, so quantized coefficients match
+// the previous encoder (and the scalar `fdct_1d` reference, modulo the
+// `lambda_llm` convention) to within +/-1.
+//
+// Overflow proof (`@overflow(trap)` default for checked `*`; add/sub are
+// stdlib wrapping ops whose results are proven in-range below):
+// - Pass 1 (inputs in `-128..=127`): `s`/`dd` in `+-256`, `p`/`a`/`b` in
+//   `+-512`; every multiply-sum is `<= 16,062,208` in magnitude, and every
+//   pass-1 output is `<= 8636` in magnitude (all `<< i32.MAX`).
+// - Pass 2 (inputs `<= 8636`): `s`/`dd` in `+-17,272`, `p`/`a`/`b` in
+//   `+-34,544`; the largest multiply-sum is `o6` at
+//   `<= 34,544*2*5793 + 34,544*19,777 + 4096 = 1,083,407,568 < i32.MAX`.
+//   (Checked `*` by splat constant is kept: stdlib has no `wrapping_mul`
+//   for `i32x8`, and the bounds above leave >= 2x margin.)
+// - Quantize: `|raw| <= 4 * 8192 * lambda_aan[u] * lambda_aan[v] + rounding`
+//   and `shifted = (|raw| + q_half) >> 4`, so
+//   `shifted * q_recip <= lambda_llm[u] * lambda_llm[v] * 2^29 / q + 2^18 + slack
+//   <= 2 * 536,870,912 + 262,144 + slack < 1.08e9 < i32.MAX` for `q >= 1`
+//   (using `lambda_aan/lambda_llm = fold` per dimension).
+// - Shifts by splat constants keep plain `<<`/`>>` (no trap branches in the
+//   generated shift sequences for these proven ranges).
 // ---------------------------------------------------------------------------
 
-priv const LLM_F_0_2986: i32 = 2446
-priv const LLM_F_0_5412: i32 = 4433
-priv const LLM_F_0_7654: i32 = 6270
-priv const LLM_F_NEG_0_8999: i32 = -7373
-priv const LLM_F_1_1759: i32 = 9633
-priv const LLM_F_1_5013: i32 = 12299
-priv const LLM_F_NEG_1_8478: i32 = -15137
-priv const LLM_F_NEG_1_9616: i32 = -16069
-priv const LLM_F_2_0531: i32 = 16819
-priv const LLM_F_NEG_2_5629: i32 = -20995
-priv const LLM_F_3_0727: i32 = 25172
-priv const LLM_F_NEG_0_3902: i32 = -3196
+/// `0.707106781 * 2^13` (shared even/`GB` product constant).
+priv const AAN_F_0_7071: i32 = 5793
+/// `-2.414213562 * 2^13` (even `o6` term).
+priv const AAN_F_NEG_2_4142: i32 = -19777
+/// `0.248302881 * 2^13` (odd pair-A shared product).
+priv const AAN_F_0_2483: i32 = 2034
+/// `-1.496605763 * 2^13` (odd pair-A `r1` term).
+priv const AAN_F_NEG_1_4966: i32 = -12260
+/// `0.351153302 * 2^13` (odd pair-B `r3` term).
+priv const AAN_F_0_3512: i32 = 2877
+/// `-1.765366865 * 2^13` (odd pair-B `r2` term).
+priv const AAN_F_NEG_1_7654: i32 = -14462
 
-/// Populate transposed quantization tables indexed by `[u * 8 + v]`:
-/// `q_half_t[u*8+v] = 16 * quant[v*8+u]`, `q_recip_t[u*8+v] = ceil(2^20 / quant[v*8+u])`.
+/// Per-frequency AAN fold factors `lambda_aan[k] / lambda_llm[k]` scaled by
+/// `2^12`: `[1, 0.899976, 1.306563, 1.272757, 1, 1.272757, 1.306563, 0.899976]`.
+priv const AAN_FOLD_Q12: [i64; 8] = [4096, 3686, 5352, 5213, 4096, 5213, 5352, 3686]
+
+/// Populate transposed quantization tables indexed by `[u * 8 + v]` with the
+/// AAN fold factored in: `q_half_t[u*8+v] = round(16 * fold[u] * fold[v] * q)`
+/// and `q_recip_t[u*8+v] = ceil(2^18 / (fold[u] * fold[v] * q))`, where
+/// `q = quant[v*8+u]`. Quantization is then
+/// `mag = (((|raw| + q_half) >> 4) * q_recip) >> 19` (see overflow proof).
 priv fn build_quant_fast_t(quant: [u8; 64], mut q_half_t: [i32; 64], mut q_recip_t: [i32; 64]) {
-    let two20: u64 = 1u64 << 20
+    let two42: u64 = 1u64 << 42
     for v in 0..8 {
         for u in 0..8 {
             let raw_q = quant[v * 8 + u].to_u64()
             let q = if raw_q == 0 { 1u64 } else { raw_q }
             let ti = u * 8 + v
-            q_half_t[ti] = (q * 16u64).to_i32()
-            q_recip_t[ti] = div_ceil_u64(two20, q).to_i32()
+            let fold_prod = (AAN_FOLD_Q12[u] * AAN_FOLD_Q12[v]).to_u64()
+            q_half_t[ti] = ((16u64 * q * fold_prod + (1u64 << 23)) >> 24).to_i32()
+            q_recip_t[ti] = div_ceil_u64(two42, fold_prod * q).to_i32()
         }
     }
 }
@@ -238,7 +273,7 @@ priv fn transpose_8x8_i32x8(
 }
 
 @inline
-priv fn llm_fwd_pass(
+priv fn aan_fwd_pass(
     d0: simd<i32, 8>,
     d1: simd<i32, 8>,
     d2: simd<i32, 8>,
@@ -261,47 +296,44 @@ priv fn llm_fwd_pass(
     simd<i32, 8>,
 ) {
     let sh_l = std.simd.i32x8.splat(even_lshift)
+    let sh_13 = std.simd.i32x8.splat(13i32)
     let rnd_v = std.simd.i32x8.splat(round)
     let sh_v = std.simd.i32x8.splat(shift)
 
-    let t0 = d0 + d7
-    let t7 = d0 - d7
-    let t1 = d1 + d6
-    let t6 = d1 - d6
-    let t2 = d2 + d5
-    let t5 = d2 - d5
-    let t3 = d3 + d4
-    let t4 = d3 - d4
+    // Symmetric sums `s` (even part) and differences `dd` (odd part).
+    let s0 = std.simd.i32x8.wrapping_add(d0, d7)
+    let s1 = std.simd.i32x8.wrapping_add(d1, d6)
+    let s2 = std.simd.i32x8.wrapping_add(d2, d5)
+    let s3 = std.simd.i32x8.wrapping_add(d3, d4)
+    let dd0 = std.simd.i32x8.wrapping_sub(d0, d7)
+    let dd1 = std.simd.i32x8.wrapping_sub(d1, d6)
+    let dd2 = std.simd.i32x8.wrapping_sub(d2, d5)
+    let dd3 = std.simd.i32x8.wrapping_sub(d3, d4)
 
-    let t10 = t0 + t3
-    let t13 = t0 - t3
-    let t11 = t1 + t2
-    let t12 = t1 - t2
+    // Even part: `p0`/`p1` butterflies plus shared-product `o2`/`o6`.
+    let p0 = std.simd.i32x8.wrapping_add(s0, s3)
+    let p1 = std.simd.i32x8.wrapping_add(s1, s2)
+    let a = std.simd.i32x8.wrapping_sub(s0, s3)
+    let b = std.simd.i32x8.wrapping_sub(s1, s2)
+    let o0 = std.simd.i32x8.wrapping_add(p0, p1) << sh_l
+    let o4 = std.simd.i32x8.wrapping_sub(p0, p1) << sh_l
+    let ze = std.simd.i32x8.wrapping_add(a, b) * std.simd.i32x8.splat(AAN_F_0_7071)
+    let o2 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ze, a << sh_13), rnd_v) >> sh_v
+    let o6 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ze, b * std.simd.i32x8.splat(AAN_F_NEG_2_4142)), rnd_v) >> sh_v
 
-    let o0 = (t10 + t11) << sh_l
-    let o4 = (t10 - t11) << sh_l
-    let ez1 = (t12 + t13) * std.simd.i32x8.splat(LLM_F_0_5412)
-    let o2 = (ez1 + t13 * std.simd.i32x8.splat(LLM_F_0_7654) + rnd_v) >> sh_v
-    let o6 = (ez1 + t12 * std.simd.i32x8.splat(LLM_F_NEG_1_8478) + rnd_v) >> sh_v
+    // Odd part: cross-plane reflections `r0`/`r1` (pair A) and `r2`/`r3`
+    // (pair B, with `r2` sign-flipped into the output butterflies below).
+    let za = std.simd.i32x8.wrapping_add(dd0, dd3) * std.simd.i32x8.splat(AAN_F_0_2483)
+    let r0 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(za, dd0 << sh_13), rnd_v) >> sh_v
+    let r1 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(za, dd3 * std.simd.i32x8.splat(AAN_F_NEG_1_4966)), rnd_v) >> sh_v
+    let zb = std.simd.i32x8.wrapping_add(dd1, dd2) * std.simd.i32x8.splat(AAN_F_0_7071)
+    let r3 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(zb, dd1 * std.simd.i32x8.splat(AAN_F_0_3512)), rnd_v) >> sh_v
+    let r2 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(zb, dd2 * std.simd.i32x8.splat(AAN_F_NEG_1_7654)), rnd_v) >> sh_v
 
-    let z1 = t4 + t7
-    let z2 = t5 + t6
-    let z3 = t4 + t6
-    let z4 = t5 + t7
-    let z5 = (z3 + z4) * std.simd.i32x8.splat(LLM_F_1_1759)
-    t4 = t4 * std.simd.i32x8.splat(LLM_F_0_2986)
-    t5 = t5 * std.simd.i32x8.splat(LLM_F_2_0531)
-    t6 = t6 * std.simd.i32x8.splat(LLM_F_3_0727)
-    t7 = t7 * std.simd.i32x8.splat(LLM_F_1_5013)
-    z1 = z1 * std.simd.i32x8.splat(LLM_F_NEG_0_8999)
-    z2 = z2 * std.simd.i32x8.splat(LLM_F_NEG_2_5629)
-    z3 = z3 * std.simd.i32x8.splat(LLM_F_NEG_1_9616) + z5
-    z4 = z4 * std.simd.i32x8.splat(LLM_F_NEG_0_3902) + z5
-
-    let o7 = (t4 + z1 + z3 + rnd_v) >> sh_v
-    let o5 = (t5 + z2 + z4 + rnd_v) >> sh_v
-    let o3 = (t6 + z2 + z3 + rnd_v) >> sh_v
-    let o1 = (t7 + z1 + z4 + rnd_v) >> sh_v
+    let o1 = std.simd.i32x8.wrapping_add(r0, r3)
+    let o7 = std.simd.i32x8.wrapping_sub(r1, r2)
+    let o3 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(r0, r1), std.simd.i32x8.wrapping_sub(r2, r3))
+    let o5 = std.simd.i32x8.wrapping_sub(std.simd.i32x8.wrapping_sub(r0, r1), std.simd.i32x8.wrapping_add(r2, r3))
     (o0, o1, o2, o3, o4, o5, o6, o7)
 }
 
@@ -314,16 +346,16 @@ priv fn quant_vec_i32x8(
 ) -> (simd<i32, 8>, simd<i32, 8>) {
     let qh = std.simd.i32x8.load_slice(q_half_t[0..64], off)
     let qr = std.simd.i32x8.load_slice(q_recip_t[0..64], off)
-    let neg_v = std.simd.i32x8.splat(0i32) - v
+    let neg_v = std.simd.i32x8.wrapping_sub(std.simd.i32x8.splat(0i32), v)
     let abs_v = std.simd.i32x8.max(v, neg_v)
-    let shifted = (abs_v + qh) >> std.simd.i32x8.splat(5i32)
-    let mag = std.simd.i32x8.min((shifted * qr) >> std.simd.i32x8.splat(20i32), std.simd.i32x8.splat(1023i32))
+    let shifted = std.simd.i32x8.wrapping_add(abs_v, qh) >> std.simd.i32x8.splat(4i32)
+    let mag = std.simd.i32x8.min((shifted * qr) >> std.simd.i32x8.splat(19i32), std.simd.i32x8.splat(1023i32))
     let is_neg = v < std.simd.i32x8.splat(0i32)
-    let signed_mag = std.simd.i32x8.select(is_neg, std.simd.i32x8.splat(0i32) - mag, mag)
+    let signed_mag = std.simd.i32x8.select(is_neg, std.simd.i32x8.wrapping_sub(std.simd.i32x8.splat(0i32), mag), mag)
     (signed_mag, mag)
 }
 
-/// Forward-DCT (SIMD `i32x8` LLM), quantize, and scatter directly into zigzag
+/// Forward-DCT (SIMD `i32x8` AAN-scaled), quantize, and scatter into zigzag
 /// order `zz[0..64]`, returning `last_nz` (`0` for DC-only blocks, `1..=63` otherwise).
 /// Zero heap allocations and zero intermediate `[i64; 64]`/`[i16; 64]` copies.
 priv fn quantize_block_simd_zz(
@@ -389,10 +421,10 @@ priv fn quantize_block_simd_zz(
     }
 
     // Pass 1: vertical column DCT across all 8 columns simultaneously.
-    let (p0, p1, p2, p3, p4, p5, p6, p7) = llm_fwd_pass(r0, r1, r2, r3, r4, r5, r6, r7, 2i32, 1024i32, 11i32)
+    let (p0, p1, p2, p3, p4, p5, p6, p7) = aan_fwd_pass(r0, r1, r2, r3, r4, r5, r6, r7, 2i32, 1024i32, 11i32)
     let (c0, c1, c2, c3, c4, c5, c6, c7) = transpose_8x8_i32x8(p0, p1, p2, p3, p4, p5, p6, p7)
     // Pass 2: horizontal row DCT across all 8 rows simultaneously; `q_u` lane `v` = coeff `(v, u)`.
-    let (q0, q1, q2, q3, q4, q5, q6, q7) = llm_fwd_pass(c0, c1, c2, c3, c4, c5, c6, c7, 0i32, 4096i32, 13i32)
+    let (q0, q1, q2, q3, q4, q5, q6, q7) = aan_fwd_pass(c0, c1, c2, c3, c4, c5, c6, c7, 0i32, 4096i32, 13i32)
 
     let (v0, m0) = quant_vec_i32x8(q0, q_half_t, q_recip_t, 0)
     let ac_sum_vec = m0
@@ -412,12 +444,21 @@ priv fn quantize_block_simd_zz(
     let (v7, m7) = quant_vec_i32x8(q7, q_half_t, q_recip_t, 56)
     ac_sum_vec = std.simd.i32x8.wrapping_add(ac_sum_vec, m7)
 
-    // DC allows `-1024..=1023` (matching baseline 11-bit category range).
-    let dc_raw = std.simd.i32x8.lane(q0, 0)
-    let dc_abs = if dc_raw < 0 { -dc_raw } else { dc_raw }
-    let dc_mag = (((dc_abs + q_half_t[0]) >> 5) * q_recip_t[0]) >> 20
-    let dc_signed = if dc_raw < 0 { -dc_mag } else { dc_mag }
-    zz[0] = clamp_coeff(dc_signed.to_i64(), 0)
+    // DC comes from quantized lane 0 of `v0` (`-1023..=1023` after the shared
+    // magnitude clamp); the `-1024` edge (all-zero block at `q_dc == 1`) is
+    // recovered exactly by recomputing the unclamped lane-0 magnitude only
+    // in that rare clamped-negative case.
+    let dc_lane = std.simd.i32x8.lane(v0, 0)
+    zz[0] = clamp_coeff(dc_lane.to_i64(), 0)
+    if dc_lane == -1023i32 {
+        let dc_raw = std.simd.i32x8.lane(q0, 0)
+        if dc_raw < 0i32 {
+            let dc_mag_full = (((-dc_raw + q_half_t[0]) >> 4) * q_recip_t[0]) >> 19
+            if dc_mag_full >= 1024i32 {
+                zz[0] = (-1024i32).to_i16()
+            }
+        }
+    }
 
     // Fast DC-only check: sum of all 63 AC magnitudes is 0 iff all AC coeffs are 0.
     let total_mag = std.simd.i32x8.reduce_add(ac_sum_vec) - dc_m0
@@ -527,6 +568,7 @@ priv fn quantize_block(
 }
 
 /// JPEG magnitude category (bit width of `|value|`; `0` for `value == 0`).
+@inline
 priv fn category(value: i32) -> u8 {
     let magnitude = value.unsigned_abs()
     if magnitude == 0 {
@@ -536,6 +578,7 @@ priv fn category(value: i32) -> u8 {
 }
 
 /// Amplitude bit pattern for a signed JPEG coefficient difference of length `size`.
+@inline
 priv fn value_bits(value: i32, size: u8) -> u32 {
     if value >= 0 {
         value.to_u32()
