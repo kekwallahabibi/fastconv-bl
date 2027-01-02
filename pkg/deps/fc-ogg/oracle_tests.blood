@@ -159,22 +159,22 @@ priv fn test_external_fixture() -> Vec<u8> {
 
 test "parses the external reference vorbis ogg fixture" {
     let bytes = test_external_fixture()
-    let packets = test_read_ok(bytes.view_of())
+    let packets = expect_read_ok(bytes.view_of())
     assert packets.len() == 11
     // Identification header packet: \x01vorbis followed by the version block.
     assert packets[0].data.len() == 30
     assert packets[0].data[0] == 0x01
-    test_bytes_eq(packets[0].data.view_of()[1..7], std.bytes.of_str("vorbis"))
+    assert_bytes_eq(packets[0].data.view_of()[1..7], std.bytes.of_str("vorbis"))
     assert packets[0].first_in_stream()
     assert packets[0].stream_serial() == 0x01A2_3EEB
     // Comment header carries the Lavc encoder vendor string.
     let comment = packets[1].data.view_of()
     assert comment.len() > 7
-    test_bytes_eq(comment[0..7], std.bytes.of_str("\x03vorbis"))
+    assert_bytes_eq(comment[0..7], std.bytes.of_str("\x03vorbis"))
     // Setup header spans pages; the audio packets follow it.
     let setup = packets[2].data.view_of()
     assert setup.len() > 7
-    test_bytes_eq(setup[0..7], std.bytes.of_str("\x05vorbis"))
+    assert_bytes_eq(setup[0..7], std.bytes.of_str("\x05vorbis"))
     assert setup.len() == 2476
     assert packets[3].data[0] == 0x7A
     assert packets[10].data.len() == 87
@@ -184,5 +184,5 @@ test "parses the external reference vorbis ogg fixture" {
 test "external fixture rejects a flipped body byte" {
     let bytes = test_external_fixture()
     bytes[100] = bytes[100] ^ 0xFF
-    assert test_read_err(bytes.view_of()) == .CrcMismatch
+    assert expect_read_err(bytes.view_of()) == .CrcMismatch
 }

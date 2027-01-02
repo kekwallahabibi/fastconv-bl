@@ -38,7 +38,7 @@ priv fn test_concat(base: [u8], more: [u8]) -> Vec<u8> {
 }
 
 /// Byte-for-byte equality with a first-mismatch diagnostic position.
-priv fn test_bytes_eq(actual: [u8], expected: [u8]) {
+priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
     assert actual.len() == expected.len()
     let i: u64 = 0
     while (i < actual.len()) {
@@ -53,7 +53,7 @@ priv fn test_filled(n: u64, byte: u8) -> Vec<u8> {
 }
 
 /// Reads all packets, where the terminal result must be `None`.
-priv fn test_read_ok(bytes: [u8]) -> Vec<Packet> {
+priv fn expect_read_ok(bytes: [u8]) -> Vec<Packet> {
     let packets = read_all_packets(bytes) catch {
         err => {
             assert false
@@ -64,7 +64,7 @@ priv fn test_read_ok(bytes: [u8]) -> Vec<Packet> {
 }
 
 /// Drains a reader expecting a terminal `Error`; returns it.
-priv fn test_read_err(bytes: [u8]) -> Error {
+priv fn expect_read_err(bytes: [u8]) -> Error {
     let reader = PacketReader.new(bytes)
     loop {
         let next = reader.read_packet() catch {

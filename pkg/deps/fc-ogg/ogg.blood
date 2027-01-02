@@ -12,6 +12,19 @@ pub const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024
 /// other streams' packets, so the queue is charged before it grows.
 pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024
 
+/// Upper bound on queued packet entries (including empty packets and EOS
+/// markers), so zero-length packets cannot bypass `MAX_QUEUED_BYTES` and
+/// grow queue metadata without limit. Also bounds `read_all_packets`.
+pub const MAX_QUEUED_PACKETS: u64 = 65536
+
+/// Upper bound on framed bytes retained by a `PacketWriter` that is never
+/// drained. Callers streaming longer outputs drain with `drain_output`.
+pub const MAX_WRITER_OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+
+/// Upper bound on distinct serials ever registered by one `PacketWriter`
+/// (ended serials stay registered so writes to them keep failing).
+pub const MAX_WRITER_STREAMS: u64 = 1024
+
 /// Fixed header bytes before the lacing table: capture pattern `OggS`, version,
 /// header-type flags, granule position, stream serial, page sequence, CRC and
 /// segment count (RFC 3533).
@@ -69,6 +82,9 @@ pub enum Error {
     /// Completed packets retained by the reader would grow past
     /// `MAX_QUEUED_BYTES`.
     QueueTooLarge,
+    /// Framed output retained by a writer would grow past
+    /// `MAX_WRITER_OUTPUT_BYTES`.
+    OutputTooLarge,
     /// A packet was written to a stream already closed by an EOS page.
     StreamEnded,
     /// A packet for a different serial started while the open page ends in the
@@ -90,6 +106,7 @@ impl std.Show for Error {
             .TooManyStreams => "too many concurrent Ogg logical streams",
             .PacketTooLarge => "Ogg packet exceeds MAX_PACKET_BYTES",
             .QueueTooLarge => "Ogg queued packets exceed MAX_QUEUED_BYTES",
+            .OutputTooLarge => "Ogg writer output exceeds MAX_WRITER_OUTPUT_BYTES",
             .StreamEnded => "cannot write to an ended Ogg stream",
             .InterleavedMidPacket => "cannot interleave Ogg streams in the middle of a packet",
         }
@@ -117,6 +134,8 @@ pub struct Packet {
     priv last_in_stream: bool
     priv absgp_page: u64
     priv stream_serial: u32
+    /// Internal: slot already extracted from the reader queue (tombstone).
+    priv consumed: bool
 }
 
 /// Empty packet used as the placeholder when moving packets out of the queue.
@@ -128,6 +147,7 @@ priv fn packet_placeholder() -> Packet {
         last_in_stream: false,
         absgp_page: 0,
         stream_serial: 0,
+        consumed: true,
     }
 }
 

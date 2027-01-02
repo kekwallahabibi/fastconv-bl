@@ -15,11 +15,14 @@ priv struct WriterStream {
 /// The writer owns the current page: its lacing table, body and the granule of
 /// the last packet completed on it. Pages are flushed when full, when the
 /// caller requests it, or before a packet of a different stream serial.
-/// Callers finish a stream with `PacketWriteEndInfo.EndStream` and take the
-/// framed bytes out with `into_bytes`.
+/// Stream records are indexed by serial in a hash map (no per-packet linear
+/// scans); ended serials stay registered so later writes to them fail.
+/// Callers take framed bytes out incrementally with `drain_output` (retained
+/// output is capped at `MAX_WRITER_OUTPUT_BYTES`) or finally with
+/// `into_bytes`, and finish a stream with `PacketWriteEndInfo.EndStream`.
 pub struct PacketWriter {
     priv out: std.bytes.Bytes
-    priv streams: Vec<WriterStream>
+    priv streams: std.Map<u32, WriterStream>
     /// Serial of the page being accumulated.
     priv serial: u32
     priv segments: Vec<u8>
@@ -34,7 +37,7 @@ pub struct PacketWriter {
 pub fn PacketWriter.new() -> PacketWriter {
     PacketWriter {
         out: std.bytes.Bytes.new(),
-        streams: [],
+        streams: Map.new(),
         serial: 0,
         segments: [],
         body: std.bytes.Bytes.new(),
@@ -43,22 +46,10 @@ pub fn PacketWriter.new() -> PacketWriter {
     }
 }
 
-/// Index of `serial` in the stream table, or `None` if never written to.
-priv fn writer_stream_index(w: PacketWriter, serial: u32) -> Option<u64> {
-    let i: u64 = 0
-    while (i < w.streams.len()) {
-        if w.streams[i].serial == serial {
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
-}
-
 /// Stream entry for `serial`, creating it with sequence 0 when absent.
 priv fn writer_stream_entry(w: PacketWriter, serial: u32) -> WriterStream {
-    match writer_stream_index(w, serial) {
-        .Some(index) => w.streams[index],
+    match w.streams.lookup(serial) {
+        .Some(entry) => entry,
         .None => WriterStream {
             serial: serial,
             next_sequence: 0,
@@ -88,13 +79,27 @@ pub fn PacketWriter.write_packet(
     if data.len() > MAX_PACKET_BYTES {
         fail .PacketTooLarge
     }
-    match writer_stream_index(w, stream_serial) {
-        .Some(index) => {
-            if w.streams[index].eos_written {
+    // Retained-output budget, charged before lacing: bytes already framed,
+    // bytes in the open page, this packet, and a per-page overhead allowance
+    // (27-byte headers plus lacing bytes). `drain_output` releases the budget.
+    let overhead = 27 + data.len() / 255 + 1
+    let projected = std.u64.checked_add(w.out.len() + w.body.len(), data.len() + overhead) catch {
+        std.Overflow => fail .OutputTooLarge,
+    }
+    if projected > MAX_WRITER_OUTPUT_BYTES {
+        fail .OutputTooLarge
+    }
+    match w.streams.lookup(stream_serial) {
+        .Some(entry) => {
+            if entry.eos_written {
                 fail .StreamEnded
             }
         },
-        .None => (),
+        .None => {
+            if w.streams.len() >= MAX_WRITER_STREAMS {
+                fail .TooManyStreams
+            }
+        },
     }
     // Pages belong to one stream; a packet for another serial closes the open
     // page at its packet boundary first. Switching serials while a packet is
@@ -156,21 +161,14 @@ pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
     // terminator: fall through and emit a zero-segment EOS page. A
     // never-written or already-ended serial, and a mid-packet continuation,
     // stay a no-op.
-    let emit_empty_eos = eos && !w.continued && match writer_stream_index(w, w.serial) {
-        .Some(index) => !w.streams[index].eos_written,
+    let emit_empty_eos = eos && !w.continued && match w.streams.lookup(w.serial) {
+        .Some(entry) => !entry.eos_written,
         .None => false,
     }
     if w.segments.is_empty() && !emit_empty_eos {
         return
     }
     let entry = writer_stream_entry(w, w.serial)
-    let index = match writer_stream_index(w, w.serial) {
-        .Some(i) => i,
-        .None => {
-            w.streams.push(entry)
-            w.streams.len() - 1
-        },
-    }
     let bos = !entry.bos_written
     let flags: u8 = 0
     if w.continued {
@@ -213,11 +211,11 @@ pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
 
     // Commit the stream state only once the page is in the output, so the
     // sequence and BOS flag cannot be skipped.
-    let updated = w.streams[index]
+    let updated = entry
     updated.bos_written = updated.bos_written || bos
     updated.next_sequence = next_sequence(sequence)
     updated.eos_written = updated.eos_written || eos
-    w.streams[index] = updated
+    w.streams.insert(w.serial, updated)
 
     // A page whose last segment is 255 ends inside a packet, so the next page
     // for this stream must carry the continuation flag.
@@ -246,6 +244,14 @@ pub fn PacketWriter.pending_segments(w: PacketWriter) -> u64 {
 /// not included; finish them with `write_packet`/`flush_page` first.
 pub fn PacketWriter.output_len(w: PacketWriter) -> u64 {
     w.out.len()
+}
+
+/// Takes the framed bytes emitted so far out of the writer without consuming
+/// it: stream state, the open page and sequencing are preserved, so a caller
+/// can stream unbounded outputs page by page instead of retaining them all.
+/// The open page is not included; flush it first if its bytes are needed.
+pub fn PacketWriter.drain_output(mut w: PacketWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move std.mem.take(mut w.out))
 }
 
 /// Takes the framed output out of the writer. An open page, if any, is

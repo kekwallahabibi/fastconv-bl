@@ -49,6 +49,12 @@ pub struct PacketReader {
     /// Payload bytes currently retained in `queue` (charged against
     /// `MAX_QUEUED_BYTES` before growth).
     priv queued_bytes: u64
+    /// Live entries currently retained in `queue` (charged against
+    /// `MAX_QUEUED_PACKETS` before growth; includes empty packets/markers).
+    priv queued_entries: u64
+    /// Tombstone slots in `queue[queue_head..]` extracted out of order;
+    /// compacted only once they are at least half the live span (amortized).
+    priv queue_dead: u64
 }
 
 /// Create a reader over `data`. The slice is borrowed, not copied.
@@ -60,6 +66,8 @@ pub fn PacketReader.new(data: [u8]) -> PacketReader {
         queue_head: 0,
         streams: [],
         queued_bytes: 0,
+        queued_entries: 0,
+        queue_dead: 0,
     }
 }
 
@@ -121,6 +129,17 @@ priv fn checked_queued_total(current: u64, added: u64) -> u64 fails { Error } {
         std.Overflow => fail .QueueTooLarge,
     }
     if total > MAX_QUEUED_BYTES {
+        fail .QueueTooLarge
+    }
+    total
+}
+
+/// Checks a queued-entries total against `MAX_QUEUED_PACKETS` before growth.
+priv fn checked_queue_entries(current: u64, added: u64) -> u64 fails { Error } {
+    let total = std.u64.checked_add(current, added) catch {
+        std.Overflow => fail .QueueTooLarge,
+    }
+    if total > MAX_QUEUED_PACKETS {
         fail .QueueTooLarge
     }
     total
@@ -224,11 +243,23 @@ priv fn pop_queued(mut r: PacketReader) -> Option<Packet> {
         }
         let packet = std.mem.replace(mut r.queue[r.queue_head], packet_placeholder())
         r.queue_head += 1
-        r.queued_bytes -= packet.data.len()
+        if packet.consumed {
+            // Tombstone extracted earlier out of order; its payload/entry
+            // charges were credited at extraction time.
+            r.queue_dead -= 1
+        } else {
+            r.queued_bytes -= packet.data.len()
+            r.queued_entries -= 1
+        }
         if r.queue_head >= r.queue.len() {
             r.queue.clear()
             r.queue_head = 0
             r.queued_bytes = 0
+            r.queued_entries = 0
+            r.queue_dead = 0
+        }
+        if packet.consumed {
+            continue
         }
         if !is_eos_marker(packet) {
             return .Some(packet)
@@ -271,6 +302,7 @@ priv fn append_segments(
             let first = r.streams[stream].first_in_stream
             let data = std.bytes.Bytes.into_vec(move std.mem.take(mut r.streams[stream].pending))
             r.queued_bytes = checked_queued_total(r.queued_bytes, data.len())?
+            r.queued_entries = checked_queue_entries(r.queued_entries, 1)?
             r.queue.push(Packet {
                 data: data,
                 first_in_stream: first,
@@ -278,6 +310,7 @@ priv fn append_segments(
                 last_in_stream: last_in_page && eos,
                 absgp_page: granule,
                 stream_serial: serial,
+                consumed: false,
             })
             r.streams[stream].assembling = false
             r.streams[stream].seen_packet = true
@@ -291,6 +324,7 @@ priv fn append_segments(
         // Queue an internal EOS marker behind this page's packets so
         // `read_stream_packet` reports EndOfStream in queue order, exactly
         // once, even when a chained BOS link for the serial follows.
+        r.queued_entries = checked_queue_entries(r.queued_entries, 1)?
         r.queue.push(Packet {
             data: [],
             first_in_stream: false,
@@ -298,6 +332,7 @@ priv fn append_segments(
             last_in_stream: true,
             absgp_page: granule,
             stream_serial: serial,
+            consumed: false,
         })
     }
     ()
@@ -309,6 +344,10 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
     if !scan_for_magic(mut r)? {
         return false
     }
+    // Start of this page (the capture pattern just consumed). A page rejected
+    // only by queue admission is rewound here so the caller can drain the
+    // queue and retry the same page instead of wedging on its sequence.
+    let page_start = r.pos - 4
     // Fixed header after the capture pattern: version, flags, granule, serial,
     // sequence, CRC, segment count.
     if r.data.len() - r.pos < HEADER_BYTES - 4 {
@@ -432,10 +471,13 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
         }
     }
     // Dry-run the packet and queue caps for this page before committing any
-    // state, accounting for packets completed inside the page.
+    // state, accounting for packets completed inside the page. A queue
+    // admission failure rewinds to `page_start`: no state was committed, so
+    // after the caller drains queued packets the same page can be retried.
     let sim_pending: u64 = pending_now
     let sim_assembling: bool = assembling_now
     let sim_queued: u64 = 0
+    let sim_entries: u64 = 0
     let s2: u64 = 0
     while (s2 < segments.len()) {
         if !sim_assembling {
@@ -445,13 +487,33 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
         let seg_len = segments[s2].to_u64()
         sim_pending = checked_pending_total(sim_pending, seg_len)?
         if segments[s2] < 255 {
-            sim_queued = checked_queued_total(sim_queued, sim_pending)?
+            sim_queued = checked_queued_total(sim_queued, sim_pending) catch {
+                err => {
+                    r.pos = page_start
+                    fail err
+                },
+            }
+            sim_entries += 1
             sim_pending = 0
             sim_assembling = false
         }
         s2 += 1
     }
-    checked_queued_total(r.queued_bytes, sim_queued)?
+    if eos {
+        sim_entries += 1
+    }
+    checked_queued_total(r.queued_bytes, sim_queued) catch {
+        err => {
+            r.pos = page_start
+            fail err
+        },
+    }
+    checked_queue_entries(r.queued_entries, sim_entries) catch {
+        err => {
+            r.pos = page_start
+            fail err
+        },
+    }
 
     let stream = match existing {
         .Some(index) => index,
@@ -514,7 +576,7 @@ pub fn PacketReader.read_stream_packet(
         let found: Option<Packet> = .None
         let i = r.queue_head
         while (i < r.queue.len()) {
-            if r.queue[i].stream_serial == serial {
+            if r.queue[i].stream_serial == serial && !r.queue[i].consumed {
                 found = .Some(std.mem.replace(mut r.queue[i], packet_placeholder()))
                 break
             }
@@ -524,16 +586,24 @@ pub fn PacketReader.read_stream_packet(
             .Some(packet) => {
                 let was_marker = is_eos_marker(packet)
                 r.queued_bytes -= packet.data.len()
-                // Compact the consumed slot out of the middle of the queue.
+                r.queued_entries -= 1
                 if i == r.queue_head {
                     r.queue_head += 1
                     if r.queue_head >= r.queue.len() {
                         r.queue.clear()
                         r.queue_head = 0
                         r.queued_bytes = 0
+                        r.queued_entries = 0
+                        r.queue_dead = 0
                     }
                 } else {
-                    compact_queue(mut r, i)
+                    // Leave a tombstone; rebuild only once tombstones are at
+                    // least half the queued span, so compaction is amortized
+                    // instead of moving every retained packet per read.
+                    r.queue_dead += 1
+                    if r.queue_dead * 2 >= r.queue.len() - r.queue_head {
+                        compact_queue(mut r)
+                    }
                 }
                 // EOS markers sit in queue order after the link's packets and
                 // ahead of any chained link, so each EOS is reported exactly
@@ -554,30 +624,43 @@ pub fn PacketReader.read_stream_packet(
     }
 }
 
-/// Rebuilds the queue dropping the consumed slot at `skip` (and any drained
-/// prefix slots before `queue_head`).
-priv fn compact_queue(mut r: PacketReader, skip: u64) {
-    let live = r.queue.len() - r.queue_head - 1
+/// Rebuilds the queue dropping tombstone slots at/after `queue_head` (and
+/// the drained prefix before it). Called only once tombstones reach half
+/// the queued span, so its cost amortizes over the extractions that made it.
+priv fn compact_queue(mut r: PacketReader) {
+    let live = r.queue.len() - r.queue_head - r.queue_dead
     let rebuilt: Vec<Packet> = Vec.with_capacity(live)
     let i = r.queue_head
     while (i < r.queue.len()) {
-        if i != skip {
-            rebuilt.push(std.mem.replace(mut r.queue[i], packet_placeholder()))
+        let slot = std.mem.replace(mut r.queue[i], packet_placeholder())
+        if !slot.consumed {
+            rebuilt.push(slot)
         }
         i += 1
     }
     r.queue = rebuilt
     r.queue_head = 0
+    r.queue_dead = 0
 }
 
 /// Reads every packet in `data` in stream order; the demultiplexed
 /// equivalent of repeatedly calling `read_packet` until `None`.
+///
+/// The returned collection is itself capped: cumulative payload bytes past
+/// `MAX_QUEUED_BYTES` or cumulative entries past `MAX_QUEUED_PACKETS` fail
+/// with `Error.QueueTooLarge` before the collection grows further. Reading
+/// a larger logical collection needs `PacketReader` drained incrementally.
 pub fn read_all_packets(data: [u8]) -> Vec<Packet> fails { Error } {
     let reader = PacketReader.new(data)
     let packets: Vec<Packet> = []
+    let total_bytes: u64 = 0
     loop {
         match reader.read_packet()? {
-            .Some(packet) => packets.push(packet),
+            .Some(packet) => {
+                total_bytes = checked_queued_total(total_bytes, packet.data.len())?
+                checked_queue_entries(packets.len(), 1)?
+                packets.push(packet)
+            },
             .None => return packets,
         }
     }
