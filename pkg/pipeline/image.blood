@@ -1244,6 +1244,16 @@ pub fn convert_image_bytes_with_scratch(
     )?
 }
 
+/// Drop a retained `scratch.encoded` allocation that is large relative to the
+/// budget (e.g. a prior serial JPEG dst sized to nearly all remaining budget)
+/// before admission charges it against a later decode that does not use it.
+/// The encoder re-reserves its output at encode time, so dropping is safe.
+priv fn drop_oversized_encoded(mut scratch: CodecScratch, budget_bytes: u64) {
+    if scratch.encoded.cap() > budget_bytes / 8u64 && scratch.encoded.cap() > 8192u64 {
+        scratch.encoded = std.bytes.Bytes.new()
+    }
+}
+
 priv fn convert_image_bytes_inner(
     source_format: fastconv.domain.ImageFormat,
     target_format: fastconv.domain.ImageFormat,
@@ -1265,6 +1275,7 @@ priv fn convert_image_bytes_inner(
         fail .UnsupportedImageFormat { format: target_format, operation: "encode" }
     }
     let pb = PeakBudget.from_budget(budget)
+    drop_oversized_encoded(mut scratch, budget.max_memory_bytes())
     admit_conversion_scratch(mut pb, scratch, data.len(), input_aliases_scratch, "image conversion")?
     let meta = decode_image_into(
         source_format,
@@ -1668,6 +1679,7 @@ priv fn convert_image_file_inner_with_chroma_impl(
         },
     }
     let pb = PeakBudget.from_budget(budget)
+    drop_oversized_encoded(mut scratch, budget.max_memory_bytes())
     // Zero-copy mmap decode attempt: bounded by the same `read_cap` admission
     // pre-checks above. `.None` (missing/non-regular/oversized file, unsupported
     // layer) falls through to the bounded-read flow, which reproduces the precise
@@ -1777,6 +1789,22 @@ priv fn convert_image_file_inner_with_chroma_impl(
             finish_progress_for_error(progress, err)
             fail err
         },
+    }
+    // Retention is optional: when the remaining budget cannot cover a
+    // conservative encode-output estimate, release the retained input now
+    // instead of failing an encode that fits once it is dropped.
+    if retained_cap > 0u64 {
+        let pix_len = scratch.pixels.len()
+        let enc_est: u64 = match target_format {
+            .Bmp | .Pnm => pix_len + 65536u64,
+            .Qoi | .Ico => pix_len * 2u64 + 65536u64,
+            _ => pix_len / 2u64 + 65536u64,
+        }
+        if pb.remaining() < enc_est {
+            pb.release(retained_cap)
+            scratch.input = std.bytes.Bytes.new()
+            retained_cap = 0u64
+        }
     }
     let enc_res = try {
         encode_image_into_with_chroma(
