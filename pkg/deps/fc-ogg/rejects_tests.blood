@@ -96,12 +96,13 @@ test "rejects too many concurrent streams" {
 }
 
 test "rejects an oversized assembled packet" {
-    // 260 continuation pages of 255 bytes each exceed the 16 MiB cap only
-    // after ~64k pages; instead drive the checked cap directly (covered in
-    // crc_tests) and verify a >16 MiB packet built by the writer is rejected
-    // on read... the writer has no cap, the reader enforces it page by page.
-    // Build a 16 MiB + 255 packet through the writer and expect rejection.
+    // The checked cap fires before any buffer growth on the reader side.
+    assert try { checked_pending_total(MAX_PACKET_BYTES, 255)? } is .Err(.PacketTooLarge)
+    // The writer enforces the same cap before lacing, so it can never emit
+    // a packet its own reader would refuse.
     let big = test_filled(16 * 1024 * 1024 + 255, 0x5A)
-    let bytes = test_encode_one(big.view_of(), 1, .EndStream, 0)?
-    assert test_read_err(bytes.view_of()) == .PacketTooLarge
+    let w = PacketWriter.new()
+    assert try { w.write_packet(big.view_of(), 1, .EndStream, 0)? } is .Err(.PacketTooLarge)
+    assert w.output_len() == 0
+    assert w.pending_segments() == 0
 }

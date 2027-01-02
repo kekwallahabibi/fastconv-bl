@@ -139,3 +139,34 @@ test "flush_page eos on an open stream closes the serial" {
     assert try { w.write_packet([2], 1, .EndPage, 0)? } is .Err(.StreamEnded)
     assert w.output_len() == 29
 }
+
+test "flush_page eos after end_page emits a zero segment eos page" {
+    let w = PacketWriter.new()
+    w.write_packet([1], 1, .EndPage, 0)?
+    w.flush_page(true)
+    // One normal page plus a 27-byte zero-segment EOS page (sequence 1).
+    assert w.output_len() == 29 + 27
+    let bytes = w.into_bytes()
+    assert bytes[29 + 5] == FLAG_EOS
+    assert bytes[29 + 26] == 0
+    assert read_u32_le(bytes.view_of(), 29 + 18) == 1
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(1)? {
+        .Packet(p) => test_bytes_eq(p.data.view_of(), [1]),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(1)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+}
+
+test "into_bytes flushes an open page instead of discarding it" {
+    let w = PacketWriter.new()
+    w.write_packet([1, 2, 3], 1, .NormalPacket, 5)?
+    let bytes = w.into_bytes()
+    let packets = test_read_ok(bytes.view_of())
+    assert packets.len() == 1
+    test_bytes_eq(packets[0].data.view_of(), [1, 2, 3])
+    assert packets[0].absgp_page() == 5
+}

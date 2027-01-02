@@ -4,17 +4,19 @@ namespace fc.ogg
 /// of several logical streams, so continuation and lifecycle state is per
 /// serial rather than global.
 priv struct StreamState {
-    serial: u32
+    priv serial: u32
     /// Bytes of the packet currently being assembled on this stream.
-    pending: std.bytes.Bytes
+    priv pending: std.bytes.Bytes
     /// Whether the pending packet started on a BOS page.
-    first_in_stream: bool
+    priv first_in_stream: bool
     /// Whether a packet is currently being assembled.
-    assembling: bool
+    priv assembling: bool
     /// Whether the stream's first (BOS) page has been seen.
-    seen_bos: bool
+    priv seen_bos: bool
+    /// Whether any packet has completed on this stream (BOS link).
+    priv seen_packet: bool
     /// Sequence number expected on the stream's next page.
-    next_sequence: Option<u32>
+    priv next_sequence: Option<u32>
 }
 
 /// Result of reading one packet for a selected logical bitstream.
@@ -44,12 +46,9 @@ pub struct PacketReader {
     priv queue_head: u64
     /// Per-serial reassembly state, dropped when a stream ends.
     priv streams: Vec<StreamState>
-    /// Serials whose EOS page has been read and not yet superseded by a
-    /// chained BOS link; `read_stream_packet` stops on these instead of
-    /// scanning into whatever follows the EOS page.
-    priv closed_serials: Vec<u32>
-    /// Bytes held across every pending packet buffer.
-    priv pending_total: u64
+    /// Payload bytes currently retained in `queue` (charged against
+    /// `MAX_QUEUED_BYTES` before growth).
+    priv queued_bytes: u64
 }
 
 /// Create a reader over `data`. The slice is borrowed, not copied.
@@ -60,8 +59,7 @@ pub fn PacketReader.new(data: [u8]) -> PacketReader {
         queue: [],
         queue_head: 0,
         streams: [],
-        closed_serials: [],
-        pending_total: 0,
+        queued_bytes: 0,
     }
 }
 
@@ -97,43 +95,35 @@ priv fn empty_stream_state() -> StreamState {
         first_in_stream: false,
         assembling: false,
         seen_bos: false,
+        seen_packet: false,
         next_sequence: .None,
     }
 }
 
-/// Whether `serial` has been closed by an EOS page and not reopened.
-priv fn is_closed(r: PacketReader, serial: u32) -> bool {
-    let i: u64 = 0
-    while (i < r.closed_serials.len()) {
-        if r.closed_serials[i] == serial {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Marks `serial` closed by an EOS page.
-priv fn mark_closed(mut r: PacketReader, serial: u32) {
-    if !is_closed(r, serial) {
-        r.closed_serials.push(serial)
+/// Whether `serial` currently has a packet still being assembled.
+priv fn is_assembling_for(r: PacketReader, serial: u32) -> bool {
+    match stream_index(r, serial) {
+        .Some(index) => r.streams[index].assembling,
+        .None => false,
     }
 }
 
-/// Reopens `serial` when a chained BOS link starts after its EOS page.
-priv fn reopen_serial(mut r: PacketReader, serial: u32) {
-    let i: u64 = 0
-    while (i < r.closed_serials.len()) {
-        if r.closed_serials[i] == serial {
-            let last = r.closed_serials.len() - 1
-            let tail = r.closed_serials.pop() ?? 0
-            if i != last {
-                r.closed_serials[i] = tail
-            }
-            return
-        }
-        i += 1
+/// Whether `packet` is an internal EOS marker queued for a zero-segment EOS
+/// page. Real final packets end their page (`last_in_page`), so the marker's
+/// combination is unambiguous.
+priv fn is_eos_marker(packet: Packet) -> bool {
+    packet.last_in_stream && !packet.last_in_page && packet.data.is_empty() && !packet.first_in_stream
+}
+
+/// Checks a queued-bytes total against `MAX_QUEUED_BYTES` before growth.
+priv fn checked_queued_total(current: u64, added: u64) -> u64 fails { Error } {
+    let total = std.u64.checked_add(current, added) catch {
+        std.Overflow => fail .QueueTooLarge,
     }
+    if total > MAX_QUEUED_BYTES {
+        fail .QueueTooLarge
+    }
+    total
 }
 
 /// Removes the stream at `index` by swapping in the last entry.
@@ -144,7 +134,7 @@ priv fn remove_stream(mut r: PacketReader, index: u64) {
     let last = r.streams.len() - 1
     let tail = r.streams.pop() ?? empty_stream_state()
     if index != last {
-        r.streams[index] = std.mem.replace(mut r.streams[index], tail)
+        r.streams[index] = tail
     }
 }
 
@@ -226,17 +216,24 @@ priv fn scan_for_magic(mut r: PacketReader) -> bool fails { Error } {
 }
 
 /// Takes the front queued packet, if any, compacting the queue when drained.
+/// Internal EOS markers are consumed silently: `read_packet` is packet-only.
 priv fn pop_queued(mut r: PacketReader) -> Option<Packet> {
-    if r.queue_head >= r.queue.len() {
-        return .None
+    loop {
+        if r.queue_head >= r.queue.len() {
+            return .None
+        }
+        let packet = std.mem.replace(mut r.queue[r.queue_head], packet_placeholder())
+        r.queue_head += 1
+        r.queued_bytes -= packet.data.len()
+        if r.queue_head >= r.queue.len() {
+            r.queue.clear()
+            r.queue_head = 0
+            r.queued_bytes = 0
+        }
+        if !is_eos_marker(packet) {
+            return .Some(packet)
+        }
     }
-    let packet = std.mem.replace(mut r.queue[r.queue_head], packet_placeholder())
-    r.queue_head += 1
-    if r.queue_head >= r.queue.len() {
-        r.queue.clear()
-        r.queue_head = 0
-    }
-    .Some(packet)
 }
 
 /// Walks a page's lacing table, appending body bytes to the pending packet of
@@ -250,22 +247,22 @@ priv fn append_segments(
     segments: [u8],
     body: [u8],
 ) -> () fails { Error } {
-    let bos = (header_type & FLAG_BOS) != 0
     let eos = (header_type & FLAG_EOS) != 0
     let offset: u64 = 0
     let index: u64 = 0
     while (index < segments.len()) {
         if !r.streams[stream].assembling {
             r.streams[stream].assembling = true
-            r.streams[stream].first_in_stream = bos && index == 0
+            // First packet of the link: it starts on the BOS page, or on a
+            // later page when the BOS page carried no segments.
+            r.streams[stream].first_in_stream = !r.streams[stream].seen_packet
         }
         let length = segments[index].to_u64()
-        let total = checked_pending_total(r.pending_total, length)?
+        checked_pending_total(r.streams[stream].pending.len(), length)?
         if offset + length > body.len() {
             fail .Truncated
         }
         r.streams[stream].pending.push_bytes(body[offset..(offset + length)])
-        r.pending_total = total
         offset += length
 
         if segments[index] < 255 {
@@ -273,7 +270,7 @@ priv fn append_segments(
             let last_in_page = index + 1 == segments.len()
             let first = r.streams[stream].first_in_stream
             let data = std.bytes.Bytes.into_vec(move std.mem.take(mut r.streams[stream].pending))
-            r.pending_total -= data.len()
+            r.queued_bytes = checked_queued_total(r.queued_bytes, data.len())?
             r.queue.push(Packet {
                 data: data,
                 first_in_stream: first,
@@ -283,11 +280,25 @@ priv fn append_segments(
                 stream_serial: serial,
             })
             r.streams[stream].assembling = false
+            r.streams[stream].seen_packet = true
         }
         index += 1
     }
     if offset != body.len() {
         fail .Truncated
+    }
+    if eos {
+        // Queue an internal EOS marker behind this page's packets so
+        // `read_stream_packet` reports EndOfStream in queue order, exactly
+        // once, even when a chained BOS link for the serial follows.
+        r.queue.push(Packet {
+            data: [],
+            first_in_stream: false,
+            last_in_page: false,
+            last_in_stream: true,
+            absgp_page: granule,
+            stream_serial: serial,
+        })
     }
     ()
 }
@@ -362,65 +373,111 @@ priv fn read_page(mut r: PacketReader) -> bool fails { Error } {
     let bos = (header_type & FLAG_BOS) != 0
     let continued = (header_type & FLAG_CONTINUED) != 0
     let eos = (header_type & FLAG_EOS) != 0
-    let stream = match stream_index(r, serial) {
-        .Some(index) => index,
-        .None => {
-            if r.streams.len() >= MAX_STREAMS {
-                fail .TooManyStreams
-            }
-            r.streams.push(StreamState {
-                serial: serial,
-                pending: std.bytes.Bytes.new(),
-                first_in_stream: false,
-                assembling: false,
-                seen_bos: false,
-                next_sequence: .None,
-            })
-            r.streams.len() - 1
-        },
+    // Validate against a snapshot first: a rejected page must not create a
+    // stream entry, commit sequence/BOS state, or queue partial packets.
+    let existing = stream_index(r, serial)
+    let is_new = match existing {
+        .Some(_) => false,
+        .None => true,
+    }
+    if is_new && r.streams.len() >= MAX_STREAMS {
+        fail .TooManyStreams
+    }
+    let seen_bos_now = match existing {
+        .Some(index) => r.streams[index].seen_bos,
+        .None => false,
+    }
+    let assembling_now = match existing {
+        .Some(index) => r.streams[index].assembling,
+        .None => false,
+    }
+    let pending_now = match existing {
+        .Some(index) => r.streams[index].pending.len(),
+        .None => 0,
     }
     if bos {
-        if r.streams[stream].seen_bos {
+        if seen_bos_now {
             fail .DuplicateBos
         }
-    } else if !r.streams[stream].seen_bos {
+    } else if !seen_bos_now {
         fail .MissingBos
     }
-    match r.streams[stream].next_sequence {
-        .Some(expected) => {
-            if sequence != expected {
+    match existing {
+        .Some(index) => {
+            match r.streams[index].next_sequence {
+                .Some(expected) => {
+                    if sequence != expected {
+                        fail .SequenceGap
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            // RFC 3533 section 6: page sequence starts at 0 on the BOS page.
+            if sequence != 0 {
                 fail .SequenceGap
             }
         },
-        .None => (),
     }
-    if continued != r.streams[stream].assembling {
+    if continued != assembling_now {
         fail .ContinuationMismatch
     }
     // Reject an EOS page that leaves a packet unfinished before any of its
     // packets are queued, so a rejected page yields no packets.
     if eos {
         let last_is_255 = segments.len() > 0 && segments[segments.len() - 1] == 255
-        if last_is_255 || (segments.is_empty() && r.streams[stream].assembling) {
+        if last_is_255 || (segments.is_empty() && assembling_now) {
             fail .EndsMidPacket
         }
     }
-    r.streams[stream].next_sequence = .Some(next_sequence(sequence))
-    r.streams[stream].seen_bos = r.streams[stream].seen_bos || bos
-    if bos {
-        // A BOS page after an EOS page for the same serial is a chained
-        // link: the serial is open again.
-        reopen_serial(mut r, serial)
+    // Dry-run the packet and queue caps for this page before committing any
+    // state, accounting for packets completed inside the page.
+    let sim_pending: u64 = pending_now
+    let sim_assembling: bool = assembling_now
+    let sim_queued: u64 = 0
+    let s2: u64 = 0
+    while (s2 < segments.len()) {
+        if !sim_assembling {
+            sim_assembling = true
+            sim_pending = 0
+        }
+        let seg_len = segments[s2].to_u64()
+        sim_pending = checked_pending_total(sim_pending, seg_len)?
+        if segments[s2] < 255 {
+            sim_queued = checked_queued_total(sim_queued, sim_pending)?
+            sim_pending = 0
+            sim_assembling = false
+        }
+        s2 += 1
     }
+    checked_queued_total(r.queued_bytes, sim_queued)?
+
+    let stream = match existing {
+        .Some(index) => index,
+        .None => {
+            r.streams.push(StreamState {
+                serial: serial,
+                pending: std.bytes.Bytes.new(),
+                first_in_stream: false,
+                assembling: false,
+                seen_bos: false,
+                seen_packet: false,
+                next_sequence: .None,
+            })
+            r.streams.len() - 1
+        },
+    }
+    r.streams[stream].next_sequence = .Some(next_sequence(sequence))
+    r.streams[stream].seen_bos = seen_bos_now || bos
 
     append_segments(mut r, stream, header_type, granule, serial, segments.view_of(), body.view_of())?
 
     if eos {
         // A finished stream frees its state; a later BOS page with the same
-        // serial starts a chained link. Record the serial so
-        // `read_stream_packet` can stop immediately on a zero-segment EOS.
+        // serial starts a chained link. The queued packets and any EOS marker
+        // retain this link's delivery order ahead of the next link.
         remove_stream(mut r, stream)
-        mark_closed(mut r, serial)
     }
     true
 }
@@ -465,30 +522,31 @@ pub fn PacketReader.read_stream_packet(
         }
         match found {
             .Some(packet) => {
+                let was_marker = is_eos_marker(packet)
+                r.queued_bytes -= packet.data.len()
                 // Compact the consumed slot out of the middle of the queue.
                 if i == r.queue_head {
                     r.queue_head += 1
                     if r.queue_head >= r.queue.len() {
                         r.queue.clear()
                         r.queue_head = 0
+                        r.queued_bytes = 0
                     }
                 } else {
                     compact_queue(mut r, i)
+                }
+                // EOS markers sit in queue order after the link's packets and
+                // ahead of any chained link, so each EOS is reported exactly
+                // once and never swallowed by reading another serial first.
+                if was_marker {
+                    return .EndOfStream
                 }
                 return .Packet(packet)
             },
             .None => (),
         }
-        if is_closed(r, serial) {
-            // Report each EOS page exactly once, after every packet queued
-            // for this serial has been delivered and before scanning past
-            // the EOS page; consuming the mark lets a later call follow a
-            // chained BOS link for the same serial.
-            reopen_serial(mut r, serial)
-            return .EndOfStream
-        }
         if !read_page(mut r)? {
-            if any_assembling(r) {
+            if is_assembling_for(r, serial) {
                 fail .EndsMidPacket
             }
             return .UnexpectedEof
@@ -499,7 +557,8 @@ pub fn PacketReader.read_stream_packet(
 /// Rebuilds the queue dropping the consumed slot at `skip` (and any drained
 /// prefix slots before `queue_head`).
 priv fn compact_queue(mut r: PacketReader, skip: u64) {
-    let rebuilt: Vec<Packet> = []
+    let live = r.queue.len() - r.queue_head - 1
+    let rebuilt: Vec<Packet> = Vec.with_capacity(live)
     let i = r.queue_head
     while (i < r.queue.len()) {
         if i != skip {

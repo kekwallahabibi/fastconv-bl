@@ -1,9 +1,16 @@
 namespace fc.ogg
 
-/// Upper bound on one assembled packet. A page body is at most 65 025 bytes, so
-/// a larger packet spans many pages; the reader rejects one that grows past
-/// this limit instead of trusting the segment sums of an untrusted stream.
+/// Upper bound on one assembled packet, enforced per logical stream. A page
+/// body is at most 65 025 bytes, so a larger packet spans many pages; the
+/// reader rejects one that grows past this limit instead of trusting the
+/// segment sums of an untrusted stream. Concurrent streams are each bounded
+/// by this cap and at most `MAX_STREAMS` streams are open at once.
 pub const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024
+
+/// Upper bound on payload bytes of packets completed and queued by the
+/// reader while a caller demultiplexes streams. `read_stream_packet` retains
+/// other streams' packets, so the queue is charged before it grows.
+pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024
 
 /// Fixed header bytes before the lacing table: capture pattern `OggS`, version,
 /// header-type flags, granule position, stream serial, page sequence, CRC and
@@ -59,6 +66,9 @@ pub enum Error {
     TooManyStreams,
     /// An assembled packet would grow past `MAX_PACKET_BYTES`.
     PacketTooLarge,
+    /// Completed packets retained by the reader would grow past
+    /// `MAX_QUEUED_BYTES`.
+    QueueTooLarge,
     /// A packet was written to a stream already closed by an EOS page.
     StreamEnded,
     /// A packet for a different serial started while the open page ends in the
@@ -79,6 +89,7 @@ impl std.Show for Error {
             .EndsMidPacket => "Ogg stream ends in the middle of a packet",
             .TooManyStreams => "too many concurrent Ogg logical streams",
             .PacketTooLarge => "Ogg packet exceeds MAX_PACKET_BYTES",
+            .QueueTooLarge => "Ogg queued packets exceed MAX_QUEUED_BYTES",
             .StreamEnded => "cannot write to an ended Ogg stream",
             .InterleavedMidPacket => "cannot interleave Ogg streams in the middle of a packet",
         }

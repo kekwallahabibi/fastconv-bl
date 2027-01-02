@@ -149,7 +149,7 @@ test "read_stream_packet stops at zero segment eos with other streams queued" {
     let a = test_page(FLAG_BOS, 0, 10, 0, [1], std.bytes.of_str("a"))
     let b = test_page(FLAG_BOS, 0, 9, 0, [], [])
     let c = test_page(FLAG_EOS, 480, 9, 1, [], [])
-    let bytes = test_concat(test_concat(test_concat(a.view_of(), b.view_of()).view_of(), c.view_of()).view_of(), std.bytes.of_str("OggS\\x00\\x00bad-trailing-page"))
+    let bytes = test_concat(test_concat(test_concat(a.view_of(), b.view_of()).view_of(), c.view_of()).view_of(), std.bytes.of_str("OggS\x00\x00bad-trailing-page"))
     let reader = PacketReader.new(bytes.view_of())
     match reader.read_stream_packet(9)? {
         .EndOfStream => (),
@@ -201,9 +201,68 @@ test "eos page marks only its final packet last in stream" {
 }
 
 test "sequence numbers wrap after u32 max" {
+    assert next_sequence(std.u32.MAX) == 0
+    assert next_sequence(41) == 42
+}
+
+test "rejects a bos page with a nonzero sequence number" {
     let first = test_page(FLAG_BOS, 0, 9, 0xFFFF_FFFF, [1], std.bytes.of_str("a"))
-    let second = test_page(0, 0, 9, 0, [1], std.bytes.of_str("b"))
-    let bytes = test_concat(first.view_of(), second.view_of())
+    assert test_read_err(first.view_of()) == .SequenceGap
+}
+
+test "non-last stream eos keeps the other stream open" {
+    // Regression: removing the EOS'd stream must not discard the swapped-in
+    // last stream, and its pending_total must not leak.
+    let a_open = test_page(FLAG_BOS, 0, 1, 0, [255], test_filled(255, 0xAA).view_of())
+    let b_open = test_page(FLAG_BOS, 0, 2, 0, [255], test_filled(255, 0xBB).view_of())
+    let a_eos = test_page(FLAG_CONTINUED | FLAG_EOS, 1, 1, 1, [1], std.bytes.of_str("a"))
+    let b_next = test_page(FLAG_CONTINUED, 2, 2, 1, [1], std.bytes.of_str("b"))
+    let bytes = test_concat(test_concat(test_concat(a_open.view_of(), b_open.view_of()).view_of(), a_eos.view_of()).view_of(), b_next.view_of())
     let packets = test_read_ok(bytes.view_of())
     assert packets.len() == 2
+    assert packets[0].stream_serial() == 1
+    assert packets[0].data.len() == 256
+    assert packets[0].data[255] == 0x61
+    assert packets[1].stream_serial() == 2
+    assert packets[1].data.len() == 256
+    assert packets[1].data[255] == 0x62
+    // A post-EOS page for serial 1 without a fresh BOS is rejected, not read.
+    let after = test_page(0, 3, 1, 2, [1], std.bytes.of_str("z"))
+    let with_after = test_concat(bytes.view_of(), after.view_of())
+    assert test_read_err(with_after.view_of()) == .MissingBos
+}
+
+test "first packet after a zero segment bos page is first in stream" {
+    let bos = test_page(FLAG_BOS, 0, 4, 0, [], [])
+    let data = test_page(0, 7, 4, 1, [1], std.bytes.of_str("x"))
+    let packets = test_read_ok(test_concat(bos.view_of(), data.view_of()).view_of())
+    assert packets.len() == 1
+    assert packets[0].first_in_stream()
+}
+
+test "chained eos is not swallowed by reading another serial first" {
+    let a1 = test_page(FLAG_BOS | FLAG_EOS, 0, 9, 0, [1], std.bytes.of_str("x"))
+    let b = test_page(FLAG_BOS, 0, 10, 0, [1], std.bytes.of_str("b"))
+    let a2 = test_page(FLAG_BOS, 0, 9, 0, [1], std.bytes.of_str("y"))
+    let bytes = test_concat(test_concat(a1.view_of(), b.view_of()).view_of(), a2.view_of())
+    let reader = PacketReader.new(bytes.view_of())
+    match reader.read_stream_packet(10)? {
+        .Packet(p) => test_bytes_eq(p.data.view_of(), std.bytes.of_str("b")),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => test_bytes_eq(p.data.view_of(), std.bytes.of_str("x")),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .EndOfStream => (),
+        _ => assert false,
+    }
+    match reader.read_stream_packet(9)? {
+        .Packet(p) => {
+            test_bytes_eq(p.data.view_of(), std.bytes.of_str("y"))
+            assert p.first_in_stream()
+        },
+        _ => assert false,
+    }
 }

@@ -4,10 +4,10 @@ namespace fc.ogg
 /// sent.
 @derive(Copy, Eq)
 priv struct WriterStream {
-    serial: u32
-    next_sequence: u32
-    bos_written: bool
-    eos_written: bool
+    priv serial: u32
+    priv next_sequence: u32
+    priv bos_written: bool
+    priv eos_written: bool
 }
 
 /// Laces packets into Ogg pages and accumulates the framed bytes in memory.
@@ -83,6 +83,11 @@ pub fn PacketWriter.write_packet(
     end: PacketWriteEndInfo,
     granule: u64,
 ) -> () fails { Error } {
+    // Reject before mutating any page/stream state, so the writer never
+    // emits a packet its own reader would refuse.
+    if data.len() > MAX_PACKET_BYTES {
+        fail .PacketTooLarge
+    }
     match writer_stream_index(w, stream_serial) {
         .Some(index) => {
             if w.streams[index].eos_written {
@@ -147,19 +152,15 @@ pub fn PacketWriter.write_packet(
 /// `eos` flags end-of-stream and closes the serial: later packets for it fail
 /// with `Error.StreamEnded`.
 pub fn PacketWriter.flush_page(mut w: PacketWriter, eos: bool) {
-    if w.segments.is_empty() {
-        if eos {
-            // Closing an already-open stream with no page pending still
-            // ends the serial; a never-written writer stays untouched.
-            match writer_stream_index(w, w.serial) {
-                .Some(index) => {
-                    let entry = w.streams[index]
-                    entry.eos_written = true
-                    w.streams[index] = entry
-                },
-                .None => (),
-            }
-        }
+    // With no page pending, EOS on an already-started stream still owes its
+    // terminator: fall through and emit a zero-segment EOS page. A
+    // never-written or already-ended serial, and a mid-packet continuation,
+    // stay a no-op.
+    let emit_empty_eos = eos && !w.continued && match writer_stream_index(w, w.serial) {
+        .Some(index) => !w.streams[index].eos_written,
+        .None => false,
+    }
+    if w.segments.is_empty() && !emit_empty_eos {
         return
     }
     let entry = writer_stream_entry(w, w.serial)
@@ -247,8 +248,11 @@ pub fn PacketWriter.output_len(w: PacketWriter) -> u64 {
     w.out.len()
 }
 
-/// Takes the framed output out of the writer. The open page, if any, has not
-/// been framed yet and is discarded with the writer.
+/// Takes the framed output out of the writer. An open page, if any, is
+/// flushed first (without EOS) so written packets are never silently lost.
 pub fn PacketWriter.into_bytes(move w: PacketWriter) -> Vec<u8> {
+    if !w.segments.is_empty() {
+        flush_page(mut w, false)
+    }
     std.bytes.Bytes.into_vec(move w.out)
 }
