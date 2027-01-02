@@ -394,9 +394,6 @@ priv fn metadata_bytes(info: Info) -> u64 {
     std.u64.saturating_add(pal, trns)
 }
 
-/// Phase-1 per-frame plan: compute exact layout, pass geometry, and combined peak
-/// footprint against `limits.bytes` (charging metadata, retained scratch capacity,
-/// and decompressed data) before allocating any frame or scratch buffer.
 /// Peak bytes for a scratch buffer that may grow from `cur_cap` to hold
 /// `want` bytes: retained capacity plus the predicted post-growth capacity
 /// (geometric doubling, 64-byte minimum bucket), since the old allocation is
@@ -422,6 +419,9 @@ priv fn growth_peak(cur_cap: u64, want: u64) -> u64 fails { DecodingError } {
     }
 }
 
+/// Phase-1 per-frame plan: compute exact layout, pass geometry, and combined peak
+/// footprint against `limits.bytes` (charging metadata, retained scratch capacity,
+/// and decompressed data) before allocating any frame or scratch buffer.
 priv fn plan_frame(
     plan: OutputPlan,
     src_color: ColorType,
