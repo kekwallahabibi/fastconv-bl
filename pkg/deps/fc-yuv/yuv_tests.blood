@@ -1004,9 +1004,21 @@ test "simd q15 strip forward row and 420 box pair match scalar across odd widths
             for cx in 0..cw {
                 let x0 = cx * 2
                 let x1 = if x0 + 1 < w64 { x0 + 1 } else { w64 - 1 }
-                let eu = ((u0[x0].to_i32() + u0[x1].to_i32() + u1[x0].to_i32() + u1[x1].to_i32() + 2) >> 2).to_u8()
-                let ev = ((v0[x0].to_i32() + v0[x1].to_i32() + v1[x0].to_i32() + v1[x1].to_i32() + 2) >> 2).to_u8()
+                // New path: chroma once per quad from exact RGB sums (scalar
+                // reference `bt601_q15_chroma_420_from_sums`, also used by the
+                // SIMD tail) must match both the SIMD blocks and the tail.
+                let o0 = x0 * b64
+                let o1 = x1 * b64
+                let (eu, ev) = bt601_q15_chroma_420_from_sums(
+                    row0[o0].to_i32() + row0[o1].to_i32() + row1[o0].to_i32() + row1[o1].to_i32(),
+                    row0[o0 + 1].to_i32() + row0[o1 + 1].to_i32() + row1[o0 + 1].to_i32() + row1[o1 + 1].to_i32(),
+                    row0[o0 + 2].to_i32() + row0[o1 + 2].to_i32() + row1[o0 + 2].to_i32() + row1[o1 + 2].to_i32(),
+                )
                 assert pu[cx] == eu && pv[cx] == ev
+                // Documented delta vs the old clamped per-pixel average: <= 1 LSB.
+                let ou = ((u0[x0].to_i32() + u0[x1].to_i32() + u1[x0].to_i32() + u1[x1].to_i32() + 2) >> 2).to_u8()
+                let ov = ((v0[x0].to_i32() + v0[x1].to_i32() + v1[x0].to_i32() + v1[x1].to_i32() + 2) >> 2).to_u8()
+                assert abs_diff_u8(pu[cx], ou) <= 1 && abs_diff_u8(pv[cx], ov) <= 1
             }
         }
     }

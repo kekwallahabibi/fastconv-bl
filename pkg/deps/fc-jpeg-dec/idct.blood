@@ -8,11 +8,16 @@ namespace fc.jpeg_dec
 // in parallel, transposes 8x8, runs all 8 rows vertically in parallel, then shifts
 // `(v + 131072) >> 18`, adds `+128`, and clamps to `0..=255`.
 //
-// Overflow safety (`@overflow(trap)` default, zero `unsafe`, zero `@overflow(wrap)`):
+// Overflow safety (`@overflow(trap)` default, zero `unsafe`, zero wrap annotations):
 // Every intermediate of the LLM butterfly has L1 bound <= 137,832 * max_abs(input).
 // When all inputs (and all pass-1 outputs) stay within `-8191..=8191`, the worst-case
 // intermediate magnitude is `137,832 * 8,191 = 1,128,981,912 < i32.MAX (2,147,483,647)`.
-// Any extreme block outside that range falls back to the exact `i64` reference IDCT.
+// Add/sub in `llm_1d_pass` and `store_clamped_row8` use stdlib
+// `std.simd.i32x8.wrapping_add`/`wrapping_sub` (their internal wrap annotation is
+// stdlib's); multiplications by constants stay checked `*`. Since the bound above
+// proves every intermediate in-range, wrapping equals checked here, so output is
+// bit-identical. Any extreme block outside that range falls back to the exact
+// `i64` reference IDCT.
 
 priv const LLM_FIX_0_2986: i32 = 2446
 priv const LLM_FIX_0_3902: i32 = 3196
@@ -187,49 +192,49 @@ priv fn llm_1d_pass(
     let rnd_vec = std.simd.i32x8.splat(round)
     let c13 = std.simd.i32x8.splat(13i32)
 
-    // Even part.
-    let ez1 = (s2 + s6) * std.simd.i32x8.splat(LLM_FIX_0_5412)
-    let et2 = ez1 + s6 * std.simd.i32x8.splat(LLM_FIX_1_8478)
-    let et3 = ez1 + s2 * std.simd.i32x8.splat(LLM_FIX_0_7654)
-    let et0 = (s0 + s4) << c13
-    let et1 = (s0 - s4) << c13
-    let t10 = et0 + et3
-    let t13 = et0 - et3
-    let t11 = et1 + et2
-    let t12 = et1 - et2
+    // Even part. Add/sub are wrapping (see header bound proof); muls stay checked.
+    let ez1 = std.simd.i32x8.wrapping_add(s2, s6) * std.simd.i32x8.splat(LLM_FIX_0_5412)
+    let et2 = std.simd.i32x8.wrapping_add(ez1, s6 * std.simd.i32x8.splat(LLM_FIX_1_8478))
+    let et3 = std.simd.i32x8.wrapping_add(ez1, s2 * std.simd.i32x8.splat(LLM_FIX_0_7654))
+    let et0 = std.simd.i32x8.wrapping_add(s0, s4) << c13
+    let et1 = std.simd.i32x8.wrapping_sub(s0, s4) << c13
+    let t10 = std.simd.i32x8.wrapping_add(et0, et3)
+    let t13 = std.simd.i32x8.wrapping_sub(et0, et3)
+    let t11 = std.simd.i32x8.wrapping_add(et1, et2)
+    let t12 = std.simd.i32x8.wrapping_sub(et1, et2)
 
     // Odd part.
     let ot0 = s7
     let ot1 = s5
     let ot2 = s3
     let ot3 = s1
-    let oz1 = ot0 + ot3
-    let oz2 = ot1 + ot2
-    let oz3 = ot0 + ot2
-    let oz4 = ot1 + ot3
-    let oz5 = (oz3 + oz4) * std.simd.i32x8.splat(LLM_FIX_1_1759)
+    let oz1 = std.simd.i32x8.wrapping_add(ot0, ot3)
+    let oz2 = std.simd.i32x8.wrapping_add(ot1, ot2)
+    let oz3 = std.simd.i32x8.wrapping_add(ot0, ot2)
+    let oz4 = std.simd.i32x8.wrapping_add(ot1, ot3)
+    let oz5 = std.simd.i32x8.wrapping_add(oz3, oz4) * std.simd.i32x8.splat(LLM_FIX_1_1759)
     ot0 = ot0 * std.simd.i32x8.splat(LLM_FIX_0_2986)
     ot1 = ot1 * std.simd.i32x8.splat(LLM_FIX_2_0531)
     ot2 = ot2 * std.simd.i32x8.splat(LLM_FIX_3_0727)
     ot3 = ot3 * std.simd.i32x8.splat(LLM_FIX_1_5013)
     oz1 = oz1 * std.simd.i32x8.splat(LLM_FIX_0_8999)
     oz2 = oz2 * std.simd.i32x8.splat(LLM_FIX_2_5629)
-    oz3 = oz3 * std.simd.i32x8.splat(LLM_FIX_1_9616) + oz5
-    oz4 = oz4 * std.simd.i32x8.splat(LLM_NEG_0_3902) + oz5
-    ot0 = ot0 + oz1 + oz3
-    ot1 = ot1 + oz2 + oz4
-    ot2 = ot2 + oz2 + oz3
-    ot3 = ot3 + oz1 + oz4
+    oz3 = std.simd.i32x8.wrapping_add(oz3 * std.simd.i32x8.splat(LLM_FIX_1_9616), oz5)
+    oz4 = std.simd.i32x8.wrapping_add(oz4 * std.simd.i32x8.splat(LLM_NEG_0_3902), oz5)
+    ot0 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ot0, oz1), oz3)
+    ot1 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ot1, oz2), oz4)
+    ot2 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ot2, oz2), oz3)
+    ot3 = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(ot3, oz1), oz4)
 
     (
-        (t10 + ot3 + rnd_vec) >> sh_vec,
-        (t11 + ot2 + rnd_vec) >> sh_vec,
-        (t12 + ot1 + rnd_vec) >> sh_vec,
-        (t13 + ot0 + rnd_vec) >> sh_vec,
-        (t13 - ot0 + rnd_vec) >> sh_vec,
-        (t12 - ot1 + rnd_vec) >> sh_vec,
-        (t11 - ot2 + rnd_vec) >> sh_vec,
-        (t10 - ot3 + rnd_vec) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(t10, ot3), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(t11, ot2), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(t12, ot1), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(t13, ot0), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_sub(t13, ot0), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_sub(t12, ot1), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_sub(t11, ot2), rnd_vec)) >> sh_vec,
+        (std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_sub(t10, ot3), rnd_vec)) >> sh_vec,
     )
 }
 
@@ -277,7 +282,7 @@ priv fn transpose_8x8_i32x8(
 /// Write 8 clamped `0..=255` lanes from `v` directly into `dst[at..at+8]`.
 @inline
 priv fn store_clamped_row8(v: simd<i32, 8>, mut dst: [u8], at: u64) {
-    let clamped = std.simd.i32x8.clamp(v + std.simd.i32x8.splat(128i32), 0i32, 255i32)
+    let clamped = std.simd.i32x8.clamp(std.simd.i32x8.wrapping_add(v, std.simd.i32x8.splat(128i32)), 0i32, 255i32)
     let a = std.simd.i32x8.to_array(clamped)
     let packed =
         a[0].to_u64() |

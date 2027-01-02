@@ -10,7 +10,6 @@ namespace fc.jpeg_enc
 
 priv const STAGE_CAP: u64 = 4096
 priv const GROWTH_STEP_THRESHOLD: u64 = 1024 * 1024
-priv const GROWTH_STEP_LARGE: u64 = 1024 * 1024
 
 /// Destination mode for `BitWriter`.
 @derive(Copy, Eq)
@@ -82,28 +81,17 @@ priv fn bw_latch(mut bw: BitWriter, err: Error) {
     }
 }
 
+/// Geometric (doubling) growth capped by `max_allowed` at every scale, so
+/// multi-MiB outputs need O(log N) reallocations instead of O(N) 1 MiB steps.
 priv fn compute_grown_cap(current: u64, need: u64, max_allowed: u64) -> u64 {
     let base: u64 = if current < 256 { 256 } else { current }
     let next = base
     while (next < need) {
-        if next < GROWTH_STEP_THRESHOLD {
-            let doubled = if next > MAX_SIGNED_LEN / 2 { MAX_SIGNED_LEN } else { next * 2 }
-            next = max_u64(doubled, need)
-            if next > max_allowed {
-                next = max_allowed
-                break
-            }
-        } else {
-            let stepped = if next > MAX_SIGNED_LEN - GROWTH_STEP_LARGE {
-                MAX_SIGNED_LEN
-            } else {
-                next + GROWTH_STEP_LARGE
-            }
-            next = if stepped < need { need } else { stepped }
-            if next > max_allowed {
-                next = max_allowed
-                break
-            }
+        let doubled = if next > MAX_SIGNED_LEN / 2 { MAX_SIGNED_LEN } else { next * 2 }
+        next = max_u64(doubled, need)
+        if next > max_allowed {
+            next = max_allowed
+            break
         }
     }
     if next > max_allowed { max_allowed } else { next }
@@ -152,9 +140,23 @@ priv fn bw_ensure_space(mut bw: BitWriter, count: u64, dst_len: u64) -> Option<u
                 // which doubles above 1 MiB and could overshoot `max_memory`.
                 // Old `bw.owned` (`current_cap`) and `grown` (`target_cap`) coexist
                 // during the copy, so require `current_cap + target_cap <= mem_room`.
-                if current_cap > mem_room || target_cap > mem_room - current_cap {
+                // In the >= 1 MiB region (where growth changed from linear steps
+                // to doubling), a doubled cap that overshoots the pairing check
+                // is clamped to `mem_room - current_cap` when that still fits
+                // `need`, instead of latching; below 1 MiB the previous
+                // doubling+latch semantics are preserved exactly.
+                if current_cap > mem_room {
                     bw_latch(mut bw, .MemoryLimitExceeded)
                     return .None
+                }
+                let room_for_grown = mem_room - current_cap
+                if target_cap > room_for_grown {
+                    if current_cap >= GROWTH_STEP_THRESHOLD && room_for_grown >= need {
+                        target_cap = room_for_grown
+                    } else {
+                        bw_latch(mut bw, .MemoryLimitExceeded)
+                        return .None
+                    }
                 }
                 let grown = std.bytes.Bytes.with_capacity(target_cap)
                 if bw.owned.len() > 0 {
@@ -278,8 +280,8 @@ priv fn bw_put_stuffed_byte(mut bw: BitWriter, byte: u8, mut dst: [u8]) {
     }
 }
 
-/// True iff any byte of big-endian `w` equals `0xFF` (overflow-free SWAR test,
-/// zero `@overflow(wrap)` needed under `@overflow(trap)`).
+/// True iff any byte of big-endian `w` equals `0xFF` (overflow-free SWAR test
+/// under the default trap-overflow regime; no wrapping annotations needed).
 @inline
 priv fn has_0xff_u32(w: u32) -> bool {
     let added = (w & 0x7F7F_7F7Fu32) + 0x0101_0101u32
@@ -342,6 +344,7 @@ priv fn bw_put_bits(mut bw: BitWriter, code: u32, len: u8, mut dst: [u8]) {
     }
 }
 
+@inline
 priv fn bw_put_table(mut bw: BitWriter, table: HuffTable, symbol: u8, mut dst: [u8]) {
     if bw.error.is_some() {
         return

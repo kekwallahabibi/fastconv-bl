@@ -2211,7 +2211,10 @@ priv fn inv_nv12_fcc_limited(y_p: [u8], uv_p: [u8], mut dst: [u8], g: BiplanarIn
 // Uses `libjpeg`-matched chroma rounding (`128 * 32768 + 16383 = 4,210,687`) so
 // neutral gray stays exactly 128 and exact `.5` chroma boundaries (e.g. `(253,0,0)`,
 // `(0,255,255)`, `(253,253,0)`) do not bias upward by +1 LSB.
-// All sums fit comfortably inside `i32` (`max ~8.4M << 2.14B`) under `@overflow(trap)`.
+// All intermediates are provably far inside `i32` (`max ~8.4M << 2.14B`): lane
+// inputs are bytes (`0..=255`), so `madd` dots are `<= ~8.4M` and `bv * const`
+// products `<= ~4.2M` (checked `*` kept). Adds use `wrapping_add`, which equals
+// the checked result on these proven ranges.
 // ---------------------------------------------------------------------------
 
 priv const Q15_CHROMA_BIAS: i32 = 128 * 32768 + 16383
@@ -2285,14 +2288,31 @@ priv fn load_8px_rg_b(src: [u8], at: u64, bpp: u64) -> (simd<i16, 16>, simd<i32,
 }
 
 @inline
-priv fn ycbcr_q15_8px(
+priv fn y_q15_8px(
     rg: simd<i16, 16>,
     bv: simd<i32, 8>,
-) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+) -> simd<i32, 8> {
     let ky = std.simd.i16x16.from_array([
         9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16,
         9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16, 9798i16, 19235i16,
     ])
+    let sh = std.simd.i32x8.splat(15i32)
+    let y_rnd = std.simd.i32x8.splat(16384i32)
+    let sum = std.simd.i32x8.wrapping_add(
+        std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(rg, ky),
+            bv * std.simd.i32x8.splat(3735i32),
+        ),
+        y_rnd,
+    )
+    std.simd.i32x8.clamp(sum >> sh, 0i32, 255i32)
+}
+
+@inline
+priv fn ycbcr_q15_8px(
+    rg: simd<i16, 16>,
+    bv: simd<i32, 8>,
+) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
     let ku = std.simd.i16x16.from_array([
         -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16,
         -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16, -5529i16, -10855i16,
@@ -2302,11 +2322,25 @@ priv fn ycbcr_q15_8px(
         16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16, 16384i16, -13720i16,
     ])
     let sh = std.simd.i32x8.splat(15i32)
-    let y_rnd = std.simd.i32x8.splat(16384i32)
     let c_bias = std.simd.i32x8.splat(Q15_CHROMA_BIAS)
-    let yv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, ky) + bv * std.simd.i32x8.splat(3735i32) + y_rnd) >> sh, 0i32, 255i32)
-    let uv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, ku) + bv * std.simd.i32x8.splat(16384i32) + c_bias) >> sh, 0i32, 255i32)
-    let vv = std.simd.i32x8.clamp((std.simd.i16x16.madd(rg, kv) + bv * std.simd.i32x8.splat(-2664i32) + c_bias) >> sh, 0i32, 255i32)
+    let yv = y_q15_8px(rg, bv)
+    let uv = std.simd.i32x8.clamp(
+        std.simd.i32x8.wrapping_add(
+            std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(rg, ku), bv << 14),
+            c_bias,
+        ) >> sh,
+        0i32, 255i32,
+    )
+    let vv = std.simd.i32x8.clamp(
+        std.simd.i32x8.wrapping_add(
+            std.simd.i32x8.wrapping_add(
+                std.simd.i16x16.madd(rg, kv),
+                bv * std.simd.i32x8.splat(-2664i32),
+            ),
+            c_bias,
+        ) >> sh,
+        0i32, 255i32,
+    )
     (yv, uv, vv)
 }
 
@@ -2316,6 +2350,23 @@ priv fn bt601_q15_scalar(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
     let u = clamp_u8((-5529 * r - 10855 * g + 16384 * b + Q15_CHROMA_BIAS) >> 15)
     let v = clamp_u8((16384 * r - 13720 * g - 2664 * b + Q15_CHROMA_BIAS) >> 15)
     (y, u, v)
+}
+
+/// 4:2:0 `Cb`/`Cr` from exact 2x2 RGB sums (`sr = R00+R01+R10+R11`, etc.).
+///
+/// By linearity the sum of the four per-pixel Q15 chroma numerators is
+/// `-5529*sr - 10855*sg + 16384*sb + 4*Q15_CHROMA_BIAS` (Cb), so averaging the
+/// unclamped numerators and shifting once (`>>17` = `>>2` average + `>>15`)
+/// replaces four per-pixel dots plus a clamped average. Per-pixel chroma is
+/// already provably in `0..=255` (numerator in `[32767, 8388607]`), so dropping
+/// the per-pixel clamp is exact; versus the old clamped average the result
+/// differs by at most 1 LSB (rounding is applied once, not per pixel).
+@inline
+priv fn bt601_q15_chroma_420_from_sums(sr: i32, sg: i32, sb: i32) -> (u8, u8) {
+    let bias4 = 4 * Q15_CHROMA_BIAS
+    let u = clamp_u8(((-5529 * sr) - (10855 * sg) + (sb << 14) + bias4) >> 17)
+    let v = clamp_u8(((sr << 14) - (13720 * sg) - (2664 * sb) + bias4) >> 17)
+    (u, v)
 }
 
 priv fn check_strip_bpp_and_row(src_len: u64, width: u32, bpp: u32) -> (u64, u64) fails { Error } {
@@ -2390,22 +2441,78 @@ priv fn forward_bt601_full_420_box_pair_simd(
         let at = x * bpp64
         let (rg0, b0) = load_8px_rg_b(row0, at, bpp64)
         let (rg1, b1) = load_8px_rg_b(row1, at, bpp64)
-        let (y0v, u0v, v0v) = ycbcr_q15_8px(rg0, b0)
-        let (y1v, u1v, v1v) = ycbcr_q15_8px(rg1, b1)
+        let y0v = y_q15_8px(rg0, b0)
+        let y1v = y_q15_8px(rg1, b1)
         std.bytes.store_u64_le_slice(mut y_pair, x, pack_u8x8_to_u64(std.simd.i32x8.to_array(y0v)))
         std.bytes.store_u64_le_slice(mut y_pair, w + x, pack_u8x8_to_u64(std.simd.i32x8.to_array(y1v)))
-        let ua = std.simd.i32x8.to_array(u0v + u1v)
-        let va = std.simd.i32x8.to_array(v0v + v1v)
+        // Chroma once per 2x2 quad from exact RGB sums (lanes 0..3 = quads;
+        // lanes 4..7 are zero padding, discarded on pack). Same dot, bias and
+        // `>>17` rounding as `bt601_q15_chroma_420_from_sums` (scalar tail).
+        let rg0a = std.simd.i16x16.to_array(rg0)
+        let rg1a = std.simd.i16x16.to_array(rg1)
+        let b0a = std.simd.i32x8.to_array(b0)
+        let b1a = std.simd.i32x8.to_array(b1)
+        let srv = std.simd.i32x8.from_array([
+            rg0a[0].to_i32() + rg0a[2].to_i32() + rg1a[0].to_i32() + rg1a[2].to_i32(),
+            rg0a[4].to_i32() + rg0a[6].to_i32() + rg1a[4].to_i32() + rg1a[6].to_i32(),
+            rg0a[8].to_i32() + rg0a[10].to_i32() + rg1a[8].to_i32() + rg1a[10].to_i32(),
+            rg0a[12].to_i32() + rg0a[14].to_i32() + rg1a[12].to_i32() + rg1a[14].to_i32(),
+            0i32, 0i32, 0i32, 0i32,
+        ])
+        let sgv = std.simd.i32x8.from_array([
+            rg0a[1].to_i32() + rg0a[3].to_i32() + rg1a[1].to_i32() + rg1a[3].to_i32(),
+            rg0a[5].to_i32() + rg0a[7].to_i32() + rg1a[5].to_i32() + rg1a[7].to_i32(),
+            rg0a[9].to_i32() + rg0a[11].to_i32() + rg1a[9].to_i32() + rg1a[11].to_i32(),
+            rg0a[13].to_i32() + rg0a[15].to_i32() + rg1a[13].to_i32() + rg1a[15].to_i32(),
+            0i32, 0i32, 0i32, 0i32,
+        ])
+        let sbv = std.simd.i32x8.from_array([
+            b0a[0] + b0a[1] + b1a[0] + b1a[1],
+            b0a[2] + b0a[3] + b1a[2] + b1a[3],
+            b0a[4] + b0a[5] + b1a[4] + b1a[5],
+            b0a[6] + b0a[7] + b1a[6] + b1a[7],
+            0i32, 0i32, 0i32, 0i32,
+        ])
+        let bias4v = std.simd.i32x8.splat(4 * Q15_CHROMA_BIAS)
+        let sh17 = std.simd.i32x8.splat(17i32)
+        let uqv = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                std.simd.i32x8.wrapping_add(
+                    std.simd.i32x8.wrapping_add(
+                        srv * std.simd.i32x8.splat(-5529i32),
+                        sgv * std.simd.i32x8.splat(-10855i32),
+                    ),
+                    sbv << 14,
+                ),
+                bias4v,
+            ) >> sh17,
+            0i32, 255i32,
+        )
+        let vqv = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                std.simd.i32x8.wrapping_add(
+                    std.simd.i32x8.wrapping_add(
+                        srv << 14,
+                        sgv * std.simd.i32x8.splat(-13720i32),
+                    ),
+                    sbv * std.simd.i32x8.splat(-2664i32),
+                ),
+                bias4v,
+            ) >> sh17,
+            0i32, 255i32,
+        )
+        let ua = std.simd.i32x8.to_array(uqv)
+        let va = std.simd.i32x8.to_array(vqv)
         let u_pack =
-            (((ua[0] + ua[1] + 2) >> 2).to_u32()) |
-            ((((ua[2] + ua[3] + 2) >> 2).to_u32()) << 8) |
-            ((((ua[4] + ua[5] + 2) >> 2).to_u32()) << 16) |
-            ((((ua[6] + ua[7] + 2) >> 2).to_u32()) << 24)
+            (ua[0].to_u32()) |
+            ((ua[1].to_u32()) << 8) |
+            ((ua[2].to_u32()) << 16) |
+            ((ua[3].to_u32()) << 24)
         let v_pack =
-            (((va[0] + va[1] + 2) >> 2).to_u32()) |
-            ((((va[2] + va[3] + 2) >> 2).to_u32()) << 8) |
-            ((((va[4] + va[5] + 2) >> 2).to_u32()) << 16) |
-            ((((va[6] + va[7] + 2) >> 2).to_u32()) << 24)
+            (va[0].to_u32()) |
+            ((va[1].to_u32()) << 8) |
+            ((va[2].to_u32()) << 16) |
+            ((va[3].to_u32()) << 24)
         let cx = x >> 1
         std.bytes.store_u32_le_slice(mut u_out, cx, u_pack)
         std.bytes.store_u32_le_slice(mut v_out, cx, v_pack)
@@ -2416,10 +2523,22 @@ priv fn forward_bt601_full_420_box_pair_simd(
         let x1 = if x < max_x { x + 1 } else { max_x }
         let o00 = x * bpp64
         let o01 = x1 * bpp64
-        let (y00, u00, v00) = bt601_q15_scalar(row0[o00].to_i32(), row0[o00 + 1].to_i32(), row0[o00 + 2].to_i32())
-        let (y01, u01, v01) = bt601_q15_scalar(row0[o01].to_i32(), row0[o01 + 1].to_i32(), row0[o01 + 2].to_i32())
-        let (y10, u10, v10) = bt601_q15_scalar(row1[o00].to_i32(), row1[o00 + 1].to_i32(), row1[o00 + 2].to_i32())
-        let (y11, u11, v11) = bt601_q15_scalar(row1[o01].to_i32(), row1[o01 + 1].to_i32(), row1[o01 + 2].to_i32())
+        let r00 = row0[o00].to_i32()
+        let g00 = row0[o00 + 1].to_i32()
+        let b00 = row0[o00 + 2].to_i32()
+        let r01 = row0[o01].to_i32()
+        let g01 = row0[o01 + 1].to_i32()
+        let b01 = row0[o01 + 2].to_i32()
+        let r10 = row1[o00].to_i32()
+        let g10 = row1[o00 + 1].to_i32()
+        let b10 = row1[o00 + 2].to_i32()
+        let r11 = row1[o01].to_i32()
+        let g11 = row1[o01 + 1].to_i32()
+        let b11 = row1[o01 + 2].to_i32()
+        let (y00, _, _) = bt601_q15_scalar(r00, g00, b00)
+        let (y01, _, _) = bt601_q15_scalar(r01, g01, b01)
+        let (y10, _, _) = bt601_q15_scalar(r10, g10, b10)
+        let (y11, _, _) = bt601_q15_scalar(r11, g11, b11)
         y_pair[x] = y00
         y_pair[w + x] = y10
         if x + 1 < w {
@@ -2427,8 +2546,13 @@ priv fn forward_bt601_full_420_box_pair_simd(
             y_pair[w + x + 1] = y11
         }
         let cx = x >> 1
-        u_out[cx] = ((u00.to_i32() + u01.to_i32() + u10.to_i32() + u11.to_i32() + 2) >> 2).to_u8()
-        v_out[cx] = ((v00.to_i32() + v01.to_i32() + v10.to_i32() + v11.to_i32() + 2) >> 2).to_u8()
+        let (cu, cv) = bt601_q15_chroma_420_from_sums(
+            r00 + r01 + r10 + r11,
+            g00 + g01 + g10 + g11,
+            b00 + b01 + b10 + b11,
+        )
+        u_out[cx] = cu
+        v_out[cx] = cv
         x += 2
     }
 }

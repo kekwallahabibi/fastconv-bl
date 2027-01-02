@@ -289,8 +289,10 @@ pub fn rgb_to_ycbcr_bt601_full_row(
 
 /// Fused single-pass 2-row packed RGB8/RGBA8 -> full-range BT.601 `Y` (two rows
 /// stacked contiguously in `y_pair[0..width]` and `y_pair[width..2*width]`)
-/// plus 2x2 box-averaged `Cb`/`Cr` (`(c00 + c01 + c10 + c11 + 2) >> 2`, edge-clamped
-/// on odd widths) using `std.simd.i16x16.madd` and `libjpeg`-matched chroma rounding.
+/// plus 2x2 box-averaged `Cb`/`Cr` computed once per quad from the exact RGB
+/// sums (one dot per chroma, edge-replicated on odd widths; within 1 LSB of
+/// averaging the four clamped per-pixel chroma values) using
+/// `std.simd.i16x16.madd` for luma and `libjpeg`-matched chroma rounding.
 ///
 /// Pass `row1 = row0` for the final bottom row of an odd-height frame.
 pub fn rgb_to_ycbcr_bt601_full_420_box_pair(
